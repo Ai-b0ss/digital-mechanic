@@ -559,6 +559,7 @@ def test_t_ctr_04_ticket_draft_to_toir_payload_exact_eight_fields(
 
 def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
     sample_ml_diagnosis: MLDiagnosis,
+    sample_ticket_reference: TicketReference,
     sample_ticket_draft: TicketDraft,
 ) -> None:
     """T-CTR-05: Reject removed fallback field, accept ManualEvidenceGap, enforce operational_meaning & None!=0."""
@@ -584,11 +585,11 @@ def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
         session_id="S-001",
         anomaly_type="F10",
         conclusion="Недостаточно подтверждённых процедур в руководстве по данному двигателю.",
-        urgency="high",
+        urgency="low",
         urgency_rationale=PriorityRationale(
-            urgency="high",
-            operational_meaning=URGENCY_OPERATIONAL_MEANINGS["high"],
-            base_fault_urgency="high",
+            urgency="low",
+            operational_meaning=URGENCY_OPERATIONAL_MEANINGS["low"],
+            base_fault_urgency="low",
             score_adjustment_note="Критичность по коду F10.",
         ),
         operations=[],
@@ -605,7 +606,16 @@ def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
     with pytest.raises(ValueError, match="non-submittable"):
         non_submittable.to_toir_payload()
 
-    # PriorityRationale uses canonical operational_meaning (rejects _ru variant and ungrounded prohibition).
+    # Empty operation_evidence must still reject unattested references.
+    with pytest.raises(ValidationError, match="exact union"):
+        TicketDraft.model_validate(
+            {
+                **non_submittable.model_dump(),
+                "references": [sample_ticket_reference.model_dump()],
+            }
+        )
+
+    # PriorityRationale uses canonical operational_meaning and keeps prohibition_reference coupled to the flag.
     with pytest.raises(ValidationError):
         PriorityRationale.model_validate(
             {
@@ -623,6 +633,35 @@ def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
             score_adjustment_note="note",
             explicit_dispatch_prohibition=True,
             prohibition_reference=None,
+        )
+    with pytest.raises(ValidationError, match="prohibition_reference must be None"):
+        PriorityRationale(
+            urgency="medium",
+            operational_meaning=URGENCY_OPERATIONAL_MEANINGS["medium"],
+            base_fault_urgency="medium",
+            score_adjustment_note="note",
+            explicit_dispatch_prohibition=False,
+            prohibition_reference=sample_ticket_reference,
+        )
+
+    # VerificationResult enforces the same two-way prohibition_reference invariant.
+    with pytest.raises(ValidationError):
+        VerificationResult(
+            passed=True,
+            error_codes=[],
+            warnings=[],
+            conflicts=[],
+            explicit_dispatch_prohibition=True,
+            prohibition_reference=None,
+        )
+    with pytest.raises(ValidationError, match="prohibition_reference must be None"):
+        VerificationResult(
+            passed=True,
+            error_codes=[],
+            warnings=[],
+            conflicts=[],
+            explicit_dispatch_prohibition=False,
+            prohibition_reference=sample_ticket_reference,
         )
 
     # AttemptRecord preserves None for unknown usage and rejects silent coercion to 0.
@@ -647,7 +686,9 @@ def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
     )
     assert unknown_attempt.prompt_tokens is None
     assert unknown_attempt.completion_tokens is None
+    assert unknown_attempt.embedding_tokens is None
     assert unknown_attempt.llm_cost_usd is None
+    assert unknown_attempt.embedding_cost_usd is None
 
     with pytest.raises(ValidationError):
         AttemptRecord(
@@ -664,6 +705,47 @@ def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
             usage_source="unknown_missing",
             accounting_complete=False,
             latency_ms=100,
+            succeeded=True,
+            created_at="2026-11-20T08:00:00Z",
+        )
+
+    for bad_source, bad_fields in (
+        ("unknown_missing", {"embedding_tokens": 0, "embedding_cost_usd": None}),
+        ("unknown_missing", {"embedding_tokens": None, "embedding_cost_usd": 0.0}),
+        ("unknown_invalid", {"embedding_tokens": 0, "embedding_cost_usd": 0.0}),
+    ):
+        with pytest.raises(ValidationError):
+            AttemptRecord(
+                attempt_id="att-bad-embed",
+                chat_id="chat-1",
+                scenario_id="C1",
+                correlation_id="corr-1",
+                step_kind="query_embedding",
+                provider="embedding_api",
+                model="bge-m3",
+                prompt_tokens=None,
+                completion_tokens=None,
+                llm_cost_usd=None,
+                usage_source=bad_source,
+                accounting_complete=False,
+                latency_ms=45,
+                succeeded=True,
+                created_at="2026-11-20T08:00:00Z",
+                **bad_fields,
+            )
+
+    with pytest.raises(ValidationError):
+        AttemptRecord(
+            attempt_id="att-bad-complete",
+            chat_id="chat-1",
+            scenario_id="C1",
+            correlation_id="corr-1",
+            step_kind="query_embedding",
+            provider="embedding_api",
+            model="bge-m3",
+            usage_source="unknown_missing",
+            accounting_complete=True,
+            latency_ms=45,
             succeeded=True,
             created_at="2026-11-20T08:00:00Z",
         )
@@ -739,6 +821,23 @@ def test_t_ctr_06_official_manuals_and_fault_types_without_rag_import() -> None:
 
     assert len(OFFICIAL_FAULT_TYPES) == 14
     assert [ft.code for ft in OFFICIAL_FAULT_TYPES] == [f"F{i:02d}" for i in range(1, 15)]
+    expected_fault_urgencies = {
+        "F01": "medium",
+        "F02": "high",
+        "F03": "high",
+        "F04": "low",
+        "F05": "low",
+        "F06": "low",
+        "F07": "low",
+        "F08": "medium",
+        "F09": "medium",
+        "F10": "low",
+        "F11": "low",
+        "F12": "medium",
+        "F13": "medium",
+        "F14": "high",
+    }
+    assert {ft.code: ft.base_urgency for ft in OFFICIAL_FAULT_TYPES} == expected_fault_urgencies
     with pytest.raises(ValidationError):
         OFFICIAL_FAULT_TYPES[0].title = "Изменено"  # type: ignore[misc]
 
@@ -857,6 +956,58 @@ def test_t_ctr_07_proof_contract_ml_hash_and_wire_allowlist(
                 "references": [sample_ticket_reference.model_dump(), ref_b.model_dump()],
             }
         )
+
+    # Unattested reference attached via prohibition_reference with explicit_dispatch_prohibition=False must fail.
+    with pytest.raises(ValidationError, match="prohibition_reference must be None"):
+        TicketDraft.model_validate(
+            {
+                **sample_ticket_draft.model_dump(),
+                "urgency_rationale": {
+                    **sample_ticket_draft.urgency_rationale.model_dump(),
+                    "explicit_dispatch_prohibition": False,
+                    "prohibition_reference": ref_b.model_dump(),
+                },
+                "references": [sample_ticket_reference.model_dump(), ref_b.model_dump()],
+            }
+        )
+
+    # Empty operation_evidence cannot carry unattested references even when can_submit=False.
+    with pytest.raises(ValidationError, match="exact union"):
+        TicketDraft.model_validate(
+            {
+                **sample_ticket_draft.model_dump(),
+                "operations": [],
+                "operation_evidence": [],
+                "references": [ref_b.model_dump()],
+                "can_submit": False,
+            }
+        )
+
+    # Verified explicit dispatch prohibition allows its attested prohibition_reference in draft references.
+    prohibited_draft = TicketDraft.model_validate(
+        {
+            **sample_ticket_draft.model_dump(),
+            "urgency": "high",
+            "urgency_rationale": {
+                "urgency": "high",
+                "operational_meaning": URGENCY_OPERATIONAL_MEANINGS["high"],
+                "base_fault_urgency": "medium",
+                "score_adjustment_note": "Подтверждён запрет эксплуатации в руководстве.",
+                "explicit_dispatch_prohibition": True,
+                "prohibition_reference": ref_b.model_dump(),
+            },
+            "references": [sample_ticket_reference.model_dump(), ref_b.model_dump()],
+        }
+    ).with_computed_version_hash()
+    prohibited_wire = prohibited_draft.to_toir_payload()
+    assert len(prohibited_wire["references"]) == 2
+    assert all(set(r.keys()) == TOIR_REFERENCE_WIRE_ALLOWED_KEYS for r in prohibited_wire["references"])
+
+    # In-place mutation smuggling an unattested reference before serialization is rejected.
+    mutated_draft = sample_ticket_draft.model_copy(deep=True)
+    mutated_draft.references.append(ref_b)
+    with pytest.raises(ValueError, match="exact union"):
+        mutated_draft.to_toir_payload()
 
     # Malformed ml_fact_hash must fail validation.
     with pytest.raises(ValidationError):
@@ -1150,9 +1301,13 @@ def test_t_sec_06_license_gate_blocks_banned_deps_and_oem_artifacts(tmp_path: Pa
     assert len(license_gate.OFFICIAL_OEM_SHA256S) == 6
     assert not license_gate.is_banned_package("snowballstemmer")
     assert license_gate.is_banned_package("PyMuPDF")
+    assert license_gate.is_banned_package("pymupdf4llm")
+    assert license_gate.is_banned_package("pymupdf-fonts")
     assert license_gate.is_banned_package("fitz")
+    assert license_gate.is_banned_package("fitz-tools")
     assert license_gate.is_banned_package("reportlab")
     assert license_gate.is_banned_package("rapidocr-onnxruntime")
+    assert license_gate.is_banned_package("rapidocr2")
 
     # Verify runtime requirements.txt contains only the 6 platform-neutral pinned packages without wheel hashes.
     req_lines = [
@@ -1207,6 +1362,31 @@ def test_t_sec_06_license_gate_blocks_banned_deps_and_oem_artifacts(tmp_path: Pa
     assert "COMMITTED_ENV_FILE" in rules
     assert "OEM_PDF_SHA256" in rules
     assert not any("snowballstemmer" in f.detail.lower() for f in findings)
+
+    # Verify targeted checks for wildcard package bans, AST imports under tests/, and derived JSON/JSONL indices.
+    pymupdf4llm_findings = license_gate.check_blob(
+        "requirements.txt", b"pymupdf4llm==0.0.17\n", source="unit"
+    )
+    assert {f.rule for f in pymupdf4llm_findings} == {"BANNED_DEPENDENCY"}
+
+    rapidocr2_findings = license_gate.check_blob(
+        "requirements.txt", b"rapidocr2==1.0.0\n", source="unit"
+    )
+    assert {f.rule for f in rapidocr2_findings} == {"BANNED_DEPENDENCY"}
+
+    test_fitz_findings = license_gate.check_blob(
+        "tests/test_bad_import.py", b"import fitz\n", source="unit"
+    )
+    assert {f.rule for f in test_fitz_findings} == {"BANNED_IMPORT"}
+
+    test_pymupdf4llm_findings = license_gate.check_blob(
+        "tests/test_bad_pymupdf.py", b"import pymupdf4llm\n", source="unit"
+    )
+    assert {f.rule for f in test_pymupdf4llm_findings} == {"BANNED_IMPORT"}
+
+    for derived_name in ("yamz536_index.json", "yamz536_index.jsonl", "zmz409_index.jsonl"):
+        derived_findings = license_gate.check_blob(derived_name, b"{}\n", source="unit")
+        assert {f.rule for f in derived_findings} == {"DERIVED_OEM_INDEX"}
 
 
 def test_t_sec_09_license_gate_scans_full_git_history(tmp_path: Path) -> None:

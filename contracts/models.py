@@ -402,7 +402,7 @@ OFFICIAL_FAULT_TYPES: tuple[FaultType, ...] = (
             "Отклонения в работе ремённого привода навесных агрегатов "
             "(износ или проскальзывание ремня, ролики, шкивы, натяжитель)."
         ),
-        base_urgency="medium",
+        base_urgency="low",
     ),
     FaultType(
         code="F05",
@@ -417,13 +417,13 @@ OFFICIAL_FAULT_TYPES: tuple[FaultType, ...] = (
             "Отклонения в работе узла сцепления "
             "(выжимной подшипник, ведомый и нажимной диски, маховик)."
         ),
-        base_urgency="medium",
+        base_urgency="low",
     ),
     FaultType(
         code="F07",
         title="Коробка передач",
         description="Отклонения в работе коробки передач (подшипники валов, шестерни, синхронизаторы).",
-        base_urgency="medium",
+        base_urgency="low",
     ),
     FaultType(
         code="F08",
@@ -450,7 +450,7 @@ OFFICIAL_FAULT_TYPES: tuple[FaultType, ...] = (
             "Отклонения в работе компрессора пневматической тормозной системы "
             "или насоса гидроусилителя руля."
         ),
-        base_urgency="high",
+        base_urgency="low",
     ),
     FaultType(
         code="F11",
@@ -686,6 +686,10 @@ class PriorityRationale(BaseModel):
             raise ValueError(
                 "prohibition_reference is required when explicit_dispatch_prohibition is True"
             )
+        if not self.explicit_dispatch_prohibition and self.prohibition_reference is not None:
+            raise ValueError(
+                "prohibition_reference must be None when explicit_dispatch_prohibition is False"
+            )
         return self
 
 
@@ -857,18 +861,20 @@ class TicketDraft(BaseModel):
         }
         prohib_refs: set[TicketReference] = (
             {self.urgency_rationale.prohibition_reference}
-            if self.urgency_rationale.prohibition_reference is not None
+            if (
+                self.urgency_rationale.explicit_dispatch_prohibition
+                and self.urgency_rationale.prohibition_reference is not None
+            )
             else set()
         )
         draft_refs: set[TicketReference] = set(self.references)
 
-        if self.operation_evidence:
-            if not op_refs.issubset(draft_refs):
-                raise ValueError("references must include all references from operation_evidence")
-            if not draft_refs.issubset(op_refs | prohib_refs):
-                raise ValueError(
-                    "references must be the exact union of attested operation_evidence references"
-                )
+        if not op_refs.issubset(draft_refs):
+            raise ValueError("references must include all references from operation_evidence")
+        if not draft_refs.issubset(op_refs | prohib_refs):
+            raise ValueError(
+                "references must be the exact union of attested operation_evidence references"
+            )
 
         if self.can_submit:
             if self.evidence_gap is not None:
@@ -894,6 +900,8 @@ class TicketDraft(BaseModel):
 
     def to_toir_payload(self) -> dict[str, Any]:
         """Serialize strictly to the 8-field external TOiR wire contract."""
+        self.urgency_rationale._validate_prohibition_reference()
+        self._validate_proof_and_submission_invariants()
         if not self.can_submit or self.evidence_gap is not None:
             raise ValueError("Cannot serialize non-submittable ticket draft to TOiR payload")
         if not self.operations or not self.references:
@@ -1096,6 +1104,10 @@ class VerificationResult(BaseModel):
             raise ValueError(
                 "prohibition_reference is required when explicit_dispatch_prohibition is True"
             )
+        if not self.explicit_dispatch_prohibition and self.prohibition_reference is not None:
+            raise ValueError(
+                "prohibition_reference must be None when explicit_dispatch_prohibition is False"
+            )
         return self
 
 
@@ -1196,7 +1208,9 @@ class AttemptRecord(BaseModel):
             if (
                 self.prompt_tokens is not None
                 or self.completion_tokens is not None
+                or self.embedding_tokens is not None
                 or self.llm_cost_usd is not None
+                or self.embedding_cost_usd is not None
             ):
                 raise ValueError(
                     "Unknown token/cost values must stay None and never be coerced to 0"

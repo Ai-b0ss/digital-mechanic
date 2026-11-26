@@ -24,11 +24,17 @@ MAX_ALLOWED_PDF_BYTES = 100 * 1024  # 100 KB
 
 PERMITTED_PACKAGES: frozenset[str] = frozenset({"snowballstemmer"})
 
-BANNED_PACKAGE_PREFIXES: tuple[str, ...] = (
+BANNED_PACKAGE_WILDCARD_PREFIXES: tuple[str, ...] = (
     "pymupdf",
-    "fitz",
-    "reportlab",
     "rapidocr",
+    "reportlab",
+)
+
+BANNED_PACKAGE_EXACT_PREFIXES: tuple[str, ...] = ("fitz",)
+
+BANNED_PACKAGE_PREFIXES: tuple[str, ...] = (
+    *BANNED_PACKAGE_WILDCARD_PREFIXES,
+    *BANNED_PACKAGE_EXACT_PREFIXES,
 )
 
 BANNED_IMPORT_ROOTS: frozenset[str] = frozenset(
@@ -58,9 +64,9 @@ _IGNORED_WORKTREE_DIRS: frozenset[str] = frozenset(
 )
 
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
-_DERIVED_INDEX_RE = re.compile(r"(ymz|zmz).*index.*\.json$", re.IGNORECASE)
+_DERIVED_INDEX_RE = re.compile(r"(ya?mz|zmz).*index.*\.jsonl?$", re.IGNORECASE)
 _OEM_PDF_PATH_HINT_RE = re.compile(
-    r"(^|/)(manuals?|customer|reference_pdfs?|oem|inputs/pdf)(/|$)|(yamz|zmz|ямз|змз)",
+    r"(^|/)(manuals?|customer|reference_pdfs?|oem|inputs/pdf)(/|$)|(ya?mz|zmz|ямз|змз)",
     re.IGNORECASE,
 )
 _REQ_FILE_RE = re.compile(r"^requirements[\w.-]*\.(in|txt)$", re.IGNORECASE)
@@ -90,7 +96,12 @@ def is_banned_package(raw_name: str) -> bool:
     norm = _normalize_pkg_name(raw_name)
     if norm in PERMITTED_PACKAGES:
         return False
-    return any(norm == prefix or norm.startswith(f"{prefix}-") for prefix in BANNED_PACKAGE_PREFIXES)
+    if any(norm.startswith(prefix) for prefix in BANNED_PACKAGE_WILDCARD_PREFIXES):
+        return True
+    return any(
+        norm == prefix or norm.startswith(f"{prefix}-")
+        for prefix in BANNED_PACKAGE_EXACT_PREFIXES
+    )
 
 
 def _extract_req_name(spec: str) -> str | None:
@@ -137,6 +148,12 @@ def _check_pyproject_bytes(rel_path: str, data: bytes, source: str) -> list[Gate
                 if isinstance(group_deps, list):
                     specs.extend(item for item in group_deps if isinstance(item, str))
 
+    dep_groups = parsed.get("dependency-groups")
+    if isinstance(dep_groups, dict):
+        for group_deps in dep_groups.values():
+            if isinstance(group_deps, list):
+                specs.extend(item for item in group_deps if isinstance(item, str))
+
     tool = parsed.get("tool")
     if isinstance(tool, dict):
         poetry = tool.get("poetry")
@@ -159,6 +176,11 @@ def _check_pyproject_bytes(rel_path: str, data: bytes, source: str) -> list[Gate
     return findings
 
 
+def _is_banned_import_root(root: str) -> bool:
+    lowered = root.lower()
+    return lowered in BANNED_IMPORT_ROOTS or is_banned_package(lowered)
+
+
 def _check_python_imports(rel_path: str, data: bytes, source: str) -> list[GateFinding]:
     findings: list[GateFinding] = []
     try:
@@ -170,7 +192,7 @@ def _check_python_imports(rel_path: str, data: bytes, source: str) -> list[GateF
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".", 1)[0].lower()
-                if root in BANNED_IMPORT_ROOTS:
+                if _is_banned_import_root(root):
                     findings.append(
                         GateFinding(
                             rule="BANNED_IMPORT",
@@ -181,7 +203,7 @@ def _check_python_imports(rel_path: str, data: bytes, source: str) -> list[GateF
                     )
         elif isinstance(node, ast.ImportFrom) and node.module:
             root = node.module.split(".", 1)[0].lower()
-            if root in BANNED_IMPORT_ROOTS:
+            if _is_banned_import_root(root):
                 findings.append(
                     GateFinding(
                         rule="BANNED_IMPORT",
@@ -323,11 +345,7 @@ def check_blob(
     elif name_lower == "pyproject.toml":
         findings.extend(_check_pyproject_bytes(posix_path, data, source))
 
-    if (
-        name_lower.endswith(".py")
-        and not path_lower.startswith("tests/")
-        and path_lower != "scripts/license_gate.py"
-    ):
+    if name_lower.endswith(".py") and path_lower != "scripts/license_gate.py":
         findings.extend(_check_python_imports(posix_path, data, source))
 
     if (
