@@ -1,0 +1,48 @@
+# Virtual environments and build artifacts
+.venv/
+.venv-*/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+node_modules/
+
+# Local environment files and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local runtime state, databases, and logs
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.log
+*.pid
+
+# Manuals, derived indices, model weights, and archives
+*.pdf
+*.webp
+*ymz*index*.json
+*zmz*index*.json
+*.gguf
+*.safetensors
+*.onnx
+*.zip
+*.mp4

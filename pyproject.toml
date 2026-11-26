@@ -1,0 +1,50 @@
+[project]
+name = "digital-mechanic"
+version = "0.1.0"
+description = "Engine acoustic diagnostic assistant with grounded manual retrieval and TOiR ticket preparation"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.141.1,<1.0",
+    "uvicorn[standard]>=0.52.4,<1.0",
+    "pydantic>=2.12.5,<3.0",
+    "pydantic-settings>=2.16.2,<3.0",
+    "httpx>=0.28.1,<1.0",
+    "snowballstemmer>=2.2.0,<3.0",
+]
+
+[project.optional-dependencies]
+ingest = [
+    "pypdfium2>=5.12.1,<6.0",
+    "pdfplumber>=0.11.10,<1.0",
+    "pypdf>=6.14.2,<7.0",
+    "pillow>=13.0.0,<14.0",
+    "pytesseract>=0.3.13,<1.0",
+]
+dev = [
+    "pytest>=9.0,<10.0",
+    "ruff>=0.13,<1.0",
+    "mypy>=1.15,<2.0",
+    "pip-audit>=2.9,<3.0",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "external_pdf: tests requiring locally mounted technical manuals",
+    "live_llm: tests requiring a running LLM endpoint",
+]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "."
+check_untyped_defs = true
+warn_unused_ignores = true
+ignore_missing_imports = true
