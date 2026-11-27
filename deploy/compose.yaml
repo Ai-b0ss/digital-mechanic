@@ -1,0 +1,82 @@
+name: digital-mechanic
+
+services:
+  digital-mechanic:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: digital-mechanic:runtime
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      DM_HOST: "0.0.0.0"
+      DM_PORT: "8000"
+      DM_SQLITE_PATH: /data/state/digital_mechanic.sqlite3
+      DM_INDEX_DIR: /data/index
+      DM_MANUALS_DIR: ""
+    ports:
+      - "127.0.0.1:${DM_PORT:-8000}:8000"
+    volumes:
+      - "${DM_INDEX_HOST_DIR:-../data/index}:/data/index:ro"
+      - "${DM_STATE_HOST_DIR:-../data/state}:/data/state"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-X",
+          "utf8",
+          "-B",
+          "-c",
+          "import sys, urllib.request\nwith urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3) as resp:\n    sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - internal
+
+  ingest:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: ingest
+    image: digital-mechanic:ingest
+    profiles:
+      - ingest
+    restart: "no"
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DM_MANUALS_DIR: /data/manuals
+      DM_INDEX_DIR: /data/index
+      OMP_THREAD_LIMIT: "1"
+    volumes:
+      - "${DM_MANUALS_HOST_DIR:-../data/manuals}:/data/manuals:ro"
+      - "${DM_INDEX_HOST_DIR:-../data/index}:/data/index"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+
+networks:
+  internal:
+    driver: bridge

@@ -1,0 +1,88 @@
+services:
+  mock-ml:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: digital-mechanic:runtime
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    working_dir: /inputs/mock
+    command: ["uvicorn", "mock_ml.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    volumes:
+      - "${DM_MOCK_HOST_DIR:-../data/mock}:/inputs/mock:ro"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-X",
+          "utf8",
+          "-B",
+          "-c",
+          "import sys, urllib.error, urllib.request; ok = False\nfor p in ('/health', '/openapi.json'):\n try:\n  with urllib.request.urlopen('http://127.0.0.1:8001' + p, timeout=3) as r:\n   if r.status == 200: ok = True; break\n except urllib.error.HTTPError as e:\n  if e.code != 404: sys.exit(1)\n except Exception:\n  sys.exit(1)\nsys.exit(0 if ok else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+
+  mock-toir:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: digital-mechanic:runtime
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    working_dir: /inputs/mock
+    command: ["uvicorn", "mock_toir.app:app", "--host", "0.0.0.0", "--port", "8002"]
+    volumes:
+      - "${DM_MOCK_HOST_DIR:-../data/mock}:/inputs/mock:ro"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-X",
+          "utf8",
+          "-B",
+          "-c",
+          "import sys, urllib.error, urllib.request; ok = False\nfor p in ('/health', '/openapi.json'):\n try:\n  with urllib.request.urlopen('http://127.0.0.1:8002' + p, timeout=3) as r:\n   if r.status == 200: ok = True; break\n except urllib.error.HTTPError as e:\n  if e.code != 404: sys.exit(1)\n except Exception:\n  sys.exit(1)\nsys.exit(0 if ok else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+
+  digital-mechanic:
+    depends_on:
+      mock-ml:
+        condition: service_healthy
+      mock-toir:
+        condition: service_healthy
+    environment:
+      DM_ML_API_URL: http://mock-ml:8001
+      DM_TOIR_API_URL: http://mock-toir:8002
+      DM_VEHICLES_PATH: /inputs/mock/data/vehicles.json
+      DM_FAULT_TYPES_PATH: /inputs/mock/data/fault_types.json
+    volumes:
+      - "${DM_MOCK_HOST_DIR:-../data/mock}:/inputs/mock:ro"
