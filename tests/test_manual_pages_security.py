@@ -84,24 +84,24 @@ def test_manual_page_viewer_blocks_context_switch_and_stale_index_version_across
             vehicle_id=g1_v.vehicle_id,
             session_id=g1_s.session_id,
             status="anomaly",
-            anomaly_type="F01",
-            anomaly_title="Клапанный механизм",
-            anomaly_score=0.88,
-            confidence=0.90,
+            anomaly_type="F02",
+            anomaly_title="Низкое давление масла",
+            anomaly_score=0.91,
+            confidence=0.92,
             signal_quality="good",
-            description="Отклонение в работе клапанного механизма.",
+            description="Признаки снижения давления в системе смазки двигателя.",
             model_version="test-v1",
         ),
         (g2_v.vehicle_id, g2_s.session_id): MLDiagnosis(
             vehicle_id=g2_v.vehicle_id,
             session_id=g2_s.session_id,
             status="anomaly",
-            anomaly_type="F01",
-            anomaly_title="Клапанный механизм",
-            anomaly_score=0.85,
-            confidence=0.89,
+            anomaly_type="F02",
+            anomaly_title="Низкое давление масла",
+            anomaly_score=0.87,
+            confidence=0.90,
             signal_quality="good",
-            description="Отклонение в работе клапанного механизма.",
+            description="Признаки снижения давления в системе смазки двигателя.",
             model_version="test-v1",
         ),
     }
@@ -189,15 +189,135 @@ def test_manual_page_viewer_blocks_context_switch_and_stale_index_version_across
         assert client_same.get(f"/api/v1/manuals/{g1_doc}/pages/{g1_page}", headers=hdrs_a).status_code == 403
 
     # Restart with ROTATED index_version -> Chat B's citation from old index_version MUST be rejected (409)!
+    from backend.state_store import SQLiteStateStore
+    from contracts.models import SessionState
+
     settings_v2 = settings_v1.model_copy(update={"dm_index_dir": str(idx_v2_dir)})
+    state_store_rot = SQLiteStateStore(db_path)
     app_rotated = create_app(
         settings=settings_v2,
         catalog=catalog,
         ml_client=ml_client,
         toir_client=toir_client,
+        state_store=state_store_rot,
         llm_provider=_OfflineFallbackLLM(),
     )
     with TestClient(app_rotated) as client_rot:
         stale_resp = client_rot.get(f"/api/v1/manuals/{b_doc}/pages/{b_page}", headers=hdrs_b)
         assert stale_resp.status_code == 409, stale_resp.text
         assert stale_resp.json()["code"] == "MANUAL_INDEX_VERSION_MISMATCH"
+
+        # Mixed refs across index versions in the same context_version:
+        # retry diagnose under v2 (same context_version) adds a fresh v2 ref alongside the stale v1 ref -> 200!
+        sess_b = state_store_rot.get_chat_session(chat_b_id)
+        assert sess_b is not None
+        state_store_rot.transition_state(
+            chat_b_id,
+            SessionState.CANCELLED,
+            expected_context_version=sess_b.context_version,
+        )
+        rediag = client_rot.post(f"/api/v1/chats/{chat_b_id}/diagnose", headers=hdrs_b)
+        assert rediag.status_code == 200, rediag.text
+        fresh_resp = client_rot.get(f"/api/v1/manuals/{b_doc}/pages/{b_page}", headers=hdrs_b)
+        assert fresh_resp.status_code == 200, fresh_resp.text
+        assert fresh_resp.json()["index_version"] == "idx-rotated00000002"
+
+
+def test_manual_page_viewer_rejects_cited_pages_without_refs_and_handles_cancelled_retry(tmp_path: Path) -> None:
+    """Verify fail-closed on cited_pages without TicketReference, CANCELLED -> 403, and retry -> 200."""
+    from backend.state_store import SQLiteStateStore
+    from contracts.models import ChatMessage, SessionState
+
+    catalog = FleetCatalog(FIXTURES_DIR / "vehicles_fixture.json", FIXTURES_DIR / "fault_types.json")
+    g1_v = next(v for v in catalog.list_vehicles() if v.engine_group == "G1")
+    g1_s = catalog.list_sessions(g1_v.vehicle_id)[0]
+
+    ml_client = _StubMLClient(
+        {
+            (g1_v.vehicle_id, g1_s.session_id): MLDiagnosis(
+                vehicle_id=g1_v.vehicle_id,
+                session_id=g1_s.session_id,
+                status="anomaly",
+                anomaly_type="F02",
+                anomaly_title="Низкое давление масла",
+                anomaly_score=0.91,
+                confidence=0.92,
+                signal_quality="good",
+                description="Признаки снижения давления в системе смазки двигателя.",
+                model_version="test-v1",
+            )
+        }
+    )
+    db_path = tmp_path / "edge.sqlite3"
+    state_store = SQLiteStateStore(db_path)
+    settings = Settings(
+        dm_mode="fixture",
+        dm_index_dir=str(FIXTURE_INDEX_DIR),
+        dm_sqlite_path=str(db_path),
+        dm_vehicles_fixture=str(FIXTURES_DIR / "vehicles_fixture.json"),
+        dm_fault_types_fixture=str(FIXTURES_DIR / "fault_types.json"),
+        dm_session_secret="test-secret-key-0123456789abcdef",
+        dm_rate_limit_per_min=1000,
+    )
+    app = create_app(
+        settings=settings,
+        catalog=catalog,
+        ml_client=ml_client,
+        toir_client=_NoSubmitToirClient(),
+        state_store=state_store,
+        llm_provider=_OfflineFallbackLLM(),
+    )
+
+    with TestClient(app) as client:
+        # 1. Message with cited_pages but sections=None (no TicketReference / index_version) -> 403 fail-closed
+        c_raw = client.post("/api/v1/chats").json()
+        cid_raw, hdrs_raw = c_raw["chat_id"], {"X-Chat-Token": c_raw["chat_token"]}
+        assert client.post(
+            f"/api/v1/chats/{cid_raw}/select",
+            json={"vehicle_id": g1_v.vehicle_id, "session_id": g1_s.session_id},
+            headers=hdrs_raw,
+        ).status_code == 200
+        sess_raw = state_store.get_chat_session(cid_raw)
+        assert sess_raw is not None
+        state_store.append_message(
+            cid_raw,
+            ChatMessage(
+                message_id=99,
+                chat_id=cid_raw,
+                context_version=sess_raw.context_version,
+                role="assistant",
+                content="Legacy message without structured TicketReference.",
+                sections=None,
+                cited_pages=[("G1-YAMZ236M2-OP", 7)],
+                correlation_id="corr-raw",
+                created_at="2026-11-27T00:00:00Z",
+            ),
+        )
+        assert client.get("/api/v1/manuals/G1-YAMZ236M2-OP/pages/7", headers=hdrs_raw).status_code == 403
+
+        # 2. CANCELLED blocks viewer (403); retry /diagnose restores access (200)
+        c_can = client.post("/api/v1/chats").json()
+        cid_can, hdrs_can = c_can["chat_id"], {"X-Chat-Token": c_can["chat_token"]}
+        assert client.post(
+            f"/api/v1/chats/{cid_can}/select",
+            json={"vehicle_id": g1_v.vehicle_id, "session_id": g1_s.session_id},
+            headers=hdrs_can,
+        ).status_code == 200
+        d1 = client.post(f"/api/v1/chats/{cid_can}/diagnose", headers=hdrs_can)
+        assert d1.status_code == 200
+        doc_c, page_c = d1.json()["evidence"][0]["document_id"], int(d1.json()["evidence"][0]["pdf_page"])
+        assert client.get(f"/api/v1/manuals/{doc_c}/pages/{page_c}", headers=hdrs_can).status_code == 200
+
+        sess_can = state_store.get_chat_session(cid_can)
+        assert sess_can is not None
+        state_store.transition_state(
+            cid_can,
+            SessionState.CANCELLED,
+            expected_context_version=sess_can.context_version,
+        )
+        assert client.get(f"/api/v1/manuals/{doc_c}/pages/{page_c}", headers=hdrs_can).status_code == 403
+
+        # Retry diagnose from CANCELLED -> DIAGNOSED_ANOMALY -> 200
+        d2 = client.post(f"/api/v1/chats/{cid_can}/diagnose", headers=hdrs_can)
+        assert d2.status_code == 200
+        assert client.get(f"/api/v1/manuals/{doc_c}/pages/{page_c}", headers=hdrs_can).status_code == 200

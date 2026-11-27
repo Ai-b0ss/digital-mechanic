@@ -463,3 +463,148 @@ def test_official_ocr_v2_customer_scenarios_when_index_provided() -> None:
     )
     assert not v_wrong_page.passed
     assert "FABRICATED_CITATION" in v_wrong_page.error_codes
+
+
+def test_no_false_conflict_on_equivalent_unit_conversions() -> None:
+    """Negative detector check: equivalent unit conversions (kPa vs kgf/cm2, N*m vs kgf*m) are not conflicts."""
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+
+    ch_kpa = _make_synthetic_chunk(
+        doc_index=0,
+        chunk_id="SYN-UNIT-KPA",
+        pdf_page=19,
+        text="Давление масла на прогретом двигателе при номинальных оборотах 400–700 кПа.",
+    )
+    ch_kgf = _make_synthetic_chunk(
+        doc_index=1,
+        chunk_id="SYN-UNIT-KGF",
+        pdf_page=267,
+        text="Давление масла на прогретом двигателе при номинальных оборотах 4,0–7,0 кгс/см².",
+    )
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_kpa, ch_kgf]) == []
+
+    ch_nm = _make_synthetic_chunk(
+        doc_index=0,
+        chunk_id="SYN-TORQUE-NM",
+        pdf_page=41,
+        text="Момент затяжки болтов крепления крышек коренных подшипников 421–461 Н·м.",
+    )
+    ch_kgfm = _make_synthetic_chunk(
+        doc_index=1,
+        chunk_id="SYN-TORQUE-KGFM",
+        pdf_page=248,
+        text="Момент затяжки болтов крепления крышек коренных подшипников 43–47 кгс·м.",
+    )
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_nm, ch_kgfm]) == []
+
+
+def test_no_false_conflict_on_different_operating_conditions() -> None:
+    """Negative detector check: nominal RPM vs idle RPM oil pressure must not raise a false numeric conflict."""
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    ch_nominal = _make_synthetic_chunk(
+        doc_index=0,
+        chunk_id="SYN-OIL-NOMINAL",
+        pdf_page=7,
+        text="Давление масла при номинальных оборотах двигателя должно быть 400–700 кПа.",
+    )
+    ch_idle = _make_synthetic_chunk(
+        doc_index=1,
+        chunk_id="SYN-OIL-IDLE",
+        pdf_page=267,
+        text="Давление масла при минимальных оборотах холостого хода должно быть не менее 100 кПа.",
+    )
+    conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_nominal, ch_idle])
+    assert conflicts == [], f"Expected zero conflicts across different RPM conditions, got {conflicts}"
+
+
+def test_official_ocr_v2_oil_pressure_400_700_vs_400_730_conflict_detection() -> None:
+    """Reproducible conflict-detection check for YAMZ-236 oil pressure 400-700 vs 400-730 kPa."""
+    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
+
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(Path(raw_dir), verify_integrity=True)
+    verifier = GroundingVerifier()
+
+    side_700_targets = {
+        ("G1-YAMZ236M2-OP", 7),
+        ("G1-YAMZ236M2-OP", 19),
+        ("G1-YAMZ236M2-REP", 267),
+    }
+    side_730_target = ("G1-YAMZ236M2-REP", 12)
+    all_targets = side_700_targets | {side_730_target}
+
+    oil_chunks = [
+        c
+        for c in store.chunks
+        if (c.document_id, c.pdf_page) in all_targets
+        and c.citation_eligible
+        and c.provenance_verified
+        and c.numeric_norms_eligible
+    ]
+    present_pairs = {(c.document_id, c.pdf_page) for c in oil_chunks}
+    assert side_730_target in present_pairs, "Missing numeric-eligible G1-YAMZ236M2-REP:p12 (400-730 kPa)"
+    assert side_700_targets.issubset(present_pairs), (
+        f"Missing numeric-eligible 400-700 kPa pages: {sorted(side_700_targets - present_pairs)}"
+    )
+
+    conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", oil_chunks)
+    matched = [
+        cf
+        for cf in conflicts
+        if cf.conflict_kind == "numeric"
+        and side_730_target
+        in {(cf.source_a.document_id, cf.source_a.pdf_page), (cf.source_b.document_id, cf.source_b.pdf_page)}
+        and bool(
+            side_700_targets
+            & {(cf.source_a.document_id, cf.source_a.pdf_page), (cf.source_b.document_id, cf.source_b.pdf_page)}
+        )
+    ]
+    assert matched, (
+        "Expected numeric SourceConflict pairing G1-YAMZ236M2-REP:p12 with one of "
+        "G1-YAMZ236M2-OP:p7/p19 or G1-YAMZ236M2-REP:p267"
+    )
+
+
+def test_official_ocr_v2_yamz236_main_bearing_caps_p41_vs_p248_conflict_detection() -> None:
+    """Reproducible conflict-detection check for G1-YAMZ236M2-REP p.41 vs p.248 main bearing caps."""
+    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
+
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(Path(raw_dir), verify_integrity=True)
+    verifier = GroundingVerifier()
+
+    expected_pair = {("G1-YAMZ236M2-REP", 41), ("G1-YAMZ236M2-REP", 248)}
+    mb_chunks = [
+        c
+        for c in store.chunks
+        if (c.document_id, c.pdf_page) in expected_pair
+        and c.citation_eligible
+        and c.provenance_verified
+        and c.numeric_norms_eligible
+    ]
+    present_pairs = {(c.document_id, c.pdf_page) for c in mb_chunks}
+    assert present_pairs == expected_pair, (
+        f"Expected both numeric-eligible pages {sorted(expected_pair)}, got {sorted(present_pairs)}"
+    )
+
+    conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", mb_chunks)
+    matched = [
+        cf
+        for cf in conflicts
+        if cf.conflict_kind in {"numeric", "condition_polarity"}
+        and {(cf.source_a.document_id, cf.source_a.pdf_page), (cf.source_b.document_id, cf.source_b.pdf_page)}
+        == expected_pair
+    ]
+    assert matched, "Expected SourceConflict pairing exact pages G1-YAMZ236M2-REP:p41 and G1-YAMZ236M2-REP:p248"
