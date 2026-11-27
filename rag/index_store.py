@@ -159,8 +159,11 @@ def stage_and_publish_snapshot(
             backup_dir = snapshots_root / f".prev_{snapshot_id}_{uuid.uuid4().hex[:8]}"
             os.replace(final_dir, backup_dir)
 
+        promoted = False
+        failed_dir: Path | None = None
         try:
             os.replace(staging_dir, final_dir)
+            promoted = True
             current_payload = {
                 "snapshot_id": snapshot_id,
                 "index_version": manifest.index_version,
@@ -169,10 +172,18 @@ def stage_and_publish_snapshot(
             }
             _atomic_write_json(index_root / "CURRENT.json", current_payload)
         except Exception:
+            if promoted and final_dir.exists():
+                failed_dir = snapshots_root / f".failed_{snapshot_id}_{uuid.uuid4().hex[:8]}"
+                try:
+                    os.replace(final_dir, failed_dir)
+                except OSError:
+                    shutil.rmtree(final_dir, ignore_errors=True)
             if backup_dir is not None and backup_dir.exists() and not final_dir.exists():
                 os.replace(backup_dir, final_dir)
             raise
         finally:
+            if failed_dir is not None and failed_dir.exists():
+                shutil.rmtree(failed_dir, ignore_errors=True)
             if backup_dir is not None and backup_dir.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)
 
@@ -305,6 +316,8 @@ class IndexStore:
             current_data = json.loads(current_path.read_text(encoding="utf-8"))
         except Exception as exc:
             raise IndexIntegrityError(f"Malformed CURRENT.json in {root}: {exc}") from exc
+        if not isinstance(current_data, dict):
+            raise IndexIntegrityError(f"CURRENT.json must be a JSON object in {root}")
 
         snapshot_id = str(current_data.get("snapshot_id", "")).strip()
         if not snapshot_id or "/" in snapshot_id or "\\" in snapshot_id or ".." in snapshot_id:
@@ -315,7 +328,7 @@ class IndexStore:
         manifest_path = (root / manifest_rel).resolve()
         chunks_path = (root / chunks_rel).resolve()
 
-        if not str(manifest_path).startswith(str(root)) or not str(chunks_path).startswith(str(root)):
+        if not manifest_path.is_relative_to(root) or not chunks_path.is_relative_to(root):
             raise IndexIntegrityError("Snapshot paths must remain inside index_dir")
         if not manifest_path.exists() or not chunks_path.exists():
             raise IndexIntegrityError(f"Missing manifest.json or chunks.jsonl for snapshot {snapshot_id!r}")
@@ -344,6 +357,15 @@ class IndexStore:
             raise IndexIntegrityError(f"Invalid chunks.jsonl near line {line_no}: {exc}") from exc
 
         if verify_integrity:
+            if manifest.snapshot_id != snapshot_id:
+                raise IndexIntegrityError(
+                    f"Manifest snapshot_id {manifest.snapshot_id!r} != CURRENT.json snapshot_id {snapshot_id!r}"
+                )
+            current_index_version = current_data.get("index_version")
+            if current_index_version is not None and str(current_index_version) != manifest.index_version:
+                raise IndexIntegrityError(
+                    f"CURRENT.json index_version {current_index_version!r} != manifest {manifest.index_version!r}"
+                )
             actual_sha = compute_chunks_content_sha256(raw_rows)
             if actual_sha != manifest.chunks_content_sha256:
                 raise IndexIntegrityError(
@@ -353,6 +375,11 @@ class IndexStore:
             if len(chunks) != manifest.total_chunks:
                 raise IndexIntegrityError(
                     f"Chunk count mismatch: manifest says {manifest.total_chunks}, found {len(chunks)}"
+                )
+            actual_citable = sum(1 for c in chunks if c.citation_eligible and c.provenance_verified)
+            if actual_citable != manifest.citable_chunks:
+                raise IndexIntegrityError(
+                    f"Citable chunk count mismatch: manifest says {manifest.citable_chunks}, found {actual_citable}"
                 )
 
         return cls(manifest=manifest, chunks=chunks, chunk_meta=chunk_meta)

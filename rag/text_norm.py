@@ -52,7 +52,7 @@ CONFLICT_QTY_RE = re.compile(
 )
 WAIT_LESS_CONFLICT_RE = re.compile(
     r"(?<!не\s)(?:менее\s*,?\s*чем\s+через\s+\d+\s*мин\w*|не\s+позднее\s*,?\s*(?:чем\s+через\s+)?\d+\s*мин\w*|"
-    r"на\s+горяч\w+\s+двигател\w*)",
+    r"на\s+(?:горяч\w+|прогрет\w+)\s+двигател\w*)",
     re.IGNORECASE,
 )
 WAIT_NOT_EARLIER_CONFLICT_RE = re.compile(
@@ -449,13 +449,50 @@ def _extract_clause_unit_entries(text: str) -> dict[str, list[tuple[str, str, se
     return by_unit
 
 
-def _extract_matching_sentence(text: str, pattern: re.Pattern[str]) -> str:
-    for line in text.splitlines():
-        for sent in re.split(r"(?<!\d)[.!?](?!\d)\s+", line.strip()):
-            if pattern.search(sent):
-                return sent.strip()
-    m = pattern.search(text)
-    return m.group(0).strip() if m else text[:160].strip()
+_POLARITY_TOPIC_STOP_STEMS: frozenset[str] = _GENERIC_MODEL_STEMS | frozenset(
+    {
+        "проверк",
+        "провер",
+        "контрол",
+        "контрольн",
+        "провод",
+        "выполня",
+        "выполн",
+        "производ",
+        "осуществля",
+        "осуществл",
+        "горяч",
+        "холодн",
+        "прогрет",
+        "остановк",
+        "остановлен",
+        "неработа",
+        "минут",
+        "мин",
+        "ран",
+        "мен",
+        "поздн",
+        "бол",
+        "услов",
+    }
+)
+
+
+def _split_conflict_sentences(text: str) -> list[str]:
+    if not text or not text.strip():
+        return []
+    protected = re.sub(r"\b(рис|стр|табл|мин|сек|см|п)\.", r"\1<DOT>", text, flags=re.IGNORECASE)
+    parts = re.split(r"(?<!\d)[.!?;](?!\d)\s+|\n+", protected)
+    return [p.replace("<DOT>", ".").strip() for p in parts if p.strip()]
+
+
+def _polarity_topic_stems(sentence: str) -> set[str]:
+    return {s for s in tokenize_and_stem(sentence) if s not in _POLARITY_TOPIC_STOP_STEMS}
+
+
+def _has_topic_overlap(stems_a: set[str], stems_b: set[str]) -> bool:
+    shared = stems_a & stems_b
+    return len(shared) >= 2 and any(any(ch.isalpha() for ch in tok) for tok in shared)
 
 
 def find_raw_source_conflicts(
@@ -473,14 +510,26 @@ def find_raw_source_conflicts(
         for _, _, txt in items
     ]
     entries_cache = [_extract_clause_unit_entries(txt) for _, _, txt in items]
+    sents_cache: list[list[tuple[str, set[str], re.Match[str] | None, re.Match[str] | None]]] = [
+        [
+            (
+                sent,
+                _polarity_topic_stems(sent),
+                WAIT_LESS_CONFLICT_RE.search(sent),
+                WAIT_NOT_EARLIER_CONFLICT_RE.search(sent),
+            )
+            for sent in _split_conflict_sentences(txt)
+        ]
+        for _, _, txt in items
+    ]
 
     conflicts: list[RawConflictMatch] = []
     seen_keys: set[tuple[str, str, str]] = set()
 
     for i in range(len(items)):
         doc_a, grp_a, txt_a = items[i]
-        a_less = WAIT_LESS_CONFLICT_RE.search(txt_a)
-        a_not_earlier = WAIT_NOT_EARLIER_CONFLICT_RE.search(txt_a)
+        a_less_sents = [(s, st, m_l) for s, st, m_l, m_ne in sents_cache[i] if m_l is not None and m_ne is None]
+        a_not_earlier_sents = [(s, st, m_ne) for s, st, m_l, m_ne in sents_cache[i] if m_ne is not None and m_l is None]
 
         for j in range(i + 1, len(items)):
             doc_b, grp_b, txt_b = items[j]
@@ -490,28 +539,43 @@ def find_raw_source_conflicts(
             if len(overlap) < 2:
                 continue
 
-            # 1. Temporal / thermal condition polarity conflict.
-            b_less = WAIT_LESS_CONFLICT_RE.search(txt_b)
-            b_not_earlier = WAIT_NOT_EARLIER_CONFLICT_RE.search(txt_b)
-            if (a_less and b_not_earlier) or (a_not_earlier and b_less):
+            # 1. Sentence-scoped temporal / thermal condition polarity conflict.
+            b_less_sents = [(s, st, m_l) for s, st, m_l, m_ne in sents_cache[j] if m_l is not None and m_ne is None]
+            b_not_earlier_sents = [
+                (s, st, m_ne) for s, st, m_l, m_ne in sents_cache[j] if m_ne is not None and m_l is None
+            ]
+            timing_pair: tuple[str, str, str, str] | None = None
+            for sa, st_a, m_a in a_less_sents:
+                for sb, st_b, m_b in b_not_earlier_sents:
+                    if _has_topic_overlap(st_a, st_b):
+                        timing_pair = (m_a.group(0).strip(), sa, m_b.group(0).strip(), sb)
+                        break
+                if timing_pair is not None:
+                    break
+            if timing_pair is None:
+                for sa, st_a, m_a in a_not_earlier_sents:
+                    for sb, st_b, m_b in b_less_sents:
+                        if _has_topic_overlap(st_a, st_b):
+                            timing_pair = (m_a.group(0).strip(), sa, m_b.group(0).strip(), sb)
+                            break
+                    if timing_pair is not None:
+                        break
+
+            if timing_pair is not None:
                 key = (min(doc_a, doc_b), max(doc_a, doc_b), "condition_polarity:timing")
                 if key not in seen_keys:
                     seen_keys.add(key)
-                    match_a = a_less if a_less else a_not_earlier
-                    match_b = b_not_earlier if a_less else b_less
-                    assert match_a is not None and match_b is not None
-                    pat_a = WAIT_LESS_CONFLICT_RE if a_less else WAIT_NOT_EARLIER_CONFLICT_RE
-                    pat_b = WAIT_NOT_EARLIER_CONFLICT_RE if a_less else WAIT_LESS_CONFLICT_RE
+                    claim_a, quote_a, claim_b, quote_b = timing_pair
                     conflicts.append(
                         RawConflictMatch(
                             conflict_kind="condition_polarity",
                             topic="Условие выдержки и теплового состояния двигателя",
                             index_a=i,
-                            claim_a=match_a.group(0).strip(),
-                            quote_a=_extract_matching_sentence(txt_a, pat_a),
+                            claim_a=claim_a,
+                            quote_a=quote_a,
                             index_b=j,
-                            claim_b=match_b.group(0).strip(),
-                            quote_b=_extract_matching_sentence(txt_b, pat_b),
+                            claim_b=claim_b,
+                            quote_b=quote_b,
                             conservative_guidance=(
                                 "Применять консервативное правило: выполнять проверку на холодном двигателе "
                                 "и уточнить регламент у профильного специалиста."
@@ -520,19 +584,12 @@ def find_raw_source_conflicts(
                     )
             else:
                 # 2. Sentence-scoped allow-vs-forbid polarity conflict on overlapping technical stems.
-                sent_split = re.compile(r"(?<!\d)[.!?](?!\d)\s+|\n+")
-                a_forbid = [s.strip() for s in sent_split.split(txt_a) if FORBID_POLARITY_RE.search(s)]
-                a_allow = [
-                    s.strip()
-                    for s in sent_split.split(txt_a)
-                    if ALLOW_POLARITY_RE.search(s) and not FORBID_POLARITY_RE.search(s)
-                ]
-                b_forbid = [s.strip() for s in sent_split.split(txt_b) if FORBID_POLARITY_RE.search(s)]
-                b_allow = [
-                    s.strip()
-                    for s in sent_split.split(txt_b)
-                    if ALLOW_POLARITY_RE.search(s) and not FORBID_POLARITY_RE.search(s)
-                ]
+                sent_a_all = [s for s, _, _, _ in sents_cache[i]]
+                sent_b_all = [s for s, _, _, _ in sents_cache[j]]
+                a_forbid = [s for s in sent_a_all if FORBID_POLARITY_RE.search(s)]
+                a_allow = [s for s in sent_a_all if ALLOW_POLARITY_RE.search(s) and not FORBID_POLARITY_RE.search(s)]
+                b_forbid = [s for s in sent_b_all if FORBID_POLARITY_RE.search(s)]
+                b_allow = [s for s in sent_b_all if ALLOW_POLARITY_RE.search(s) and not FORBID_POLARITY_RE.search(s)]
                 pol_pair: tuple[str, str] | None = None
                 for fs in a_forbid:
                     fs_stems = {s for s in tokenize_and_stem(fs) if s not in _GENERIC_MODEL_STEMS}

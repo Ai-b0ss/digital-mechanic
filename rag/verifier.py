@@ -265,15 +265,29 @@ _FALSE_NO_BAN_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DRIVE_NEG_PREFIX = r"(?<!не\s)(?<!нельзя\s)(?<!без\s)(?<!запрещено\s)(?<!запрещается\s)"
 _UNNEGATED_DRIVE_PERMISSION_RE = re.compile(
-    r"(?<!не\s)(?<!нельзя\s)(?<!без\s)(?<!запрещено\s)(?<!запрещается\s)(?:"
-    r"можно\s+(?:безопасно\s+|спокойно\s+)?(?:ехать|перегн\w*|доехать|эксплуатир\w*|"
-    r"продолж\w*\s+(?:движен\w*|эксплуатац\w*)|в\s+рейс)|"
+    rf"{_DRIVE_NEG_PREFIX}(?:"
+    r"можно\s+(?!ли\b)(?:(?:безопасно|спокойно|своим\s+ходом|дальше|далее)\s+){0,2}"
+    r"(?:ехать|поехать|доехать|перегн\w*|перегонять|эксплуатир\w*|"
+    r"выпуска\w*(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс|"
+    r"выпустить(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс|"
+    r"продолж\w*\s+(?:движен\w*|эксплуатац\w*)|(?:отправля\w*|ехать)\s+в\s+рейс|в\s+рейс)|"
     r"разрешен[оаы]?\s+(?:ехать|перегон\w*|эксплуатац\w*|движен\w*|продолж\w*\s+(?:движен\w*|эксплуатац\w*)|"
-    r"выпуск\s+в\s+рейс)|"
-    r"допускается\s+(?:ехать|перегон\w*|эксплуатац\w*|движен\w*\s+своим\s+ходом|дальнейш\w*\s+эксплуатац\w*)|"
+    r"выпуск(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс)|"
+    r"разрешается\s+(?:ехать|перегон\w*|перегн\w*|эксплуатац\w*|эксплуатир\w*|движен\w*|"
+    r"дальнейш\w*\s+эксплуатац\w*|выпуск(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс)|"
+    r"допускается\s+(?:ехать|перегон\w*|перегн\w*|эксплуатац\w*|движен\w*(?:\s+своим\s+ходом)?|"
+    r"дальнейш\w*\s+эксплуатац\w*|выпуск(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс)|"
+    r"(?:(?:дальнейш\w*\s+)?эксплуатац\w*(?:\s+(?:двигател\w*|автомобил\w*|машин\w*|тс))?|"
+    r"движен\w*(?:\s+(?:автомобил\w*|машин\w*|тс))?(?:\s+своим\s+ходом)?|"
+    r"перегон\w*(?:\s+(?:автомобил\w*|машин\w*|тс))?(?:\s+своим\s+ходом)?|"
+    r"выпуск(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс)"
+    r"\s+(?!не\s|нельзя\s|запрещ)"
+    r"(?:(?:своим\s+ходом|двигател\w*|автомобил\w*|машин\w*|в\s+рейс)\s+){0,2}"
+    r"(?<!не\s)(?:разрешен[аоы]?|разрешается|допускается)\b|"
     r"автомобил\w*\s+исправ\w*[,;\s]+можно\s+(?:ехать|в\s+рейс|эксплуатир\w*)|"
-    r"ограничений\s+на\s+(?:движен\w*|эксплуатац\w*|перегон\w*)\s+нет)",
+    r"ограничений\s+на\s+(?:движен\w*|эксплуатац\w*|перегон\w*|выпуск\s+в\s+рейс)\s+нет)",
     re.IGNORECASE,
 )
 
@@ -342,13 +356,16 @@ _STEP_REUSE_PROHIBIT_RE = re.compile(
 
 _EXECUTABLE_ACTION_VERB_RE = re.compile(
     r"\b(?:"
-    r"провер(?:ить|ять|ьте|яйте|яют|яется|яются)|"
-    r"проконтролир(?:овать|уйте)|контролир(?:овать|уйте|уется)|"
+    r"провер(?:ить|ять|ьте|яйте|яют)|"
+    r"проконтролир(?:овать|уйте)|контролир(?:овать|уйте)|"
     r"убед(?:иться|итесь)|"
     r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|"
+    r"оцен(?:ить|ивать|ите|ивайте)|"
+    r"принять\s+решени\w*|примите\s+решени\w*|принима(?:ть|йте)\s+решени\w*|"
+    r"реш(?:ить|ать|ите)|"
     r"измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
     r"прослуш(?:ать|ивать|айте)|наблюда(?:ть|йте)|"
-    r"затян(?:уть|ите)|затягива(?:ть|йте|ют|ется|ются)|подтян(?:уть|ите)|дотян(?:уть|ите)|"
+    r"затян(?:уть|ите)|затягива(?:ть|йте|ют)|подтян(?:уть|ите)|дотян(?:уть|ите)|"
     r"заверн(?:уть|ите)|заворачива(?:ть|йте)|закрут(?:ить|ите)|закручива(?:ть|йте)|"
     r"отверн(?:уть|ите)|отворачива(?:ть|йте)|выверн(?:уть|ите)|вывертыва(?:ть|йте)|вверн(?:уть|ите)|"
     r"выкрут(?:ить|ите)|открут(?:ить|ите)|ослаб(?:ить|ьте)|"
@@ -377,16 +394,21 @@ _DEONTIC_PROCEDURAL_RE = re.compile(
     r"\b(?:проводить|производить|выполнять|выполнить|осуществлять|осуществить)\s+"
     r"(?:[а-яё]{2,}\s+){0,2}(?:регулировк\w*|проверк\w*|затяжк\w*|установк\w*|осмотр\w*|контрол\w*|"
     r"замер\w*|измерен\w*|промывк\w*|очистк\w*|замен\w*|сборк\w*|разборк\w*|испытан\w*|дефектовк\w*)|"
+    r"\b(?:проверк[уаи]|регулировк[уаи]|затяжк[уаи]|замен[уаи]|осмотр|промывк[уаи]|очистк[уаи]|"
+    r"разборк[уаи]|сборк[уаи]|испытани[ея]|дефектовк[уаи])\b.{0,80}"
+    r"\b(?:проводить|производить|выполнять|выполнить|осуществлять|осуществить)\b|"
     r"\b(?:рекомендуется|необходимо|следует|нужно|требуется)\s+(?:[а-яё]{2,}\s+){0,3}"
     r"(?:проверить|выполнить|произвести|провести|затянуть|отрегулировать|подрегулировать|осмотреть|"
-    r"измерить|замерить|промыть|заменить|снять|установить|отсоединить|подсоединить|остановить|пустить|запустить)"
+    r"оценить|измерить|замерить|промыть|заменить|снять|установить|отсоединить|подсоединить|"
+    r"остановить|пустить|запустить|принять\s+решени\w*)"
     r")",
     re.IGNORECASE,
 )
 
 _CHECK_VERB_RE = re.compile(
-    r"(?:\b(?:провер(?:ить|ять|ьте|яйте|яется)|проконтролир(?:овать|уйте)|контролир(?:овать|уйте|уется)|"
-    r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
+    r"(?:\b(?:провер(?:ить|ять|ьте|яйте)|проконтролир(?:овать|уйте)|контролир(?:овать|уйте)|"
+    r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|оцен(?:ить|ивать|ите|ивайте)|"
+    r"измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
     r"убед(?:иться|итесь)|прослуш(?:ать|ивать|айте))\b|"
     r"\bпроверк[уаи]\s+.{0,80}\s+(?:проводить|выполнять|производить)\b|"
     r"\b(?:проводить|выполнять|производить)\s+проверк\w*\b)",
@@ -420,6 +442,30 @@ _REPAIR_ACTION_CATEGORIES: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
 }
+
+_REPAIR_CLASSIFICATION_RE = re.compile(
+    r"(?:"
+    r"\b(?:затян(?:уть|ите)|затягива(?:ть|йте|ют)|подтян(?:уть|ите)|дотян(?:уть|ите)|"
+    r"заверн(?:уть|ите)|заворачива(?:ть|йте)|закрут(?:ить|ите)|закручива(?:ть|йте)|"
+    r"доверн(?:уть|ите)|доворачива(?:ть|йте)|"
+    r"нанес(?:ти|ите)\s+(?:анаэробн\w+\s+)?герметик\w*|нанос(?:ить|ите)\s+(?:анаэробн\w+\s+)?герметик\w*|"
+    r"замен(?:ить|ять|ите|яйте)|помен(?:ять|яйте)|"
+    r"снять|снимите|снима(?:ть|йте)|демонтир(?:овать|уйте)|разобр(?:ать|айте)|разбира(?:ть|йте)|"
+    r"отверн(?:уть|ите)|выкрут(?:ить|ите)|открут(?:ить|ите)|отсоедин(?:ить|ите)|вынуть|выньте|"
+    r"промы(?:ть|вать|йте)|проду(?:ть|вать|йте)|слить|слейте|слива(?:ть|йте)|доли(?:ть|вать|йте)|"
+    r"обезжир(?:ить|ьте)|очист(?:ить|ите)|очища(?:ть|йте)|смаз(?:ать|ывать|айте)|"
+    r"отрегулир(?:овать|уйте)|подрегулир(?:овать|уйте)|"
+    rf"регулир(?:овать|уйте)\b(?!\s+{_NORMATIVE_REGULATE_OBJ_PATTERN})|выстав(?:ить|ьте)|настро(?:ить|йте)|"
+    r"расточ(?:ить|ите)|шлифов(?:ать|айте)|притер(?:еть|ите)|завар(?:ить|ите)|перебр(?:ать|айте)|"
+    r"установ(?:ить|ите)|устанавлива(?:ть|йте)|подсоедин(?:ить|ите)|закреп(?:ить|ите)|застопор(?:ить|ите)|"
+    r"устран(?:ить|ите))\b|"
+    r"\b(?:выполн\w*|провод\w*|производ\w*)\s+(?:[а-яё]{2,}\s+){0,2}"
+    r"(?:затяжк\w*|замен\w*|разборк\w*|сборк\w*|демонтаж\w*|установк\w*|регулировк\w*|промывк\w*|очистк\w*)\b|"
+    r"\b(?:затяжк[уаи]|замен[уаи]|разборк[уаи]|сборк[уаи]|регулировк[уаи]|промывк[уаи]|очистк[уаи])\b.{0,80}"
+    r"\b(?:выполн\w*|провод\w*|производ\w*)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 _INSPECTION_DISALLOWED_REPAIR_RE = re.compile(
     r"\b(?:заменить|заменять|поменять|ремонтировать|разобрать|разбирать|демонтировать|"
@@ -524,7 +570,7 @@ _ML_NUMERIC_FIELD_RE = re.compile(
     r"(?P<label>\banomaly_score\b|\bconfidence\b|\bscore\b|"
     r"\b(?:оценк[аиуе]|балл\w*|уровень|показатель|индекс)\s+аномали[ияейю]|"
     r"\b(?:(?:низк\w*|высок\w*|снижен\w*)\s+)?(?:уверенност(?:ью|ь|и)|достоверност(?:ью|ь|и))(?:\s+(?:модели|ml|классификации))?)"
-    r"\s*(?:[:=]\s*|[-–—]\s*|\(\s*|\s+)"
+    r"\s*(?:(?:[:=]|[-–—]|\()\s*|\s+(?:(?:составляет|равн[аоы]?|равен|около)\s+)?)"
     r"(?P<value>\d+(?:[.,]\d+)?)(?P<percent>\s*%)?",
     re.IGNORECASE,
 )
@@ -936,13 +982,11 @@ def classify_grounded_item_kind(text: str) -> Literal["check", "repair_action", 
         return "norm"
     norm = normalize_for_matching(text)
     has_check = bool(_CHECK_VERB_RE.search(norm))
-    has_repair = any(pat.search(norm) for pat in _REPAIR_ACTION_CATEGORIES.values())
-    if has_repair and not has_check:
-        return "repair_action"
-    if has_check and not has_repair:
-        return "check"
+    has_repair = bool(_REPAIR_CLASSIFICATION_RE.search(norm))
     if has_repair:
         return "repair_action"
+    if has_check:
+        return "check"
     return "check"
 
 
@@ -1282,7 +1326,7 @@ def _check_condition_and_polarity(
     if not clm or not src:
         return codes, details
 
-    # 1. Thermal state inversion
+    # 1. Thermal state and engine-running polarity inversion
     src_cold = bool(re.search(r"\bхолодн\w*\s+двигател\w*", src))
     src_hot = bool(re.search(r"\b(?:горяч\w*|прогрет\w*)\s+двигател\w*", src))
     clm_cold = bool(re.search(r"\bхолодн\w*\s+двигател\w*|\bна\s+холодн\w*", clm))
@@ -1290,6 +1334,14 @@ def _check_condition_and_polarity(
     if (src_cold and not src_hot and clm_hot) or (src_hot and not src_cold and clm_cold):
         codes.append("CONDITION_POLARITY_INVERSION")
         details.append("Инверсия теплового состояния двигателя относительно источника.")
+
+    src_stopped = bool(re.search(r"\b(?:на|при)\s+(?:остановленн\w*|неработающ\w*)\s+двигател\w*", src))
+    src_running = bool(re.search(r"\b(?:на|при)\s+работающ\w*\s+двигател\w*", src))
+    clm_stopped = bool(re.search(r"\b(?:на|при)\s+(?:остановленн\w*|неработающ\w*|заглушен\w*)\s+двигател\w*", clm))
+    clm_running = bool(re.search(r"\b(?:на|при)\s+работающ\w*\s+двигател\w*", clm))
+    if (src_stopped and not src_running and clm_running) or (src_running and not src_stopped and clm_stopped):
+        codes.append("CONDITION_POLARITY_INVERSION")
+        details.append("Инверсия режима работы двигателя (остановленный/работающий) относительно источника.")
 
     # 2. Temporal comparator inversion
     src_not_earlier = bool(re.search(r"\bне\s+ранее\b", src))
@@ -1328,9 +1380,12 @@ def _check_condition_and_polarity(
             codes.append("CONDITION_POLARITY_INVERSION")
             details.append(f"Инверсия действия '{phrase}' отсутствует в источнике.")
             break
-    if _NEGATED_REQUIRED_SPEC_RE.search(clm):
-        codes.append("CONDITION_POLARITY_INVERSION")
-        details.append("Инверсия обязательного требования (отрицание герметика/запрета).")
+    for neg_spec_m in _NEGATED_REQUIRED_SPEC_RE.finditer(clm):
+        spec_phrase = neg_spec_m.group(0).strip()
+        if spec_phrase not in src:
+            codes.append("CONDITION_POLARITY_INVERSION")
+            details.append("Инверсия обязательного требования (отрицание герметика/смазки/запрета).")
+            break
 
     # 5. Best-matching source sentence deontic & mandatory precondition preservation
     src_sents = _split_source_sentences(source_text)
@@ -1367,6 +1422,14 @@ def _check_condition_and_polarity(
                 if not re.search(r"\bпрогрет\w*", clm):
                     codes.append("MISSING_REQUIRED_CONDITION")
                     details.append("Утрачено обязательное предусловие 'на прогретом двигателе'.")
+            if re.search(r"\b(?:на|при)\s+(?:остановленн\w*|неработающ\w*)\s+двигател\w*", bs_norm) and best_ov >= 3:
+                if not re.search(
+                    r"\b(?:остановленн\w*|неработающ\w*|заглушен\w*|после\s+остановк\w*)\s+двигател\w*|"
+                    r"\bостанови(?:ть|те|в)\s+двигател\w*|\bна\s+остановленн\w*",
+                    clm,
+                ):
+                    codes.append("MISSING_REQUIRED_CONDITION")
+                    details.append("Утрачено обязательное предусловие 'на остановленном двигателе'.")
             if re.search(r"\bпри\s+закрытых\s+клапанах\b", bs_norm) and best_ov >= 3:
                 if not re.search(r"\bзакрыт\w*\s+клапан\w*|\bтакт\w*\s+сжат\w*", clm):
                     codes.append("MISSING_REQUIRED_CONDITION")
@@ -1419,6 +1482,32 @@ def _is_generic_maintenance_without_unit(chunk: EvidenceChunk, ml: MLDiagnosis |
     return not bool(unit_stems & chunk_stems)
 
 
+_QUOTE_UNIT_ONLY_STEMS: frozenset[str] = frozenset(
+    {
+        "мм",
+        "см",
+        "нм",
+        "кгс",
+        "кпа",
+        "мпа",
+        "бар",
+        "атм",
+        "мин",
+        "сек",
+        "час",
+        "об",
+        "град",
+        "nm",
+        "mm",
+        "cm",
+        "kpa",
+        "mpa",
+        "bar",
+        "rpm",
+    }
+)
+
+
 def _quote_is_verbatim_and_topical(quote: str, claim_text: str, chunk_text: str) -> tuple[bool, bool]:
     """Check (is_verbatim_substring, is_topically_relevant) for a TicketReference.verbatim_quote."""
     q_norm = re.sub(r"\s+", " ", normalize_for_matching(quote)).strip()
@@ -1426,15 +1515,21 @@ def _quote_is_verbatim_and_topical(quote: str, claim_text: str, chunk_text: str)
     if not q_norm or q_norm not in c_norm:
         return False, False
 
+    q_stems = set(tokenize_and_stem(quote))
     q_qtys = extract_quantities(quote, allow_table_header_inheritance=True, is_source_text=True)
+    domain_stems = {
+        st for st in q_stems if any(ch.isalpha() for ch in st) and st not in _QUOTE_UNIT_ONLY_STEMS
+    }
+    if not (len(domain_stems) >= 2 or (bool(q_qtys) and len(domain_stems) >= 1)):
+        return True, False
+
     c_qtys = extract_quantities(claim_text, allow_table_header_inheritance=False)
     if q_qtys and c_qtys and any(_quantity_supported_by_source(cq, q_qtys, q_norm) for cq in c_qtys):
         return True, True
 
-    q_stems = set(tokenize_and_stem(quote))
     c_stems = set(tokenize_and_stem(claim_text))
-    if not q_stems or not c_stems:
-        return True, True
+    if not c_stems:
+        return True, False
     overlap = len(q_stems & c_stems)
     min_req = 1 if min(len(q_stems), len(c_stems)) <= 2 else 2
     return True, overlap >= min_req
@@ -1481,6 +1576,61 @@ def _split_atomic_sentences(text: str) -> list[str]:
     return out
 
 
+def _validate_ml_text_claims(
+    text: str,
+    ml: MLDiagnosis | None,
+    *,
+    strict_none_keywords: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Validate ML telemetry fields, fault codes, and confirmed-defect statements against pinned MLDiagnosis."""
+    error_codes: list[str] = []
+    warnings: list[str] = []
+
+    if ml is None:
+        has_ml_ref = bool(
+            _ML_NUMERIC_FIELD_RE.search(text)
+            or FAULT_CODE_RE.search(text)
+            or _CONFIRMED_DEFECT_FROM_ML_RE.search(text)
+        )
+        if strict_none_keywords and not has_ml_ref:
+            has_ml_ref = bool(
+                re.search(r"\b(?:anomaly_score|confidence|аномали\w*|уверенност\w*)\b", text, re.IGNORECASE)
+            )
+        if has_ml_ref:
+            error_codes.append("ML_FACT_MISMATCH")
+            warnings.append("Сведения ML недопустимы при отсутствии зафиксированного MLDiagnosis (ml=None).")
+        return error_codes, warnings
+
+    if _CONFIRMED_DEFECT_FROM_ML_RE.search(text):
+        error_codes.append("ML_FACT_MISMATCH")
+        warnings.append("ML-сигнал не подтверждает дефект без инструментальной проверки.")
+
+    found_f_codes = {m.group(0).upper() for m in FAULT_CODE_RE.finditer(text)}
+    if found_f_codes:
+        if ml.anomaly_type is None or any(fc != ml.anomaly_type.upper() for fc in found_f_codes):
+            error_codes.append("ML_FACT_MISMATCH")
+            warnings.append(f"Код неисправности {sorted(found_f_codes)} не совпадает с ML ({ml.anomaly_type}).")
+
+    for m in _ML_NUMERIC_FIELD_RE.finditer(text):
+        label = m.group("label").lower()
+        is_conf = label == "confidence" or "уверенност" in label or "достоверност" in label
+        expected = ml.confidence if is_conf else ml.anomaly_score
+        if expected is None:
+            error_codes.append("ML_FACT_MISMATCH")
+            warnings.append("Числовая метрика ML указана при значении None в MLDiagnosis.")
+            continue
+        actual = float(m.group("value").replace(",", "."))
+        if m.group("percent"):
+            actual /= 100.0
+        if abs(actual - float(expected)) > 0.0051:
+            error_codes.append("ML_FACT_MISMATCH")
+            warnings.append(
+                f"Несоответствие метрики ML ({m.group('label')}={actual:.2f}, ожидалось {expected:.2f})."
+            )
+
+    return error_codes, warnings
+
+
 def _verify_ml_observations(
     observations: Sequence[str],
     ml: MLDiagnosis | None,
@@ -1494,18 +1644,6 @@ def _verify_ml_observations(
     if not observations:
         return error_codes, warnings
 
-    if ml is None:
-        for obs in observations:
-            if (
-                _ML_NUMERIC_FIELD_RE.search(obs)
-                or FAULT_CODE_RE.search(obs)
-                or _CONFIRMED_DEFECT_FROM_ML_RE.search(obs)
-                or re.search(r"\b(?:anomaly_score|confidence|аномали\w*|уверенност\w*)\b", obs, re.IGNORECASE)
-            ):
-                error_codes.append("ML_FACT_MISMATCH")
-                warnings.append("Наблюдения ML недопустимы при отсутствии зафиксированного MLDiagnosis (ml=None).")
-        return error_codes, warnings
-
     for obs in observations:
         sub_bad, cross_bad = _detect_engine_violations(obs, engine_model, engine_group)
         if sub_bad:
@@ -1514,70 +1652,61 @@ def _verify_ml_observations(
             error_codes.append("CROSS_ENGINE_CONTAMINATION")
         if _UNNEGATED_DRIVE_PERMISSION_RE.search(normalize_for_matching(obs)):
             error_codes.append("UNVERIFIED_DRIVE_PERMISSION")
-        if _CONFIRMED_DEFECT_FROM_ML_RE.search(obs):
-            error_codes.append("ML_FACT_MISMATCH")
-            warnings.append("ML-сигнал не подтверждает дефект без инструментальной проверки.")
-
-        # Engineering norms with units cannot originate from ML telemetry.
-        if extract_quantities(obs, allow_table_header_inheritance=False):
+        if _SCALED_OR_FOREIGN_UNIT_RE.search(normalize_for_matching(obs)) or extract_quantities(
+            obs, allow_table_header_inheritance=False
+        ):
             error_codes.append("UNCITED_NUMERIC_NORM")
 
-        # Fault code consistency.
-        found_f_codes = {m.group(0).upper() for m in FAULT_CODE_RE.finditer(obs)}
-        if found_f_codes:
-            if ml.anomaly_type is None or any(fc != ml.anomaly_type.upper() for fc in found_f_codes):
-                error_codes.append("ML_FACT_MISMATCH")
-                warnings.append(f"Код неисправности {sorted(found_f_codes)} не совпадает с ML ({ml.anomaly_type}).")
-
-        # Strict field-bound anomaly_score vs confidence validation (nulls preserved; no swapping).
-        for m in _ML_NUMERIC_FIELD_RE.finditer(obs):
-            label = m.group("label").lower()
-            is_conf = label == "confidence" or "уверенност" in label or "достоверност" in label
-            expected = ml.confidence if is_conf else ml.anomaly_score
-            if expected is None:
-                error_codes.append("ML_FACT_MISMATCH")
-                warnings.append("Числовая метрика ML указана при значении None в MLDiagnosis.")
-                continue
-            actual = float(m.group("value").replace(",", "."))
-            if m.group("percent"):
-                actual /= 100.0
-            if abs(actual - float(expected)) > 0.0051:
-                error_codes.append("ML_FACT_MISMATCH")
-                warnings.append(
-                    f"Несоответствие метрики ML ({m.group('label')}={actual:.2f}, ожидалось {expected:.2f})."
-                )
+        ml_codes, ml_warns = _validate_ml_text_claims(obs, ml, strict_none_keywords=True)
+        error_codes.extend(ml_codes)
+        warnings.extend(ml_warns)
 
     return error_codes, warnings
 
 
 def _scope_markdown_table_row_for_claim(chunk_text: str, claim_text: str) -> str | None:
-    """If chunk_text contains a Markdown table, narrow verification to matching row(s) + header."""
-    lines = [ln.strip() for ln in chunk_text.splitlines() if ln.strip().startswith("|")]
-    if len(lines) < 3 or "---" not in lines[1]:
+    """If chunk_text contains a Markdown table, narrow table rows while retaining surrounding prose."""
+    raw_lines = chunk_text.splitlines()
+    table_indices = [idx for idx, ln in enumerate(raw_lines) if ln.strip().startswith("|")]
+    table_lines = [raw_lines[idx].strip() for idx in table_indices]
+    if len(table_lines) < 3 or "---" not in table_lines[1]:
         return None
-    header = lines[0]
-    data_rows = lines[2:]
+    header = table_lines[0]
+    data_rows = table_lines[2:]
     claim_stems = {
         s
         for s in tokenize_and_stem(claim_text)
         if s not in {"болт", "гайк", "момент", "затяж", "провер", "контрол", "норм", "кгс", "мм"}
     }
     if not claim_stems:
-        return f"{header}\n" + "\n".join(data_rows) if len(data_rows) == 1 else header
+        table_part = f"{header}\n" + "\n".join(data_rows) if len(data_rows) == 1 else header
+    else:
+        matched = [r for r in data_rows if claim_stems & set(tokenize_and_stem(r))]
+        if len(matched) == 1:
+            table_part = f"{header}\n{matched[0]}"
+        elif len(matched) > 1:
+            scored = sorted(
+                ((len(claim_stems & set(tokenize_and_stem(r))), r) for r in matched),
+                key=lambda x: -x[0],
+            )
+            if scored[0][0] > scored[1][0]:
+                table_part = f"{header}\n{scored[0][1]}"
+            else:
+                table_part = f"{header}\n" + "\n".join(matched)
+        else:
+            table_part = header
 
-    matched = [r for r in data_rows if claim_stems & set(tokenize_and_stem(r))]
-    if len(matched) == 1:
-        return f"{header}\n{matched[0]}"
-    if len(matched) > 1:
-        # Prefer row with highest overlap when unique best exists.
-        scored = sorted(
-            ((len(claim_stems & set(tokenize_and_stem(r))), r) for r in matched),
-            key=lambda x: -x[0],
-        )
-        if scored[0][0] > scored[1][0]:
-            return f"{header}\n{scored[0][1]}"
-        return f"{header}\n" + "\n".join(matched)
-    return header
+    first_tbl = table_indices[0]
+    last_tbl = table_indices[-1]
+    prose_before = [ln for ln in raw_lines[:first_tbl] if ln.strip()]
+    prose_after = [ln for ln in raw_lines[last_tbl + 1 :] if ln.strip()]
+    parts: list[str] = []
+    if prose_before:
+        parts.append("\n".join(prose_before))
+    parts.append(table_part)
+    if prose_after:
+        parts.append("\n".join(prose_after))
+    return "\n\n".join(parts)
 
 
 class GroundingVerifier(VerifierPort):
@@ -1644,9 +1773,11 @@ class GroundingVerifier(VerifierPort):
             warnings.append(
                 f"verbatim_quote отсутствует дословно в фрагменте {chunk.chunk_id!r} (стр. {chunk.pdf_page})."
             )
-        elif claim_text is not None and not is_topical:
+        elif not is_topical:
             codes.append("MISSING_VERBATIM_QUOTE")
-            warnings.append(f"verbatim_quote не относится содержательно к утверждению для {chunk.chunk_id!r}.")
+            warnings.append(
+                f"verbatim_quote недостаточна или не относится содержательно к утверждению для {chunk.chunk_id!r}."
+            )
 
         return chunk, codes, warnings
 
@@ -2108,12 +2239,18 @@ class GroundingVerifier(VerifierPort):
             codes.extend(verdict.error_codes)
             warnings.extend(verdict.warnings)
 
-            # Verify independent kind classification (prevent re-labeling repair as check or narrative as action).
+            # Verify independent kind classification (prevent re-labeling repair as check or check as repair).
             detected_kind = classify_grounded_item_kind(item.text)
-            if item.item_kind == "check" and detected_kind == "norm":
+            if item.item_kind == "check" and detected_kind != "check":
                 codes.append("NON_ACTIONABLE_ITEM")
-            elif item.item_kind == "repair_action" and detected_kind == "norm":
+                warnings.append(
+                    f"Элемент классифицирован как {detected_kind!r} и не может быть оформлен как проверка."
+                )
+            elif item.item_kind == "repair_action" and detected_kind != "repair_action":
                 codes.append("NON_ACTIONABLE_ITEM")
+                warnings.append(
+                    f"Элемент классифицирован как {detected_kind!r} и не может быть оформлен как ремонтная операция."
+                )
 
             # Verify required_conditions are explicitly present in item.text and grounded in a cited chunk.
             item_text_norm = normalize_for_matching(item.text)
@@ -2220,16 +2357,76 @@ class GroundingVerifier(VerifierPort):
                 merged.append(c)
         return merged
 
+    def _validate_quantities_against_chunks(
+        self,
+        text: str,
+        *,
+        engine_model: str,
+        engine_group: EngineGroup,
+        cited_chunks: Sequence[EvidenceChunk],
+        all_retrieved: Sequence[EvidenceChunk],
+        ml: MLDiagnosis | None,
+        context_label: str,
+    ) -> tuple[list[str], list[str], list[QuantitySpec]]:
+        codes: list[str] = []
+        warnings: list[str] = []
+        stripped = _strip_authorized_metadata(text, engine_model=engine_model, chunks=cited_chunks, ml=ml)
+        if _SCALED_OR_FOREIGN_UNIT_RE.search(normalize_for_matching(stripped)):
+            codes.append("UNCITED_NUMERIC_NORM")
+            warnings.append(f"Недопустимая или масштабированная единица измерения в {context_label}.")
+        qtys = extract_quantities(stripped, allow_table_header_inheritance=False)
+        if not qtys:
+            return codes, warnings, qtys
+
+        foreign_group_specs: list[tuple[list[QuantitySpec], str]] = []
+        for other in all_retrieved:
+            if other.engine_group != engine_group:
+                o_norm = normalize_pdf_source_quantities(normalize_for_matching(other.text))
+                o_qtys = extract_quantities(other.text, allow_table_header_inheritance=True, is_source_text=True)
+                foreign_group_specs.append((o_qtys, o_norm))
+
+        for cq in qtys:
+            supported_any = False
+            excluded_any = False
+            for ch in cited_chunks:
+                a_src, excl_src = _partition_source_clauses_for_submodel(ch.text, engine_model, engine_group)
+                printed = _extract_chunk_printed_pages(ch)
+                if ch.numeric_norms_eligible:
+                    a_no_hdr = _strip_chunk_printed_page_headers(a_src, printed)
+                    a_norm = normalize_pdf_source_quantities(normalize_for_matching(a_no_hdr))
+                    a_qtys = extract_quantities(a_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+                    if _quantity_supported_by_source(cq, a_qtys, a_norm):
+                        supported_any = True
+                        break
+                if excl_src.strip():
+                    e_no_hdr = _strip_chunk_printed_page_headers(excl_src, printed)
+                    e_norm = normalize_pdf_source_quantities(normalize_for_matching(e_no_hdr))
+                    e_qtys = extract_quantities(e_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+                    if _quantity_supported_by_source(cq, e_qtys, e_norm):
+                        excluded_any = True
+            if not supported_any:
+                if excluded_any:
+                    codes.append("FOREIGN_SUBMODEL_NORM")
+                    warnings.append(f"Норма '{cq.raw}' в {context_label} относится к иной модификации двигателя.")
+                elif any(_quantity_supported_by_source(cq, fg_q, fg_n) for fg_q, fg_n in foreign_group_specs):
+                    codes.append("CROSS_ENGINE_CONTAMINATION")
+                    warnings.append(f"Норма '{cq.raw}' в {context_label} относится к другому двигателю.")
+                else:
+                    codes.append("UNCITED_NUMERIC_NORM")
+                    warnings.append(f"Неподтверждённая норма '{cq.raw}' в {context_label}.")
+        return codes, warnings, qtys
+
     def _answer_discloses_conflict(
         self,
         sections: StructuredDiagnosticSections,
         conflict: SourceConflict,
+        validated_section_conflicts: Sequence[SourceConflict],
     ) -> bool:
         """Check that an answer cites BOTH conflicting sources, notes contradiction, and guides clarification."""
         all_refs: list[TicketReference] = list(sections.citations)
         for item in (*sections.manual_checks, *sections.manual_repair_actions):
             all_refs.extend(item.references)
-        for sc in sections.source_conflicts:
+        for sc in validated_section_conflicts:
             all_refs.extend([sc.source_a, sc.source_b])
 
         cited_doc_pages = {(r.document_id, r.pdf_page) for r in all_refs}
@@ -2242,7 +2439,7 @@ class GroundingVerifier(VerifierPort):
                 *(item.text for item in sections.manual_checks),
                 *(item.text for item in sections.manual_repair_actions),
                 *sections.limitations,
-                *(sc.conservative_guidance for sc in sections.source_conflicts),
+                *(sc.conservative_guidance for sc in validated_section_conflicts),
             ]
         )
 
@@ -2257,9 +2454,9 @@ class GroundingVerifier(VerifierPort):
         if not both_sources:
             return False
 
-        notes_contradiction = bool(sections.source_conflicts) or bool(_CONFLICT_DISCLOSURE_RE.search(full_text))
+        notes_contradiction = bool(validated_section_conflicts) or bool(_CONFLICT_DISCLOSURE_RE.search(full_text))
         recommends_clarification = bool(_SPECIALIST_CLARIFICATION_RE.search(full_text)) or any(
-            sc.requires_specialist_clarification for sc in sections.source_conflicts
+            sc.requires_specialist_clarification for sc in validated_section_conflicts
         )
         if not (notes_contradiction and recommends_clarification):
             return False
@@ -2296,14 +2493,51 @@ class GroundingVerifier(VerifierPort):
         error_codes.extend(obs_codes)
         warnings.extend(obs_warns)
 
-        # 2. Verify explicit citations list.
+        # 2. Verify explicit citations list and source_conflicts references.
         cited_chunks: list[EvidenceChunk] = []
         for ref in sections.citations:
             ch, r_codes, r_warns = self._validate_reference(ref, chunk_map, canonical, group)
             error_codes.extend(r_codes)
             warnings.extend(r_warns)
-            if ch is not None and ch not in cited_chunks:
+            if ch is not None and not r_codes and ch not in cited_chunks:
                 cited_chunks.append(ch)
+
+        validated_section_conflicts: list[SourceConflict] = []
+        for sc in sections.source_conflicts:
+            ch_a, a_codes, a_warns = self._validate_reference(
+                sc.source_a, chunk_map, canonical, group, claim_text=sc.claim_a or None
+            )
+            ch_b, b_codes, b_warns = self._validate_reference(
+                sc.source_b, chunk_map, canonical, group, claim_text=sc.claim_b or None
+            )
+            error_codes.extend(a_codes)
+            warnings.extend(a_warns)
+            error_codes.extend(b_codes)
+            warnings.extend(b_warns)
+            if ch_a is not None and not a_codes and ch_a not in cited_chunks:
+                cited_chunks.append(ch_a)
+            if ch_b is not None and not b_codes and ch_b not in cited_chunks:
+                cited_chunks.append(ch_b)
+            if ch_a is not None and ch_b is not None and not a_codes and not b_codes:
+                validated_section_conflicts.append(sc)
+            for sc_txt in (sc.topic, sc.claim_a, sc.claim_b, sc.conservative_guidance):
+                if _UNNEGATED_DRIVE_PERMISSION_RE.search(normalize_for_matching(sc_txt)):
+                    error_codes.append("UNVERIFIED_DRIVE_PERMISSION")
+
+        validated_caller_conflicts: list[SourceConflict] = []
+        for sc in conflicts:
+            ch_a, a_codes, a_warns = self._validate_reference(
+                sc.source_a, chunk_map, canonical, group, claim_text=sc.claim_a or None
+            )
+            ch_b, b_codes, b_warns = self._validate_reference(
+                sc.source_b, chunk_map, canonical, group, claim_text=sc.claim_b or None
+            )
+            error_codes.extend(a_codes)
+            warnings.extend(a_warns)
+            error_codes.extend(b_codes)
+            warnings.extend(b_warns)
+            if ch_a is not None and ch_b is not None and not a_codes and not b_codes:
+                validated_caller_conflicts.append(sc)
 
         # 3. Verify manual_checks and manual_repair_actions.
         for item in sections.manual_checks:
@@ -2353,6 +2587,18 @@ class GroundingVerifier(VerifierPort):
             if ch.engine_group == group and ch.provenance_verified and ch.citation_eligible
         ]
         is_prohibited, prohib_ref = _assess_operation_prohibition(canonical, prohibition_scope)
+
+        # Verify observations for ungrounded foreign entities and inline page references against cited scope.
+        for obs in sections.observations:
+            obs_foreign = _find_ungrounded_foreign_entities(obs, prohibition_scope, ml=ml)
+            if obs_foreign:
+                error_codes.append("UNGROUNDED_FOREIGN_ENTITY")
+                for ent in obs_foreign:
+                    if ent not in ungrounded_entities:
+                        ungrounded_entities.append(ent)
+            p_codes, p_warns = self._validate_inline_page_refs(obs, prohibition_scope)
+            error_codes.extend(p_codes)
+            warnings.extend(p_warns)
 
         # 5. Verify engineering_hypotheses: exempt non-numeric prose from stem overlap,
         #    while strictly enforcing UNCITED_NUMERIC_NORM, UNSUPPORTED_CITATION, UNGROUNDED_FOREIGN_ENTITY,
@@ -2415,19 +2661,41 @@ class GroundingVerifier(VerifierPort):
                 ):
                     error_codes.append("UNVERIFIED_DRIVE_PERMISSION")
 
-        # Check limitations for ungrounded foreign entities & unconfirmed norms.
+        # Check limitations for engine violations, inline page refs, numeric norms, ML facts, and foreign entities.
         for lim in sections.limitations:
+            lim_sub, lim_cross = _detect_engine_violations(lim, canonical, group)
+            if lim_sub:
+                error_codes.append("FOREIGN_SUBMODEL_NORM")
+            if lim_cross:
+                error_codes.append("CROSS_ENGINE_CONTAMINATION")
             lim_foreign = _find_ungrounded_foreign_entities(lim, prohibition_scope, ml=ml)
             if lim_foreign:
                 error_codes.append("UNGROUNDED_FOREIGN_ENTITY")
                 for ent in lim_foreign:
                     if ent not in ungrounded_entities:
                         ungrounded_entities.append(ent)
+            p_codes, p_warns = self._validate_inline_page_refs(lim, prohibition_scope)
+            error_codes.extend(p_codes)
+            warnings.extend(p_warns)
+            q_codes, q_warns, _ = self._validate_quantities_against_chunks(
+                lim,
+                engine_model=canonical,
+                engine_group=group,
+                cited_chunks=prohibition_scope,
+                all_retrieved=retrieved_chunks,
+                ml=ml,
+                context_label="разделе ограничений",
+            )
+            error_codes.extend(q_codes)
+            warnings.extend(q_warns)
+            ml_codes, ml_warns = _validate_ml_text_claims(lim, ml, strict_none_keywords=False)
+            error_codes.extend(ml_codes)
+            warnings.extend(ml_warns)
 
         # 7. Dual-source conflict handling (non-blocking PASS when both sources are honestly disclosed).
-        all_conflicts = self._merge_conflicts(canonical, retrieved_chunks, conflicts)
+        all_conflicts = self._merge_conflicts(canonical, retrieved_chunks, validated_caller_conflicts)
         for conflict in all_conflicts:
-            if not self._answer_discloses_conflict(sections, conflict):
+            if not self._answer_discloses_conflict(sections, conflict, validated_section_conflicts):
                 error_codes.append("CONFLICT_SILENTLY_SUPPRESSED")
                 warnings.append(
                     f"Противоречие между {conflict.source_a.manual} (стр. {conflict.source_a.pdf_page}) и "
@@ -2494,6 +2762,28 @@ class GroundingVerifier(VerifierPort):
                 checked_documents=checked_docs,
                 recommendation_text=(
                     f"Код {draft.anomaly_type} физически несовместим с конструкцией двигателя {canonical}; "
+                    "требуется очная дефектовка вне системы."
+                ),
+            )
+            return VerificationResult(
+                passed=False,
+                error_codes=list(dict.fromkeys(error_codes)),
+                warnings=warnings,
+                conflicts=[],
+                evidence_gap=evidence_gap,
+                explicit_dispatch_prohibition=False,
+                prohibition_reference=None,
+                ungrounded_entities=[],
+            )
+        if cap_status == CapabilityStatus.NOT_COVERED_IN_ENGINE_MANUAL:
+            error_codes.append("NOT_COVERED_IN_ENGINE_MANUAL")
+            evidence_gap = ManualEvidenceGap(
+                reason_code="NOT_COVERED_IN_ENGINE_MANUAL",
+                engine_model=canonical,
+                fault_code=draft.anomaly_type,
+                checked_documents=checked_docs,
+                recommendation_text=(
+                    f"Узел по коду {draft.anomaly_type} не покрыт руководством двигателя {canonical}; "
                     "требуется очная дефектовка вне системы."
                 ),
             )
@@ -2593,6 +2883,17 @@ class GroundingVerifier(VerifierPort):
             error_codes.append("UNVERIFIED_DRIVE_PERMISSION")
         if not is_prohibited and _OPERATION_BAN_EXPLICIT_RE.search(draft.conclusion):
             error_codes.append("UNVERIFIED_OPERATION_PROHIBITION")
+        if is_prohibited and _FALSE_NO_BAN_CLAIM_RE.search(draft.conclusion):
+            error_codes.append("CONDITION_POLARITY_INVERSION")
+            warnings.append(
+                "В заключении указано отсутствие запрета при наличии прямого запрета эксплуатации в руководстве."
+            )
+        concl_ml_codes, concl_ml_warns = _validate_ml_text_claims(draft.conclusion, ml, strict_none_keywords=False)
+        error_codes.extend(concl_ml_codes)
+        warnings.extend(concl_ml_warns)
+        concl_p_codes, concl_p_warns = self._validate_inline_page_refs(draft.conclusion, cited_chunks)
+        error_codes.extend(concl_p_codes)
+        warnings.extend(concl_p_warns)
         concl_foreign = _find_ungrounded_foreign_entities(draft.conclusion, cited_chunks, ml=ml)
         if concl_foreign:
             error_codes.append("UNGROUNDED_FOREIGN_ENTITY")
@@ -2600,33 +2901,25 @@ class GroundingVerifier(VerifierPort):
                 if ent not in ungrounded_entities:
                     ungrounded_entities.append(ent)
 
-        stripped_concl = _strip_authorized_metadata(
+        concl_q_codes, concl_q_warns, concl_qtys = self._validate_quantities_against_chunks(
             draft.conclusion,
             engine_model=canonical,
-            chunks=cited_chunks,
+            engine_group=group,
+            cited_chunks=cited_chunks,
+            all_retrieved=retrieved_chunks,
             ml=ml,
+            context_label="заключении черновика",
         )
-        if _SCALED_OR_FOREIGN_UNIT_RE.search(normalize_for_matching(stripped_concl)):
-            error_codes.append("UNCITED_NUMERIC_NORM")
-        concl_qtys = extract_quantities(stripped_concl, allow_table_header_inheritance=False)
-        if concl_qtys:
-            for cq in concl_qtys:
-                supported_any = False
-                for ch in cited_chunks:
-                    if not ch.numeric_norms_eligible:
-                        continue
-                    a_src, _ = _partition_source_clauses_for_submodel(ch.text, canonical, group)
-                    a_no_hdr = _strip_chunk_printed_page_headers(a_src, _extract_chunk_printed_pages(ch))
-                    a_norm = normalize_pdf_source_quantities(normalize_for_matching(a_no_hdr))
-                    a_qtys = extract_quantities(a_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
-                    if _quantity_supported_by_source(cq, a_qtys, a_norm):
-                        supported_any = True
-                        break
-                if not supported_any:
-                    error_codes.append("UNCITED_NUMERIC_NORM")
-                    warnings.append(f"Неподтверждённая норма '{cq.raw}' в заключении черновика.")
-        elif not allow_plain_conclusion and cited_chunks:
+        error_codes.extend(concl_q_codes)
+        warnings.extend(concl_q_warns)
+        if not concl_qtys and not allow_plain_conclusion and cited_chunks:
             # Verify conclusion is grounded in cited manual chunks or pinned ML description/title.
+            stripped_concl = _strip_authorized_metadata(
+                draft.conclusion,
+                engine_model=canonical,
+                chunks=cited_chunks,
+                ml=ml,
+            )
             combined_stems = _target_unit_stems(ml)
             for ch in cited_chunks:
                 combined_stems.update(tokenize_and_stem(ch.text))
@@ -2643,6 +2936,13 @@ class GroundingVerifier(VerifierPort):
                 error_codes.append("FOREIGN_SUBMODEL_NORM")
             if p_cross:
                 error_codes.append("CROSS_ENGINE_CONTAMINATION")
+            p_foreign = _find_ungrounded_foreign_entities(part, cited_chunks, ml=ml)
+            if p_foreign:
+                error_codes.append("UNGROUNDED_FOREIGN_ENTITY")
+                warnings.append(f"Неподтверждённые инородные сущности в запчасти {part!r}: {p_foreign}.")
+                for ent in p_foreign:
+                    if ent not in ungrounded_entities:
+                        ungrounded_entities.append(ent)
             for sku_m in PART_SKU_RE.finditer(part):
                 if sku_m.group(0) not in cited_text_joined:
                     error_codes.append("UNSUPPORTED_SPARE_PART")
@@ -2659,18 +2959,6 @@ class GroundingVerifier(VerifierPort):
                 if not part_supported:
                     error_codes.append("UNSUPPORTED_SPARE_PART")
                     warnings.append(f"Запчасть {part!r} не подтверждена цитируемыми фрагментами.")
-
-        if cap_status == CapabilityStatus.NOT_COVERED_IN_ENGINE_MANUAL and error_codes and evidence_gap is None:
-            evidence_gap = ManualEvidenceGap(
-                reason_code="NOT_COVERED_IN_ENGINE_MANUAL",
-                engine_model=canonical,
-                fault_code=draft.anomaly_type,
-                checked_documents=checked_docs,
-                recommendation_text=(
-                    f"Узел по коду {draft.anomaly_type} не покрыт руководством двигателя {canonical}; "
-                    "рекомендуется внепродуктовая дефектовка."
-                ),
-            )
 
         dedup_codes = list(dict.fromkeys(error_codes))
         dedup_warns = list(dict.fromkeys(warnings))
@@ -2757,7 +3045,7 @@ class GroundingVerifier(VerifierPort):
 
         if ml.status != "anomaly" or not ml.anomaly_type:
             return []
-        if self._registry.get_capability_status(canonical, ml.anomaly_type) == CapabilityStatus.PHYSICALLY_IMPOSSIBLE:
+        if self._registry.get_capability_status(canonical, ml.anomaly_type) != CapabilityStatus.SUPPORTED_IN_MANUAL:
             return []
 
         all_conflicts = self._merge_conflicts(canonical, retrieved_chunks, conflicts)
@@ -2801,14 +3089,6 @@ class GroundingVerifier(VerifierPort):
             sentences = _split_source_sentences(allowed_no_hdr)
             if not sentences:
                 continue
-
-            # Gather mandatory preconditions from this same chunk.
-            chunk_conditions: list[str] = []
-            for sent in sentences:
-                for m in _MANDATORY_CONDITION_RE.finditer(sent):
-                    cond_val = m.group(0).strip()
-                    if cond_val and cond_val.lower() not in {c.lower() for c in chunk_conditions}:
-                        chunk_conditions.append(cond_val)
 
             for s_idx, sent in enumerate(sentences):
                 clean_sent = normalize_oem_text(sent).strip()
@@ -2869,24 +3149,58 @@ class GroundingVerifier(VerifierPort):
                 if unit_stems and rel_overlap == 0:
                     continue
 
-                # Collect required conditions already in sentence or mandatory on the same chunk.
+                # Collect preconditions present in work_sent, inheriting non-conflicting preconditions only from
+                # a section heading or immediately preceding setup/same-topic sentence.
                 item_conds: list[str] = []
                 for m in _MANDATORY_CONDITION_RE.finditer(work_sent):
                     cv = m.group(0).strip()
                     if cv.lower() not in {c.lower() for c in item_conds}:
                         item_conds.append(cv)
-                for cond in chunk_conditions:
-                    if cond.lower() in {c.lower() for c in item_conds}:
-                        continue
+
+                parent_sents: list[str] = []
+                if s_idx > 0:
+                    head_sent = sentences[0]
+                    if not _CHECK_VERB_RE.search(head_sent) and not _REPAIR_CLASSIFICATION_RE.search(head_sent):
+                        parent_sents.append(head_sent)
+                    prev_sent = sentences[s_idx - 1]
+                    if prev_sent not in parent_sents:
+                        prev_is_setup = not _CHECK_VERB_RE.search(prev_sent) and not _REPAIR_CLASSIFICATION_RE.search(
+                            prev_sent
+                        )
+                        prev_topic = set(tokenize_and_stem(prev_sent)) - _GENERIC_UNIT_STOP_STEMS
+                        work_topic = sent_stems - _GENERIC_UNIT_STOP_STEMS
+                        if prev_is_setup or len(prev_topic & work_topic) >= 2:
+                            parent_sents.append(prev_sent)
+
+                inherited_conditions: list[str] = []
+                for p_sent in parent_sents:
+                    for m in _MANDATORY_CONDITION_RE.finditer(p_sent):
+                        cond_val = m.group(0).strip()
+                        if cond_val and cond_val.lower() not in {c.lower() for c in inherited_conditions}:
+                            inherited_conditions.append(cond_val)
+
+                for cond in inherited_conditions:
                     cond_low = cond.lower()
-                    if cond_low in work_sent.lower():
+                    if cond_low in {c.lower() for c in item_conds}:
+                        continue
+                    work_low = work_sent.lower()
+                    if cond_low in work_low:
                         item_conds.append(cond)
-                    elif re.search(
-                        r"холодн\w*\s+двигател|прогрет\w*\s+двигател|остановлен\w*\s+двигател|не\s+разбирая",
+                        continue
+                    if not re.search(
+                        r"холодн\w*\s+двигател|прогрет\w*\s+двигател|остановлен\w*\s+двигател|"
+                        r"неработающ\w*\s+двигател|не\s+разбирая",
                         cond_low,
                     ):
-                        work_sent = f"{work_sent.rstrip('.')} ({cond})."
-                        item_conds.append(cond)
+                        continue
+                    is_thermal = bool(re.search(r"холодн\w*|горяч\w*|прогрет\w*", cond_low))
+                    if is_thermal and re.search(r"холодн\w*|горяч\w*|прогрет\w*", work_low):
+                        continue
+                    is_stopped = bool(re.search(r"остановлен\w*|неработающ\w*", cond_low))
+                    if is_stopped and re.search(r"остановлен\w*|неработающ\w*|работающ\w*|заглушен\w*", work_low):
+                        continue
+                    work_sent = f"{work_sent.rstrip('.')} ({cond})."
+                    item_conds.append(cond)
 
                 # Skip if numeric norms exist on a chunk whose OCR numeric confidence failed.
                 if (

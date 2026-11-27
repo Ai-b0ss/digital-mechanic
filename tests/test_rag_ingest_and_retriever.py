@@ -100,6 +100,16 @@ def test_t_rag_02_pure_stdlib_synthetic_pdf_and_rotate_90_table_extraction(tmp_p
     assert "Крышки коренных" in rows_joined
     assert "| Соединение |" in page.text
 
+    # Reconstructing the page from multi-chunk snapshot storage preserves exact table count without duplication.
+    from rag.index_store import IndexStore
+    from rag.pdf_ingest import ingest_manuals_to_snapshot
+
+    idx_dir = tmp_path / "rot_idx"
+    ingest_manuals_to_snapshot([manual], tmp_path, idx_dir, snapshot_id="rot_v1")
+    reloaded = IndexStore.load(idx_dir, verify_integrity=True).get_page(manual.document_id, 1)
+    assert reloaded is not None
+    assert len(reloaded.tables) == len(page.tables) == 1
+
 
 def test_t_rag_03_tiled_scan_single_full_page_render_logo_filter_and_diagram_labels(
     tmp_path: Path,
@@ -191,9 +201,13 @@ def test_t_rag_04_dense_cad_primitives_bypass_lattice_via_tier2_clustering(
     assert "180 Н·м" in pages[0].tables[0]["markdown"]
 
 
-def test_t_rag_05_atomic_snapshot_staging_content_hash_and_current_flip(tmp_path: Path) -> None:
-    """T-RAG-05: Atomic staging validates chunks_content_sha256, flips CURRENT.json, leaves no diagrams.jsonl."""
+def test_t_rag_05_atomic_snapshot_staging_content_hash_and_current_flip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T-RAG-05: Atomic staging validates hashes, flips CURRENT.json, confines paths, and rolls back on failure."""
     from fixtures.synthetic_pdf import build_text_pdf
+    from rag import index_store as idx_mod
     from rag.index_store import (
         IndexIntegrityError,
         IndexStore,
@@ -258,6 +272,73 @@ def test_t_rag_05_atomic_snapshot_staging_content_hash_and_current_flip(tmp_path
     assert current["snapshot_id"] == "build_v1"
     assert not (index_dir / "snapshots" / "build_bad").exists()
 
+    # Sibling-directory prefix traversal (../idx_outside/...) is rejected by strict path confinement.
+    outside_dir = tmp_path / "idx_outside"
+    ingest_manuals_to_snapshot([manual], pdf_dir, outside_dir, snapshot_id="ext_snap")
+    escape_dir = tmp_path / "idx_escape"
+    escape_dir.mkdir()
+    (escape_dir / "CURRENT.json").write_text(
+        json.dumps(
+            {
+                "snapshot_id": "ext_snap",
+                "manifest_path": "../idx_outside/snapshots/ext_snap/manifest.json",
+                "chunks_path": "../idx_outside/snapshots/ext_snap/chunks.jsonl",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(IndexIntegrityError):
+        IndexStore.load(escape_dir, verify_integrity=True)
+
+    # Same-ID overwrite restores previous snapshot directory when CURRENT.json write fails.
+    p2 = build_text_pdf(
+        pdf_dir / "syn_g1_v2.pdf",
+        [["На холодном двигателе ЯМЗ-236М2 проверить тепловой зазор клапанов 0,30–0,35 мм."]],
+    )
+    manual_v2 = _make_synthetic_manual("G1-YAMZ236M2-OP", "G1", ("ЯМЗ-236М2",), p2.name, 1)
+    orig_atomic = idx_mod._atomic_write_json
+
+    def _fail_current_write(target_path: Path, payload: dict) -> None:
+        if target_path.name == "CURRENT.json":
+            raise OSError("simulated CURRENT.json write error")
+        orig_atomic(target_path, payload)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(idx_mod, "_atomic_write_json", _fail_current_write)
+        with pytest.raises(OSError):
+            ingest_manuals_to_snapshot([manual_v2], pdf_dir, index_dir, snapshot_id="build_v1")
+
+    restored = IndexStore.load(index_dir, verify_integrity=True)
+    assert restored.manifest.index_version == manifest_v1.index_version
+    assert "0,25–0,30" in restored.chunks[0].text
+
+    # Successful same-ID overwrite atomically updates snapshot and CURRENT.json.
+    manifest_v2 = ingest_manuals_to_snapshot([manual_v2], pdf_dir, index_dir, snapshot_id="build_v1")
+    assert manifest_v2.index_version != manifest_v1.index_version
+    updated = IndexStore.load(index_dir, verify_integrity=True)
+    assert updated.manifest.index_version == manifest_v2.index_version
+
+    # Tampered CURRENT.json index_version, snapshot_id mismatch, and citable_chunks mismatch fail integrity load.
+    cur_path = index_dir / "CURRENT.json"
+    cur_good = json.loads(cur_path.read_text(encoding="utf-8"))
+    cur_path.write_text(json.dumps({**cur_good, "index_version": "idx-0000000000000000"}), encoding="utf-8")
+    with pytest.raises(IndexIntegrityError):
+        IndexStore.load(index_dir, verify_integrity=True)
+
+    cur_path.write_text(json.dumps(cur_good), encoding="utf-8")
+    man_path = index_dir / "snapshots" / "build_v1" / "manifest.json"
+    man_good = json.loads(man_path.read_text(encoding="utf-8"))
+    man_path.write_text(json.dumps({**man_good, "snapshot_id": "other_snap"}), encoding="utf-8")
+    with pytest.raises(IndexIntegrityError):
+        IndexStore.load(index_dir, verify_integrity=True)
+
+    man_path.write_text(json.dumps({**man_good, "citable_chunks": 0}), encoding="utf-8")
+    with pytest.raises(IndexIntegrityError):
+        IndexStore.load(index_dir, verify_integrity=True)
+
+    man_path.write_text(json.dumps(man_good), encoding="utf-8")
+    assert IndexStore.load(index_dir, verify_integrity=True).manifest.index_version == manifest_v2.index_version
+
 
 def test_t_rag_06_engine_locked_bm25_across_all_four_groups() -> None:
     """T-RAG-06: Engine-locked BM25+ returns strictly same-engine documents across G1..G4."""
@@ -312,6 +393,16 @@ def test_t_rag_07_oem_synonym_expansion_egr_and_abbreviations() -> None:
 
     res_g4 = retriever.search("ЗМЗ-40905.10", "проверка ДМРВ", top_k=4)
     assert any(ch.pdf_page == 77 and ch.document_id == "G4-ZMZ409-COMB" for ch in res_g4.chunks)
+
+    # Query-intent words ("проверка") do not cause false coverage refusal when OEM synonyms match.
+    res_g2_tnvd = retriever.search("ЯМЗ-536", "Проверка топливоподачи и ТНВД на двигателе ЯМЗ-536", top_k=6)
+    assert res_g2_tnvd.coverage_refusal_reason is None
+    assert any(ch.document_id == "G2-YAMZ536-OP" and ch.pdf_page == 112 for ch in res_g2_tnvd.chunks)
+
+    # Out-of-corpus query starting with "Проверка" still triggers clean LOW_LEXICAL_COVERAGE refusal.
+    res_ood = retriever.search("ЗМЗ-5234.10", "Проверка объема трансмиссионного масла коробки передач ЗМЗ-5234.10")
+    assert res_ood.chunks == []
+    assert res_ood.coverage_refusal_reason == "LOW_LEXICAL_COVERAGE"
 
 
 def test_t_rag_08_fault_code_stripped_before_layer2_coverage_refusal() -> None:

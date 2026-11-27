@@ -466,7 +466,7 @@ def chunk_indexed_page(
             merged.append((txt, False))
 
     records: list[dict[str, Any]] = []
-    for c_idx, (txt, is_tbl) in enumerate(merged, start=1):
+    for c_idx, (txt, _is_tbl) in enumerate(merged, start=1):
         chunk_labels = extract_diagram_labels(txt) or page.diagram_labels
         records.append(
             {
@@ -490,7 +490,7 @@ def chunk_indexed_page(
                 "rotation_deg": page.rotation_deg,
                 "ocr_confidence": page.ocr_confidence,
                 "ocr_min_numeric_confidence": page.ocr_min_numeric_confidence,
-                "tables": page.tables if (is_tbl or c_idx == 1) else [],
+                "tables": page.tables if c_idx == 1 else [],
             }
         )
     return records
