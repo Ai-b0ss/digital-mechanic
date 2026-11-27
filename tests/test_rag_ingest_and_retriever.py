@@ -620,3 +620,386 @@ def test_t_rag_15_two_pdf_sibling_diversity_slot_retrieves_both_g1_manuals() -> 
     assert div_res.sibling_diversity_applied is True
     assert {"G1-YAMZ236M2-OP", "G1-YAMZ236M2-REP"} == {ch.document_id for ch in div_res.chunks}
     assert any(c.conflict_kind == "condition_polarity" for c in div_res.conflicts)
+
+
+def _make_tiled_images(tile_count: int = 61) -> tuple:
+    from fixtures.synthetic_pdf import SyntheticImageSpec
+
+    tile_h = 700.0 / max(1, tile_count)
+    return tuple(
+        SyntheticImageSpec(
+            name=f"Tile{i}",
+            width=240,
+            height=10,
+            x=40.0,
+            y=70.0 + i * tile_h,
+            draw_width=515.0,
+            draw_height=tile_h,
+            gray_level=205 + (i % 15),
+        )
+        for i in range(tile_count)
+    )
+
+
+def test_ocr_required_and_page_number_only_pages_are_ineligible_without_ocr_text(tmp_path: Path) -> None:
+    """Page-number-only and low-text OCR-required pages stay citation/norm ineligible when OCR is noop or empty."""
+    from contracts.models import GroundedItem, StructuredDiagnosticSections
+    from fixtures.synthetic_pdf import SyntheticImageSpec, SyntheticPageSpec, write_synthetic_pdf
+    from rag.index_store import IndexStore
+    from rag.pdf_ingest import (
+        CallableOcrBackend,
+        NoopOcrBackend,
+        OcrPageOutput,
+        extract_pdf_document,
+        ingest_manuals_to_snapshot,
+    )
+    from rag.retriever import BM25ManualRetriever
+    from rag.verifier import GroundingVerifier
+
+    logo = SyntheticImageSpec(
+        name="Logo0",
+        width=160,
+        height=50,
+        x=40.0,
+        y=760.0,
+        draw_width=120.0,
+        draw_height=38.0,
+        gray_level=185,
+    )
+    tiles_61 = _make_tiled_images(61)
+    pages_spec = [
+        # Page 1: Normal native page with small logo and valid numeric norm.
+        SyntheticPageSpec(
+            images=(logo,),
+            text_items=(
+                (50.0, 700.0, "На холодном двигателе ЯМЗ-236М2 проверить зазор клапанов 0,25–0,30 мм.", 11.0),
+            ),
+        ),
+        # Page 2: 61 raster tiles with bare page number only.
+        SyntheticPageSpec(
+            images=tiles_61,
+            text_items=((290.0, 30.0, "49", 10.0),),
+        ),
+        # Page 3: 61 raster tiles with very short caption and page number (<25 clean chars).
+        SyntheticPageSpec(
+            images=tiles_61,
+            text_items=((50.0, 700.0, "Рис. 15", 11.0), (290.0, 30.0, "50", 10.0)),
+        ),
+        # Page 4: Mixed low-text header (25..79 clean chars) over 61 raster tiles (>=60% coverage).
+        SyntheticPageSpec(
+            images=tiles_61,
+            text_items=(
+                (50.0, 780.0, "Таблица 7. Моменты затяжки соединений", 11.0),
+                (290.0, 30.0, "62", 10.0),
+            ),
+        ),
+        # Page 5: Standalone page-number-only page with zero images.
+        SyntheticPageSpec(
+            text_items=((260.0, 30.0, "стр. 65", 10.0),),
+        ),
+        # Page 6: Pure tiled raster scan with empty native text.
+        SyntheticPageSpec(
+            images=tiles_61,
+        ),
+    ]
+    pdf_dir = tmp_path / "pdfs"
+    pdf_path = write_synthetic_pdf(pdf_dir / "ocr_eligibility_cases.pdf", pages_spec)
+    manual = _make_synthetic_manual("G1-YAMZ236M2-REP", "G1", ("ЯМЗ-236М2",), pdf_path.name, len(pages_spec))
+
+    # 1. NoopOcrBackend: only native Page 1 is eligible; Pages 2..6 are ineligible.
+    noop_pages = extract_pdf_document(manual, pdf_path, ocr_backend=NoopOcrBackend(), dpi=260)
+    assert len(noop_pages) == 6
+    assert noop_pages[0].extraction_mode == "native"
+    assert noop_pages[0].numeric_norms_eligible is True
+    for page_obj in noop_pages[1:]:
+        assert page_obj.extraction_mode == "native"
+        assert page_obj.numeric_norms_eligible is False
+
+    noop_idx = tmp_path / "idx_noop"
+    noop_manifest = ingest_manuals_to_snapshot(
+        [manual],
+        pdf_dir,
+        noop_idx,
+        snapshot_id="noop_v1",
+        ocr_backend=NoopOcrBackend(),
+        dpi=260,
+    )
+    assert noop_manifest.total_pages == 6
+    assert noop_manifest.total_chunks == 5
+    assert noop_manifest.citable_chunks == 1
+
+    noop_store = IndexStore.load(noop_idx, verify_integrity=True)
+    by_page = {ch.pdf_page: ch for ch in noop_store.chunks}
+    assert set(by_page.keys()) == {1, 2, 3, 4, 5}
+    assert by_page[1].citation_eligible is True
+    assert by_page[1].numeric_norms_eligible is True
+    assert by_page[1].provenance_verified is True
+    for pg in (2, 3, 4, 5):
+        assert by_page[pg].citation_eligible is False
+        assert by_page[pg].numeric_norms_eligible is False
+        assert by_page[pg].provenance_verified is True
+
+    retriever = BM25ManualRetriever(noop_store)
+    hit_native = retriever.search("ЯМЗ-236М2", "тепловой зазор клапанов", top_k=4)
+    assert [ch.pdf_page for ch in hit_native.chunks] == [1]
+    assert retriever.search("ЯМЗ-236М2", "Таблица 7 моменты затяжки соединений", top_k=4).chunks == []
+    assert retriever.search("ЯМЗ-236М2", "49", top_k=4).chunks == []
+
+    verifier = GroundingVerifier()
+    ineligible_ref = by_page[4].to_ticket_reference("Таблица 7. Моменты затяжки соединений")
+    ineligible_item = GroundedItem(
+        text="Проверить моменты затяжки соединений по таблице 7.",
+        references=[ineligible_ref],
+        item_kind="check",
+        required_conditions=[],
+    )
+    ver_res = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        StructuredDiagnosticSections(
+            observations=[],
+            engineering_hypotheses=[],
+            manual_checks=[ineligible_item],
+            manual_repair_actions=[],
+            citations=[ineligible_ref],
+            limitations=[],
+            source_conflicts=[],
+        ),
+        [by_page[4]],
+        [],
+        ml=None,
+    )
+    assert ver_res.passed is False
+
+    # 2. OCR backend returning empty/whitespace produces the same strict ineligibility.
+    empty_seen_pages: list[int] = []
+
+    def _empty_ocr(_img: object, pdf_page: int, _rot: int) -> OcrPageOutput:
+        empty_seen_pages.append(pdf_page)
+        return OcrPageOutput(text="   \n  " if pdf_page % 2 == 0 else "", confidence=None, min_numeric_confidence=None)
+
+    empty_idx = tmp_path / "idx_empty_ocr"
+    empty_manifest = ingest_manuals_to_snapshot(
+        [manual],
+        pdf_dir,
+        empty_idx,
+        snapshot_id="empty_ocr_v1",
+        ocr_backend=CallableOcrBackend(_empty_ocr),
+        dpi=260,
+    )
+    assert empty_seen_pages == [2, 3, 4, 5, 6]
+    assert empty_manifest.citable_chunks == 1
+    empty_store = IndexStore.load(empty_idx, verify_integrity=True)
+    for ch in empty_store.chunks:
+        if ch.pdf_page == 1:
+            assert ch.citation_eligible is True and ch.numeric_norms_eligible is True
+        else:
+            assert ch.citation_eligible is False and ch.numeric_norms_eligible is False
+
+    # 3. OCR echoing only page numbers or punctuation at high confidence stays ineligible.
+    def _page_num_only_ocr(_img: object, pdf_page: int, _rot: int) -> OcrPageOutput:
+        mapping = {
+            2: "49",
+            3: "— 50 —",
+            4: "Страница 62 из 287",
+            5: "...",
+            6: "49",
+        }
+        return OcrPageOutput(text=mapping[pdf_page], confidence=0.96, min_numeric_confidence=0.95)
+
+    echo_idx = tmp_path / "idx_echo_ocr"
+    echo_manifest = ingest_manuals_to_snapshot(
+        [manual],
+        pdf_dir,
+        echo_idx,
+        snapshot_id="echo_ocr_v1",
+        ocr_backend=CallableOcrBackend(_page_num_only_ocr),
+        dpi=260,
+    )
+    assert echo_manifest.citable_chunks == 1
+    echo_store = IndexStore.load(echo_idx, verify_integrity=True)
+    for ch in echo_store.chunks:
+        if ch.pdf_page == 1:
+            assert ch.citation_eligible is True and ch.numeric_norms_eligible is True
+        else:
+            assert ch.citation_eligible is False and ch.numeric_norms_eligible is False
+            reconstructed = echo_store.get_page(manual.document_id, ch.pdf_page)
+            assert reconstructed is not None
+            assert reconstructed.extraction_mode == "native"
+            assert reconstructed.ocr_confidence is None
+            assert reconstructed.ocr_min_numeric_confidence is None
+            assert reconstructed.numeric_norms_eligible is False
+
+
+def test_ocr_sufficient_confidence_and_native_pages_preserve_eligibility_and_strict_checks(
+    tmp_path: Path,
+) -> None:
+    """Meaningful OCR text with sufficient confidence and native normal pages emit eligible chunks."""
+    from fixtures.synthetic_pdf import SyntheticImageSpec, SyntheticPageSpec, write_synthetic_pdf
+    from rag.index_store import IndexStore
+    from rag.pdf_ingest import (
+        CallableOcrBackend,
+        NoopOcrBackend,
+        OcrPageOutput,
+        chunk_indexed_page,
+        compute_file_sha256,
+        extract_pdf_document,
+        ingest_manuals_to_snapshot,
+    )
+    from rag.retriever import BM25ManualRetriever
+
+    tiles_61 = _make_tiled_images(61)
+    large_diagram = SyntheticImageSpec(
+        name="Diag0",
+        width=500,
+        height=500,
+        x=40.0,
+        y=80.0,
+        draw_width=515.0,
+        draw_height=620.0,
+        gray_level=215,
+    )
+    pages_spec = [
+        # Page 1: Normal native page with rich text (>=80 clean chars) and large diagram (no OCR needed).
+        SyntheticPageSpec(
+            images=(large_diagram,),
+            text_items=(
+                (50.0, 790.0, "На прогретом двигателе ЯМЗ-236М2 проверить давление масла в системе смазки.", 11.0),
+                (50.0, 770.0, "Номинальное давление масла составляет 4,0–7,0 кгс/см², Рис. 8.", 11.0),
+            ),
+        ),
+        # Page 2: 61 raster tiles + bare page number "49" -> OCR yields meaningful norm with high confidence.
+        SyntheticPageSpec(
+            images=tiles_61,
+            text_items=((290.0, 30.0, "49", 10.0),),
+        ),
+        # Page 3: Mixed low-text header + 61 tiles -> OCR yields table text with high confidence.
+        SyntheticPageSpec(
+            images=tiles_61,
+            text_items=((50.0, 780.0, "Таблица 7. Моменты затяжки болтов ГБЦ", 11.0),),
+        ),
+        # Page 4: 61 raster tiles + bare page number "50" -> OCR yields meaningful text with low numeric confidence.
+        SyntheticPageSpec(
+            images=tiles_61,
+            text_items=((290.0, 30.0, "50", 10.0),),
+        ),
+    ]
+    pdf_dir = tmp_path / "pdfs"
+    pdf_path = write_synthetic_pdf(pdf_dir / "ocr_positive_and_native.pdf", pages_spec)
+    actual_sha = compute_file_sha256(pdf_path)
+    manual = _make_synthetic_manual(
+        "G1-YAMZ236M2-REP", "G1", ("ЯМЗ-236М2",), pdf_path.name, len(pages_spec)
+    ).model_copy(update={"sha256": actual_sha})
+
+    def _ocr_backend(_img: object, pdf_page: int, _rot: int) -> OcrPageOutput:
+        if pdf_page == 2:
+            return OcrPageOutput(
+                text="Момент затяжки болтов крепления головки блока цилиндров 135 ± 15 Н·м.",
+                confidence=0.93,
+                min_numeric_confidence=0.89,
+            )
+        if pdf_page == 3:
+            return OcrPageOutput(
+                text="Крышки коренных подшипников затягивать моментом 240 ± 20 Н·м.",
+                confidence=0.91,
+                min_numeric_confidence=0.86,
+            )
+        if pdf_page == 4:
+            return OcrPageOutput(
+                text="Осмотреть прокладку и проверить зазор 0,25 мм на холодном двигателе.",
+                confidence=0.84,
+                min_numeric_confidence=0.62,
+            )
+        raise AssertionError(f"Unexpected OCR invocation on native page {pdf_page}")
+
+    idx_dir = tmp_path / "idx_ok"
+    manifest = ingest_manuals_to_snapshot(
+        [manual],
+        pdf_dir,
+        idx_dir,
+        snapshot_id="ocr_ok_v1",
+        ocr_backend=CallableOcrBackend(_ocr_backend),
+        dpi=260,
+        validate_hashes_and_pages=True,
+    )
+    assert manifest.total_pages == 4
+    assert manifest.total_chunks == 4
+    assert manifest.citable_chunks == 4
+
+    store = IndexStore.load(idx_dir, verify_integrity=True)
+    by_page = {ch.pdf_page: ch for ch in store.chunks}
+
+    # Page 1: native normal page preserved.
+    assert by_page[1].citation_eligible is True
+    assert by_page[1].numeric_norms_eligible is True
+    assert "4,0–7,0 кгс/см²" in by_page[1].text
+
+    # Page 2: 61-tile page-number-only page recovered via high-confidence OCR.
+    assert by_page[2].citation_eligible is True
+    assert by_page[2].numeric_norms_eligible is True
+    assert "135 ± 15 Н·м" in by_page[2].text
+    assert by_page[2].text.strip() != "49"
+
+    # Page 3: mixed page combines native header and high-confidence OCR body.
+    assert by_page[3].citation_eligible is True
+    assert by_page[3].numeric_norms_eligible is True
+    assert "Таблица 7" in by_page[3].text and "240 ± 20 Н·м" in by_page[3].text
+
+    # Page 4: low numeric OCR confidence stays citation-eligible for prose but blocks numeric norms.
+    assert by_page[4].citation_eligible is True
+    assert by_page[4].numeric_norms_eligible is False
+
+    # Retriever returns OCR-recovered page 2 and native page 1.
+    retriever = BM25ManualRetriever(store)
+    res_torque = retriever.search("ЯМЗ-236М2", "момент затяжки болтов головки блока цилиндров", top_k=4)
+    assert any(ch.pdf_page == 2 for ch in res_torque.chunks)
+    res_oil = retriever.search("ЯМЗ-236М2", "давление масла в системе смазки", top_k=4)
+    assert any(ch.pdf_page == 1 for ch in res_oil.chunks)
+
+    # Trailing standalone page-number block after a table chunk is marked non-citable without affecting the table chunk.
+    extracted_native = extract_pdf_document(manual, pdf_path, ocr_backend=NoopOcrBackend(), dpi=260)[0]
+    table_plus_pagenum = extracted_native.model_copy(
+        update={
+            "text": (
+                "| Соединение | Момент |\n"
+                "| --- | --- |\n"
+                "| Болты ГБЦ | 135 ± 15 Н·м |\n\n"
+                "49"
+            ),
+            "extraction_mode": "native",
+            "numeric_norms_eligible": True,
+        }
+    )
+    split_chunks = chunk_indexed_page(
+        manual,
+        table_plus_pagenum,
+        document_sha256=actual_sha,
+        document_version="G1-YAMZ236M2-REP@test",
+        index_version="idx-test",
+    )
+    assert len(split_chunks) == 2
+    assert split_chunks[0]["citation_eligible"] is True
+    assert split_chunks[0]["numeric_norms_eligible"] is True
+    assert split_chunks[1]["text"] == "49"
+    assert split_chunks[1]["citation_eligible"] is False
+    assert split_chunks[1]["numeric_norms_eligible"] is False
+
+    # Strict SHA-256 and physical page-count validation reject mismatches.
+    bad_sha_manual = manual.model_copy(update={"sha256": "0" * 64})
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        ingest_manuals_to_snapshot(
+            [bad_sha_manual],
+            pdf_dir,
+            tmp_path / "idx_bad_sha",
+            ocr_backend=NoopOcrBackend(),
+            validate_hashes_and_pages=True,
+        )
+
+    bad_pages_manual = manual.model_copy(update={"pages": len(pages_spec) + 1})
+    with pytest.raises(ValueError, match="Page count mismatch"):
+        ingest_manuals_to_snapshot(
+            [bad_pages_manual],
+            pdf_dir,
+            tmp_path / "idx_bad_pages",
+            ocr_backend=NoopOcrBackend(),
+            validate_hashes_and_pages=True,
+        )
