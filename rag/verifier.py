@@ -39,6 +39,7 @@ from rag.text_norm import (
     normalize_for_matching,
     normalize_oem_text,
     normalize_pdf_source_quantities,
+    partition_source_clauses_for_submodel,
     stem_word,
     tokenize_and_stem,
 )
@@ -1300,80 +1301,13 @@ def _detect_engine_violations(
     return sorted(set(submodel_hits)), sorted(set(cross_hits))
 
 
-@lru_cache(maxsize=2048)
 def _partition_source_clauses_for_submodel(
     chunk_text: str,
     locked_engine_model: str,
     locked_group: EngineGroup,
 ) -> tuple[str, str]:
     """Split chunk_text into (applicable_text, excluded_foreign_submodel_text) at clause/row granularity."""
-    segments: list[str] = []
-    for raw_line in chunk_text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("|") and "|" in line:
-            segments.append(line)
-            continue
-        parts = re.split(r"(?<=[.!?])\s+|;\s*", line)
-        segments.extend(p.strip() for p in parts if p.strip())
-
-    allowed_parts: list[str] = []
-    excluded_parts: list[str] = []
-
-    for seg in segments:
-        seg_no_sku = PART_SKU_RE.sub(" ", seg)
-        is_foreign = False
-        if locked_group == "G1":
-            has_foreign_238 = bool(_G1_FOREIGN_SUBMODEL_RE.search(seg_no_sku))
-            has_own_236 = bool(
-                re.search(r"(?:ямз|yamz|ymz)[\s\-–_./]*236(?!\s*(?:не|ne)\s*2)", seg_no_sku, re.IGNORECASE)
-            )
-            if has_foreign_238 and not has_own_236:
-                is_foreign = True
-            elif has_foreign_238 and has_own_236:
-                # Split contrastive inline clause around "а для ЯМЗ-238..." / "для ЯМЗ-238..."
-                sub_clauses = re.split(
-                    r"(?=(?:,\s*)?(?:а\s+)?(?:для\s+)?(?:ямз|yamz)[\s\-–_./]*238)",
-                    seg,
-                    flags=re.IGNORECASE,
-                )
-                for sub in sub_clauses:
-                    if _G1_FOREIGN_SUBMODEL_RE.search(PART_SKU_RE.sub(" ", sub)):
-                        excluded_parts.append(sub.strip())
-                    else:
-                        allowed_parts.append(sub.strip())
-                continue
-        elif locked_group == "G4":
-            if G4_FOREIGN_409051_RE.search(seg_no_sku):
-                is_foreign = True
-            else:
-                without_joint = G4_JOINT_PAIR_RE.sub(" ", seg_no_sku)
-                has_40904 = bool(G4_40904_RE.search(without_joint))
-                has_40905 = bool(G4_40905_RE.search(without_joint))
-                if has_40904 and has_40905:
-                    # Split contrastive clause ("для ЗМЗ-40904.10 — X, а для ЗМЗ-40905.10 — Y")
-                    sub_clauses = re.split(
-                        r"(?=(?:,\s*)?(?:а\s+)?(?:для\s+)?(?:змз|zmz)[\s\-–_./]*4090[45])",
-                        seg,
-                        flags=re.IGNORECASE,
-                    )
-                    for sub in sub_clauses:
-                        sub_bad = check_g4_text_applicability(sub, locked_engine_model)
-                        if sub_bad:
-                            excluded_parts.append(sub.strip())
-                        else:
-                            allowed_parts.append(sub.strip())
-                    continue
-                if check_g4_text_applicability(seg_no_sku, locked_engine_model):
-                    is_foreign = True
-
-        if is_foreign:
-            excluded_parts.append(seg)
-        else:
-            allowed_parts.append(seg)
-
-    return "\n".join(allowed_parts), "\n".join(excluded_parts)
+    return partition_source_clauses_for_submodel(chunk_text, locked_engine_model, locked_group)
 
 
 def _find_ungrounded_foreign_entities(
@@ -2579,19 +2513,35 @@ class GroundingVerifier(VerifierPort):
         engine_model: str,
         chunks: list[EvidenceChunk],
     ) -> list[SourceConflict]:
-        """Detect numeric and condition-polarity conflicts across distinct same-engine manuals."""
+        """Detect numeric, stage-count, and condition-polarity conflicts across applicable same-engine passages."""
         canonical = normalize_engine_model(engine_model)
         group = resolve_engine_group(canonical)
-        eligible = [
-            ch
-            for ch in chunks
-            if ch.engine_group == group
-            and ch.provenance_verified
-            and ch.citation_eligible
-            and (group != "G4" or not check_g4_text_applicability(ch.text, canonical))
-        ]
-        raw_items = [(ch.document_id, ch.engine_group, ch.text) for ch in eligible]
-        raw_matches = find_raw_source_conflicts(raw_items)
+        eligible: list[EvidenceChunk] = []
+        raw_items: list[tuple[str, str, str]] = []
+        pages: list[int] = []
+        numeric_eligible: list[bool] = []
+        raw_texts: list[str] = []
+        for ch in chunks:
+            if not (ch.engine_group == group and ch.provenance_verified and ch.citation_eligible):
+                continue
+            if group == "G4" and check_g4_text_applicability(ch.text, canonical):
+                continue
+            allowed_text, _ = _partition_source_clauses_for_submodel(ch.text, canonical, group)
+            if not allowed_text.strip():
+                continue
+            eligible.append(ch)
+            raw_items.append((ch.document_id, ch.engine_group, allowed_text))
+            pages.append(ch.pdf_page)
+            numeric_eligible.append(ch.numeric_norms_eligible)
+            raw_texts.append(ch.text)
+
+        raw_matches = find_raw_source_conflicts(
+            raw_items,
+            pages=pages,
+            numeric_eligible=numeric_eligible,
+            raw_texts=raw_texts,
+            engine_model=canonical,
+        )
         conflicts: list[SourceConflict] = []
         for match in raw_matches:
             ch_a = eligible[match.index_a]
@@ -2618,20 +2568,19 @@ class GroundingVerifier(VerifierPort):
     ) -> list[SourceConflict]:
         detected = self.detect_source_conflicts(engine_model, retrieved_chunks)
         merged: list[SourceConflict] = list(caller_conflicts)
-        seen = {
-            (
-                c.conflict_kind,
-                min(c.source_a.document_id, c.source_b.document_id),
-                max(c.source_a.document_id, c.source_b.document_id),
+
+        def _conflict_key(c: SourceConflict) -> tuple[str, tuple[tuple[str, int], tuple[str, int]], str]:
+            pair = sorted(
+                (
+                    (c.source_a.document_id, c.source_a.pdf_page),
+                    (c.source_b.document_id, c.source_b.pdf_page),
+                )
             )
-            for c in merged
-        }
+            return (c.conflict_kind, (pair[0], pair[1]), normalize_for_matching(c.topic))
+
+        seen = {_conflict_key(c) for c in merged}
         for c in detected:
-            key = (
-                c.conflict_kind,
-                min(c.source_a.document_id, c.source_b.document_id),
-                max(c.source_a.document_id, c.source_b.document_id),
-            )
+            key = _conflict_key(c)
             if key not in seen:
                 seen.add(key)
                 merged.append(c)
@@ -2749,6 +2698,60 @@ class GroundingVerifier(VerifierPort):
         ):
             return bool(_COLD_ENGINE_GUIDANCE_RE.search(full_text))
         return True
+
+    def _has_unilateral_conflicting_instruction(
+        self,
+        sections: StructuredDiagnosticSections,
+        conflict: SourceConflict,
+        *,
+        engine_model: str,
+        engine_group: EngineGroup,
+    ) -> bool:
+        """Return True if any actionable check or repair prescribes one side of an active conflict unilaterally."""
+        actionable_items = (*sections.manual_checks, *sections.manual_repair_actions)
+        if not actionable_items:
+            return False
+        conflict_pages = {
+            (conflict.source_a.document_id, conflict.source_a.pdf_page),
+            (conflict.source_b.document_id, conflict.source_b.pdf_page),
+        }
+        conflict_stems = _conflict_topic_stems(
+            conflict.source_a.verbatim_quote,
+            engine_model=engine_model,
+            engine_group=engine_group,
+        ) | _conflict_topic_stems(
+            conflict.source_b.verbatim_quote,
+            engine_model=engine_model,
+            engine_group=engine_group,
+        )
+        claim_qtys = extract_quantities(
+            f"{conflict.claim_a} {conflict.claim_b}",
+            allow_table_header_inheritance=False,
+        )
+        claim_norm = normalize_for_matching(f"{conflict.claim_a} {conflict.claim_b}")
+
+        for item in actionable_items:
+            item_pages = {(r.document_id, r.pdf_page) for r in item.references}
+            if conflict_pages.issubset(item_pages) and _CONFLICT_DISCLOSURE_RE.search(item.text):
+                continue
+            cites_conflict_side = bool(item_pages & conflict_pages)
+            item_stems = _conflict_topic_stems(
+                item.text,
+                engine_model=engine_model,
+                engine_group=engine_group,
+            )
+            topic_ov = len(item_stems & conflict_stems)
+            if topic_ov >= 2:
+                return True
+            if cites_conflict_side and topic_ov >= 1:
+                item_qtys = extract_quantities(item.text, allow_table_header_inheritance=False)
+                if item_qtys and claim_qtys and any(
+                    _quantity_supported_by_source(iq, claim_qtys, claim_norm) for iq in item_qtys
+                ):
+                    return True
+                if conflict.conflict_kind == "condition_polarity":
+                    return True
+        return False
 
     def verify_answer(
         self,
@@ -3013,6 +3016,18 @@ class GroundingVerifier(VerifierPort):
                 warnings.append(
                     f"Противоречие между {conflict.source_a.manual} (стр. {conflict.source_a.pdf_page}) и "
                     f"{conflict.source_b.manual} (стр. {conflict.source_b.pdf_page}) не раскрыто полностью."
+                )
+            if self._has_unilateral_conflicting_instruction(
+                sections,
+                conflict,
+                engine_model=canonical,
+                engine_group=group,
+            ):
+                error_codes.append("UNRESOLVED_SOURCE_CONFLICT")
+                warnings.append(
+                    f"Одностороннее предписание по противоречивому параметру "
+                    f"({conflict.source_a.manual}, стр. {conflict.source_a.pdf_page} / "
+                    f"{conflict.source_b.manual}, стр. {conflict.source_b.pdf_page}) недопустимо."
                 )
 
         dedup_codes = list(dict.fromkeys(error_codes))

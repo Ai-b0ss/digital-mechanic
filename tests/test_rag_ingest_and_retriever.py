@@ -1170,3 +1170,67 @@ def test_numeric_conflict_detection_separates_unrelated_units_and_shared_ranges_
     dir_conflicts = find_raw_source_conflicts(true_directive)
     assert len(dir_conflicts) == 1
     assert dir_conflicts[0].conflict_kind == "condition_polarity"
+
+
+def test_retriever_conflict_detection_respects_same_manual_pages_submodels_and_ocr_gate() -> None:
+    """Retriever detects same-manual multi-page conflicts while enforcing submodel filters and OCR numeric eligibility."""
+    from contracts.models import OFFICIAL_MANUALS, EvidenceChunk
+    from rag.retriever import _build_source_conflicts_from_chunks
+
+    doc_rep = OFFICIAL_MANUALS[1]  # G1-YAMZ236M2-REP
+
+    def _mk_chunk(
+        pdf_page: int,
+        chunk_id: str,
+        text: str,
+        *,
+        numeric_norms_eligible: bool = True,
+    ) -> EvidenceChunk:
+        return EvidenceChunk(
+            chunk_id=chunk_id,
+            document_id=doc_rep.document_id,
+            manual=doc_rep.manual_citation,
+            engine_group=doc_rep.engine_group,
+            pdf_page=pdf_page,
+            document_sha256=doc_rep.sha256,
+            document_version=f"{doc_rep.document_id}@{doc_rep.sha256[:12]}",
+            index_version="idx-syn-conflict",
+            text=text,
+            breadcrumb="Сборка",
+            score=10.0,
+            provenance_verified=True,
+            citation_eligible=True,
+            numeric_norms_eligible=numeric_norms_eligible,
+        )
+
+    c41 = _mk_chunk(
+        41,
+        "SYN-P41",
+        "Болты крышек коренных подшипников затягивать в два приема моментом 421–461 Н·м (43–47 кгс·м). "
+        "Осевой зазор упорного подшипника коленчатого вала 0,101–0,345 мм.",
+    )
+    c248 = _mk_chunk(
+        248,
+        "SYN-P248",
+        "Болты крышек коренных подшипников затягивать не менее, чем в три приема моментом 421–461 Н·м (42–46 кгс·м). "
+        "Осевой зазор упорного подшипника коленчатого вала от 0,08 до 0,31 мм.",
+    )
+    conflicts = _build_source_conflicts_from_chunks([c41, c248], engine_model="ЯМЗ-236М2")
+    assert len(conflicts) == 2
+    assert {c.conflict_kind for c in conflicts} == {"numeric"}
+    assert all(
+        {(c.source_a.pdf_page, c.source_b.pdf_page)} <= {(41, 248), (248, 41)}
+        for c in conflicts
+    )
+
+    # Foreign submodel clause excluded before conflict comparison.
+    c248_foreign = _mk_chunk(
+        248,
+        "SYN-P248-FOREIGN",
+        "Для двигателя ЯМЗ-238М2 осевой зазор упорного подшипника коленчатого вала от 0,08 до 0,31 мм.",
+    )
+    assert _build_source_conflicts_from_chunks([c41, c248_foreign], engine_model="ЯМЗ-236М2") == []
+
+    # Low OCR numeric confidence suppresses numeric conflict emission.
+    c248_low_ocr = _mk_chunk(248, "SYN-P248-LOWOCR", c248.text, numeric_norms_eligible=False)
+    assert _build_source_conflicts_from_chunks([c41, c248_low_ocr], engine_model="ЯМЗ-236М2") == []
