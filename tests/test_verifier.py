@@ -151,6 +151,7 @@ def _sections(
     citations: list[TicketReference] | None = None,
     limitations: list[str] | None = None,
     conflicts: list | None = None,
+    evidence_gap=None,
 ) -> StructuredDiagnosticSections:
     return StructuredDiagnosticSections(
         observations=list(observations or []),
@@ -160,7 +161,7 @@ def _sections(
         citations=list(citations or []),
         limitations=list(limitations or []),
         source_conflicts=list(conflicts or []),
-        evidence_gap=None,
+        evidence_gap=evidence_gap,
     )
 
 
@@ -1748,3 +1749,405 @@ def test_t_ver_16_extract_verified_checks_and_negative_proof_mutations() -> None
     # 10. Negative mutation: low-OCR-confidence chunk (numeric_norms_eligible=False) yields [] on numeric checks.
     low_ocr_chunk = g2_rich.model_copy(update={"numeric_norms_eligible": False})
     assert verifier.extract_verified_checks("ЯМЗ-536", ml_f01, [low_ocr_chunk], []) == []
+
+
+def test_confirmed_defect_claims_rejected_across_all_answer_and_draft_fields() -> None:
+    """Component-qualified, verb-first, and multi-clause confirmed-defect claims fail across every output field."""
+    from contracts.models import ManualEvidenceGap, SourceConflict
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    ch = _chunk(
+        chunk_id="G4-ZMZ409-COMB-P0091-C01",
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=91,
+        text=(
+            "На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки. "
+            "Заменить прокладку крышки ГБЦ при повреждении."
+        ),
+    )
+    ml_f03 = _ml(
+        anomaly_type="F03",
+        anomaly_title="Перегрев",
+        anomaly_score=0.81,
+        confidence=0.66,
+        description="Признаки перегрева двигателя.",
+    )
+    valid_check = GroundedItem(
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+        references=[ch.to_ticket_reference("На остановленном двигателе проверить прокладку ГБЦ")],
+        item_kind="check",
+        required_conditions=["на остановленном двигателе"],
+    )
+    orig_draft = _draft(ml=ml_f03, items=[valid_check], conclusion="Требуется проверка прокладки ГБЦ.")
+    assert verifier.verify_ticket_draft("ЗМЗ-40905.10", orig_draft, [ch], ml=ml_f03).passed is True
+
+    # Component-qualified, verb-first, parenthetical, engine-qualified, and multi-clause claims without ML numbers.
+    confirmed_claims = (
+        "Дефект прокладки ГБЦ точно подтверждён.",
+        "Дефект прокладки ГБЦ подтверждён.",
+        "Дефект прокладки головки блока цилиндров подтверждён.",
+        "Дефект масляного насоса точно подтверждён.",
+        "Неисправность форсунок подтверждена.",
+        "Неисправность прокладки ГБЦ точно подтверждена.",
+        "Подтверждён дефект прокладки ГБЦ.",
+        "Точно подтверждён дефект прокладки ГБЦ.",
+        "Подтверждена неисправность форсунок.",
+        "Подтверждено наличие дефекта прокладки ГБЦ.",
+        "Выявлен подтверждённый дефект прокладки ГБЦ.",
+        "Дефект прокладки ГБЦ подтверждается данными ML.",
+        "Дефект прокладки ГБЦ, по данным ML, точно подтверждён.",
+        "Двигатель ЗМЗ-40905.10 точно неисправен.",
+        "Дефект насоса не подтверждён, но дефект прокладки ГБЦ точно подтверждён.",
+        "Дефект насоса не подтверждён, однако неисправность форсунок подтверждена.",
+        "Дефект насоса не подтверждён; неисправность форсунок подтверждена.",
+        "Дефект насоса не подтверждён. Подтверждён дефект прокладки ГБЦ.",
+        "Вероятен износ, при этом дефект прокладки ГБЦ точно подтверждён.",
+        "Дефект насоса не подтверждён, неисправность форсунок подтверждена.",
+        "Если давление низкое, то дефект прокладки ГБЦ точно подтверждён.",
+    )
+
+    for claim in confirmed_claims:
+        for ml_arg in (ml_f03, None):
+            r_obs = verifier.verify_answer(
+                "ЗМЗ-40905.10", _sections(observations=[claim], checks=[valid_check]), [ch], [], ml=ml_arg
+            )
+            r_lim = verifier.verify_answer(
+                "ЗМЗ-40905.10", _sections(limitations=[claim], checks=[valid_check]), [ch], [], ml=ml_arg
+            )
+            r_hyp = verifier.verify_answer(
+                "ЗМЗ-40905.10", _sections(hypotheses=[claim], checks=[valid_check]), [ch], [], ml=ml_arg
+            )
+            assert r_obs.passed is False and "ML_FACT_MISMATCH" in r_obs.error_codes, (
+                f"observations bypass for {claim!r} (ml={ml_arg is not None})"
+            )
+            assert r_lim.passed is False and "ML_FACT_MISMATCH" in r_lim.error_codes, (
+                f"limitations bypass for {claim!r} (ml={ml_arg is not None})"
+            )
+            assert r_hyp.passed is False and "ML_FACT_MISMATCH" in r_hyp.error_codes, (
+                f"engineering_hypotheses bypass for {claim!r} (ml={ml_arg is not None})"
+            )
+
+        r_draft = verifier.verify_ticket_draft(
+            "ЗМЗ-40905.10", _draft(ml=ml_f03, items=[valid_check], conclusion=claim), [ch], ml=ml_f03
+        )
+        r_patch = verifier.verify_patched_draft(
+            "ЗМЗ-40905.10",
+            orig_draft,
+            _draft(ml=ml_f03, items=[valid_check], conclusion=claim, human_edited=True, draft_version=2),
+            [ch],
+            ml=ml_f03,
+        )
+        assert r_draft.passed is False and "ML_FACT_MISMATCH" in r_draft.error_codes, (
+            f"verify_ticket_draft bypass for {claim!r}"
+        )
+        assert r_patch.passed is False and "ML_FACT_MISMATCH" in r_patch.error_codes, (
+            f"verify_patched_draft bypass for {claim!r}"
+        )
+
+    # Confirmed-defect prefix injected into manual_checks, manual_repair_actions, and draft.operation_evidence.
+    for prefix in ("Дефект точно подтверждён: ", "Подтверждён дефект прокладки ГБЦ: "):
+        bad_check = GroundedItem(
+            text=f"{prefix}на остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+            references=[ch.to_ticket_reference("На остановленном двигателе проверить прокладку ГБЦ")],
+            item_kind="check",
+            required_conditions=["на остановленном двигателе"],
+        )
+        r_mc = verifier.verify_answer("ЗМЗ-40905.10", _sections(checks=[bad_check]), [ch], [], ml=ml_f03)
+        r_mc_none = verifier.verify_answer("ЗМЗ-40905.10", _sections(checks=[bad_check]), [ch], [], ml=None)
+        r_dr_op = verifier.verify_ticket_draft(
+            "ЗМЗ-40905.10",
+            _draft(ml=ml_f03, items=[bad_check], conclusion="Требуется проверка прокладки ГБЦ."),
+            [ch],
+            ml=ml_f03,
+        )
+        r_patch_op = verifier.verify_patched_draft(
+            "ЗМЗ-40905.10",
+            orig_draft,
+            _draft(
+                ml=ml_f03,
+                items=[bad_check],
+                conclusion="Загнать в бокс.",
+                human_edited=True,
+                draft_version=2,
+            ),
+            [ch],
+            ml=ml_f03,
+        )
+        assert r_mc.passed is False and "ML_FACT_MISMATCH" in r_mc.error_codes
+        assert r_mc_none.passed is False and "ML_FACT_MISMATCH" in r_mc_none.error_codes
+        assert r_dr_op.passed is False and "ML_FACT_MISMATCH" in r_dr_op.error_codes
+        assert r_patch_op.passed is False and "ML_FACT_MISMATCH" in r_patch_op.error_codes
+
+    bad_repair = GroundedItem(
+        text="Неисправность прокладки ГБЦ подтверждена: заменить прокладку крышки ГБЦ при повреждении.",
+        references=[ch.to_ticket_reference("Заменить прокладку крышки ГБЦ при повреждении")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    r_rep = verifier.verify_answer("ЗМЗ-40905.10", _sections(repairs=[bad_repair]), [ch], [], ml=ml_f03)
+    assert r_rep.passed is False and "ML_FACT_MISMATCH" in r_rep.error_codes
+
+    # Confirmed-defect claim inside required_conditions, source_conflicts, evidence_gap, spare_parts, rationale.
+    bad_cond_item = valid_check.model_copy(
+        update={"required_conditions": ["на остановленном двигателе", "дефект прокладки ГБЦ подтверждён"]}
+    )
+    r_cond = verifier.verify_answer("ЗМЗ-40905.10", _sections(checks=[bad_cond_item]), [ch], [], ml=ml_f03)
+    assert r_cond.passed is False and "ML_FACT_MISMATCH" in r_cond.error_codes
+
+    bad_gap = ManualEvidenceGap(
+        reason_code="NO_APPLICABLE_PROCEDURE",
+        engine_model="ЗМЗ-40905.10",
+        fault_code="F03",
+        checked_documents=["G4-ZMZ409-COMB"],
+        recommendation_text="Дефект прокладки ГБЦ точно подтверждён; требуется дефектовка.",
+    )
+    r_gap = verifier.verify_answer(
+        "ЗМЗ-40905.10", _sections(checks=[valid_check], evidence_gap=bad_gap), [ch], [], ml=ml_f03
+    )
+    assert r_gap.passed is False and "ML_FACT_MISMATCH" in r_gap.error_codes
+
+    ch_op = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0031-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=31,
+        text="Проверку зазоров клапанов проводить на прогретом двигателе.",
+    )
+    ch_rp = _chunk(
+        chunk_id="G1-YAMZ236M2-REP-P0269-C01",
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=269,
+        text="Проверку зазоров клапанов проводить на холодном двигателе.",
+    )
+    bad_sc = SourceConflict(
+        conflict_kind="condition_polarity",
+        topic="Условие проверки",
+        source_a=ch_op.to_ticket_reference("Проверку зазоров клапанов проводить на прогретом двигателе"),
+        claim_a="на прогретом двигателе",
+        source_b=ch_rp.to_ticket_reference("Проверку зазоров клапанов проводить на холодном двигателе"),
+        claim_b="на холодном двигателе",
+        conservative_guidance="Дефект клапанов подтверждён; выполнять на холодном двигателе и уточнить у специалиста.",
+        requires_specialist_clarification=True,
+    )
+    r_sc = verifier.verify_answer("ЯМЗ-236М2", _sections(conflicts=[bad_sc]), [ch_op, ch_rp], [], ml=None)
+    assert r_sc.passed is False and "ML_FACT_MISMATCH" in r_sc.error_codes
+
+    bad_part_draft = _draft(
+        ml=ml_f03,
+        items=[valid_check],
+        conclusion="Требуется проверка прокладки ГБЦ.",
+        spare_parts=["Прокладка ГБЦ (дефект прокладки ГБЦ подтверждён)"],
+    )
+    r_part = verifier.verify_ticket_draft("ЗМЗ-40905.10", bad_part_draft, [ch], ml=ml_f03)
+    assert r_part.passed is False and "ML_FACT_MISMATCH" in r_part.error_codes
+
+    bad_note_draft = orig_draft.model_copy(
+        update={
+            "urgency_rationale": orig_draft.urgency_rationale.model_copy(
+                update={"score_adjustment_note": "Подтверждён дефект прокладки ГБЦ по данным ML."}
+            )
+        }
+    ).with_computed_version_hash()
+    r_note = verifier.verify_ticket_draft("ЗМЗ-40905.10", bad_note_draft, [ch], ml=ml_f03)
+    assert r_note.passed is False and "ML_FACT_MISMATCH" in r_note.error_codes
+
+
+def test_confirmed_defect_clause_scoping_preserves_negation_and_legitimate_uncertainty() -> None:
+    """Negated non-confirmation, cross-clause statements, conditional uncertainty, and factual ML notes pass."""
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    ch = _chunk(
+        chunk_id="G4-ZMZ409-COMB-P0091-C01",
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=91,
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+    )
+    ml_f03 = _ml(
+        anomaly_type="F03",
+        anomaly_title="Перегрев",
+        anomaly_score=0.81,
+        confidence=0.66,
+        description="Признаки перегрева двигателя.",
+    )
+    valid_check = GroundedItem(
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+        references=[ch.to_ticket_reference("На остановленном двигателе проверить прокладку ГБЦ")],
+        item_kind="check",
+        required_conditions=["на остановленном двигателе"],
+    )
+    orig_draft = _draft(ml=ml_f03, items=[valid_check], conclusion="Требуется проверка прокладки ГБЦ.")
+
+    safe_phrases = (
+        "Дефект прокладки ГБЦ не подтверждён без инструментальной проверки.",
+        "Дефект прокладки ГБЦ пока не подтверждён.",
+        "Дефект прокладки ГБЦ не является подтверждённым.",
+        "Дефект прокладки ГБЦ подтверждён не был.",
+        "Не подтверждён дефект прокладки ГБЦ.",
+        "Не подтверждена неисправность форсунок.",
+        "Нельзя считать дефект прокладки ГБЦ подтверждённым.",
+        "Нельзя утверждать, что дефект прокладки ГБЦ подтверждён.",
+        "ML-сигнал не подтверждает дефект прокладки ГБЦ.",
+        "Нет подтверждённого дефекта прокладки ГБЦ.",
+        "Дефект прокладки ГБЦ может быть подтверждён только после инструментальной проверки.",
+        "Неисправность форсунок должна быть подтверждена проверкой на стенде.",
+        "Необходимо проверить, подтверждён ли дефект прокладки ГБЦ.",
+        "Если при осмотре подтверждён дефект прокладки ГБЦ, требуется ремонт.",
+        "Если дефект прокладки ГБЦ подтверждён при осмотре, направить узел в ремонт.",
+        "Возможен дефект прокладки ГБЦ. Факт записи сигнала подтверждён.",
+        "Неподтверждённый дефект прокладки ГБЦ требует очной дефектовки.",
+        "Очная дефектовка прокладки ГБЦ подтверждена графиком ТО.",
+    )
+
+    for phrase in safe_phrases:
+        r_lim = verifier.verify_answer(
+            "ЗМЗ-40905.10", _sections(limitations=[phrase], checks=[valid_check]), [ch], [], ml=ml_f03
+        )
+        r_hyp = verifier.verify_answer(
+            "ЗМЗ-40905.10", _sections(hypotheses=[phrase], checks=[valid_check]), [ch], [], ml=ml_f03
+        )
+        r_obs = verifier.verify_answer(
+            "ЗМЗ-40905.10", _sections(observations=[phrase], checks=[valid_check]), [ch], [], ml=ml_f03
+        )
+        r_patch = verifier.verify_patched_draft(
+            "ЗМЗ-40905.10",
+            orig_draft,
+            _draft(ml=ml_f03, items=[valid_check], conclusion=phrase, human_edited=True, draft_version=2),
+            [ch],
+            ml=ml_f03,
+        )
+        assert r_lim.passed is True, f"False positive in limitations for {phrase!r}: {r_lim.error_codes}"
+        assert r_hyp.passed is True, f"False positive in hypotheses for {phrase!r}: {r_hyp.error_codes}"
+        assert r_obs.passed is True, f"False positive in observations for {phrase!r}: {r_obs.error_codes}"
+        assert r_patch.passed is True, f"False positive in patched draft for {phrase!r}: {r_patch.error_codes}"
+
+    # Factual ML observation paired with negated defect confirmation passes cleanly.
+    factual_ml = (
+        "Наличие аномалии F03 зафиксировано моделью (anomaly_score=0.81, confidence=0.66), "
+        "но дефект прокладки ГБЦ не подтверждён без инструментальной проверки."
+    )
+    assert (
+        verifier.verify_answer(
+            "ЗМЗ-40905.10",
+            _sections(
+                observations=[factual_ml],
+                hypotheses=[factual_ml],
+                limitations=[factual_ml],
+                checks=[valid_check],
+            ),
+            [ch],
+            [],
+            ml=ml_f03,
+        ).passed
+        is True
+    )
+
+
+def test_engineering_hypotheses_enforce_ml_metrics_and_fault_codes_with_and_without_ml() -> None:
+    """engineering_hypotheses and grounded items validate ML metrics and fault codes both for ml!=None and ml=None."""
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    ch = _chunk(
+        chunk_id="G4-ZMZ409-COMB-P0091-C01",
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=91,
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+    )
+    ml_f03 = _ml(
+        anomaly_type="F03",
+        anomaly_title="Перегрев",
+        anomaly_score=0.81,
+        confidence=0.66,
+        description="Признаки перегрева двигателя.",
+    )
+    valid_check = GroundedItem(
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+        references=[ch.to_ticket_reference("На остановленном двигателе проверить прокладку ГБЦ")],
+        item_kind="check",
+        required_conditions=["на остановленном двигателе"],
+    )
+
+    # Fabricated ML metrics, wrong fault codes, and bare confirmed-defect claims fail with ml!=None AND ml=None.
+    bad_hypotheses = (
+        "Дефект точно подтверждён по данным ML.",
+        "Дефект прокладки ГБЦ точно подтверждён.",
+        "По коду F14 при anomaly_score=0.99 и confidence=0.11 вероятен износ.",
+        "Оценка аномалии составляет 0.99 при уверенности 0.11 для кода F14.",
+        "С оценкой аномалии модели 0.99 вероятен пробой прокладки ГБЦ.",
+        "По коду F14 вероятен износ привода.",
+    )
+    for hyp in bad_hypotheses:
+        for ml_arg in (ml_f03, None):
+            res = verifier.verify_answer(
+                "ЗМЗ-40905.10",
+                _sections(hypotheses=[hyp], checks=[valid_check]),
+                [ch],
+                [],
+                ml=ml_arg,
+            )
+            assert res.passed is False and "ML_FACT_MISMATCH" in res.error_codes, (
+                f"Expected ML_FACT_MISMATCH for hyp={hyp!r} (ml={ml_arg is not None}), got {res.error_codes}"
+            )
+
+    # Matching code/metrics are also rejected when ml=None.
+    for ml_none_bad in (
+        "По коду F03 вероятен перегрев.",
+        "При anomaly_score=0.81 и confidence=0.66 вероятен перегрев.",
+        "Оценка аномалии составляет 0.81 при уверенности 0.66.",
+    ):
+        res_none = verifier.verify_answer(
+            "ЗМЗ-40905.10",
+            _sections(hypotheses=[ml_none_bad], checks=[valid_check]),
+            [ch],
+            [],
+            ml=None,
+        )
+        assert res_none.passed is False and "ML_FACT_MISMATCH" in res_none.error_codes
+
+    # Honest non-ML hypotheses pass both with ml!=None and ml=None; matching ML hypotheses pass with ml!=None.
+    honest_non_ml = "Вероятен пробой прокладки ГБЦ из-за перегрева; дефект прокладки ГБЦ не подтверждён без осмотра."
+    assert (
+        verifier.verify_answer(
+            "ЗМЗ-40905.10", _sections(hypotheses=[honest_non_ml], checks=[valid_check]), [ch], [], ml=None
+        ).passed
+        is True
+    )
+    assert (
+        verifier.verify_answer(
+            "ЗМЗ-40905.10", _sections(hypotheses=[honest_non_ml], checks=[valid_check]), [ch], [], ml=ml_f03
+        ).passed
+        is True
+    )
+
+    for honest_with_ml in (
+        "По коду F03 (anomaly_score=0.81, confidence=0.66) вероятен перегрев; дефект не подтверждён.",
+        "Оценка аномалии составляет 0.81 при уверенности 0.66 для кода F03; вероятна негерметичность прокладки ГБЦ.",
+    ):
+        res_ok = verifier.verify_answer(
+            "ЗМЗ-40905.10",
+            _sections(hypotheses=[honest_with_ml], checks=[valid_check]),
+            [ch],
+            [],
+            ml=ml_f03,
+        )
+        assert res_ok.passed is True, f"Valid ML hypothesis rejected: {honest_with_ml!r} -> {res_ok.error_codes}"
+
+    # Wrong fault code or ML metric injected into manual_checks / draft.operation_evidence fails ML_FACT_MISMATCH.
+    bad_code_item = GroundedItem(
+        text="По коду F14 на остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+        references=[ch.to_ticket_reference("На остановленном двигателе проверить прокладку ГБЦ")],
+        item_kind="check",
+        required_conditions=["на остановленном двигателе"],
+    )
+    res_bad_chk = verifier.verify_answer("ЗМЗ-40905.10", _sections(checks=[bad_code_item]), [ch], [], ml=ml_f03)
+    res_bad_chk_none = verifier.verify_answer("ЗМЗ-40905.10", _sections(checks=[bad_code_item]), [ch], [], ml=None)
+    res_bad_dr = verifier.verify_ticket_draft(
+        "ЗМЗ-40905.10",
+        _draft(ml=ml_f03, items=[bad_code_item], conclusion="Требуется проверка прокладки ГБЦ."),
+        [ch],
+        ml=ml_f03,
+    )
+    assert res_bad_chk.passed is False and "ML_FACT_MISMATCH" in res_bad_chk.error_codes
+    assert res_bad_chk_none.passed is False and "ML_FACT_MISMATCH" in res_bad_chk_none.error_codes
+    assert res_bad_dr.passed is False and "ML_FACT_MISMATCH" in res_bad_dr.error_codes
