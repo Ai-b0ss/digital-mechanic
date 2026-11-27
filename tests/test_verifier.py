@@ -2541,3 +2541,187 @@ def test_draft_conflict_scope_preserves_engine_foreign_entity_and_prohibition_gu
     )
     res_drive = verifier.verify_ticket_draft("ЯМЗ-236М2", bad_drive_draft, mixed_with_g2, ml=ml_f02)
     assert res_drive.passed is False and "UNVERIFIED_DRIVE_PERMISSION" in res_drive.error_codes
+
+
+def test_extract_verified_checks_mixed_prose_table_and_deontic_inspection_phrasing() -> None:
+    """Mixed prose+table chunks extract prose checks while skipping table rows, passive reflexives, and repairs."""
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    ml_f02 = _ml(
+        vehicle_id="SYN-010",
+        session_id="SYN-S-0010",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        description="Признак снижения давления масла в системе смазки двигателя.",
+    )
+    ml_f06 = _ml(
+        vehicle_id="SYN-011",
+        session_id="SYN-S-0011",
+        anomaly_type="F06",
+        anomaly_title="Сцепление",
+        description="Посторонний шум в узле сцепления при переключении.",
+    )
+
+    mixed_prose_table = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=214,
+        chunk_id="G1-YAMZ236M2-REP-P0214-C01",
+        breadcrumb="Система смазки",
+        text=(
+            "| Параметр | Норма |\n"
+            "| --- | --- |\n"
+            "| Давление на холостом ходу | 1,0 кгс/см² |\n"
+            "Проверить герметичность масляных магистралей и редукционного клапана системы смазки."
+        ),
+    )
+    extracted_mixed = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [mixed_prose_table], [])
+    assert len(extracted_mixed) == 1
+    assert "масляных магистралей" in extracted_mixed[0].text.lower()
+    assert "|" not in extracted_mixed[0].text
+
+    deontic_perf = _chunk(
+        document_id="G3-ZMZ5234-REP",
+        pdf_page=115,
+        chunk_id="G3-ZMZ5234-REP-P0115-C01",
+        breadcrumb="Сцепление",
+        text="Выполнить повторную проверку свободного хода вилки выключения сцепления.",
+    )
+    extracted_deontic = verifier.extract_verified_checks("ЗМЗ-5234.10", ml_f06, [deontic_perf], [])
+    assert len(extracted_deontic) == 1
+    assert extracted_deontic[0].item_kind == "check"
+    assert "сцепления" in extracted_deontic[0].text.lower()
+
+    # Negative controls: table-only, multi-stage tightening, passive, repair-only, and low-OCR numeric fail closed.
+    table_only = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=215,
+        chunk_id="G1-YAMZ236M2-REP-P0215-C01",
+        text="| Операция | Норма |\n| Проверить давление масла | 4,0–7,0 кгс/см² |",
+    )
+    assert verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [table_only], []) == []
+
+    multi_stage = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=216,
+        chunk_id="G1-YAMZ236M2-REP-P0216-C01",
+        text=(
+            "1-й прием — предварительная затяжка 60 Н·м; 2-й прием — окончательная затяжка 135 Н·м. "
+            "Проверить давление масла в системе смазки."
+        ),
+    )
+    assert verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [multi_stage], []) == []
+
+    passive_only = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=44,
+        chunk_id="G1-YAMZ236M2-OP-P0044-C01",
+        text="Давление масла в системе смазки контролируется манометром на щитке приборов.",
+    )
+    assert verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [passive_only], []) == []
+
+    repair_only = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=217,
+        chunk_id="G1-YAMZ236M2-REP-P0217-C01",
+        text="Снять поддон картера и заменить масляный насос системы смазки.",
+    )
+    assert verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [repair_only], []) == []
+
+    low_ocr_num = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=45,
+        chunk_id="G1-YAMZ236M2-OP-P0045-C01",
+        text="Проверить давление масла в системе смазки: 4,0–7,0 кгс/см².",
+        numeric_norms_eligible=False,
+    )
+    assert verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [low_ocr_num], []) == []
+
+
+def test_sentence_scoped_preconditions_and_multi_check_chunk_ticket_draft_with_real_verifier() -> None:
+    """Sentence-scoped preconditions and multi-check chunks build valid drafts without weakening genuine guards."""
+    from agent.orchestrator import build_verified_ticket_draft
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    multi_para_chunk = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=267,
+        chunk_id="G1-YAMZ236M2-REP-P0267-C01",
+        breadcrumb="Техническое обслуживание",
+        text=(
+            "Проверку зазоров клапанов проводить на холодном двигателе: впускные 0,25 мм, выпускные 0,30 мм. "
+            "Осмотреть радиатор, патрубки и термостат системы охлаждения на отсутствие подтекания жидкости."
+        ),
+    )
+    ml_f03 = _ml(
+        vehicle_id="SYN-012",
+        session_id="SYN-S-0012",
+        anomaly_type="F03",
+        anomaly_title="Перегрев, охлаждающая жидкость в масле",
+        description="Признаки перегрева двигателя и отклонений в системе охлаждения.",
+    )
+    out_f03 = build_verified_ticket_draft(
+        chat_id="chat-ver-1",
+        context_version=1,
+        engine_model="ЯМЗ-236М2",
+        ml=ml_f03,
+        retrieved_chunks=[multi_para_chunk],
+        verifier=verifier,
+    )
+    assert out_f03.can_submit is True
+    assert out_f03.draft is not None
+    assert len(out_f03.draft.operations) == 1
+    assert "радиатор" in out_f03.draft.operations[0].lower()
+
+    # Dropping a mandatory precondition on the supporting sentence itself is still rejected and reconstructed safely.
+    ml_f01 = _ml(
+        vehicle_id="SYN-012",
+        session_id="SYN-S-0013",
+        anomaly_type="F01",
+        anomaly_title="Клапанный механизм",
+        description="Стук клапанов.",
+    )
+    out_drop = build_verified_ticket_draft(
+        chat_id="chat-ver-2",
+        context_version=1,
+        engine_model="ЯМЗ-236М2",
+        ml=ml_f01,
+        retrieved_chunks=[multi_para_chunk],
+        verifier=verifier,
+        candidate_operations=["Проверить зазоры клапанов: впускные 0,25 мм, выпускные 0,30 мм."],
+    )
+    assert out_drop.can_submit is True
+    assert out_drop.draft is not None
+    assert "холодном" in out_drop.draft.operations[0].lower()
+
+    # Chunk containing multiple verified inspection checks produces a contract-valid TicketDraft.
+    two_checks_chunk = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=24,
+        chunk_id="G1-YAMZ236M2-OP-P0024-C01",
+        breadcrumb="Система смазки",
+        text=(
+            "Проверить уровень масла в картере двигателя указателем уровня масла. "
+            "Проверить герметичность масляного фильтра и соединений системы смазки."
+        ),
+    )
+    ml_f02 = _ml(
+        vehicle_id="SYN-012",
+        session_id="SYN-S-0014",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        description="Признак снижения давления масла в системе смазки двигателя.",
+    )
+    out_two = build_verified_ticket_draft(
+        chat_id="chat-ver-3",
+        context_version=1,
+        engine_model="ЯМЗ-236М2",
+        ml=ml_f02,
+        retrieved_chunks=[two_checks_chunk],
+        verifier=verifier,
+    )
+    assert out_two.can_submit is True
+    assert out_two.draft is not None
+    assert len(out_two.draft.operations) == 1
+    assert out_two.draft.references == out_two.draft.operation_evidence[0].references

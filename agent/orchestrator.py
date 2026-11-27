@@ -626,18 +626,37 @@ def _has_ungrounded_manual_norm(
 
 
 def _check_dropped_preconditions(item: GroundedItem, chunk_map: Mapping[str, EvidenceChunk]) -> list[str]:
+    """Check mandatory thermal/timing preconditions scoped to the supporting clause/sentence of each cited chunk."""
     errors: list[str] = []
     text_low = item.text.lower().replace("ё", "е")
+    item_stems = {w[:5] for w in re.findall(r"[a-zа-яё0-9]{4,}", text_low)}
     for ref in item.references:
         chunk = chunk_map.get(ref.chunk_id)
         if chunk is None:
             continue
         src = chunk.text.replace("ё", "е")
-        if _COLD_ENGINE_RE.search(src) and not _HOT_ENGINE_RE.search(src) and not _COLD_ENGINE_RE.search(text_low):
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", src) if len(s.strip()) >= 8]
+        best_sent = ""
+        best_ov = 0
+        for s in sents:
+            s_stems = {w[:5] for w in re.findall(r"[a-zа-яё0-9]{4,}", s.lower())}
+            ov = len(item_stems & s_stems)
+            if ov > best_ov:
+                best_ov = ov
+                best_sent = s
+        scope_parts = [ref.verbatim_quote.replace("ё", "е")]
+        if best_sent and best_ov >= 2:
+            scope_parts.append(best_sent)
+        scoped_src = " ".join(scope_parts)
+        if (
+            _COLD_ENGINE_RE.search(scoped_src)
+            and not _HOT_ENGINE_RE.search(scoped_src)
+            and not _COLD_ENGINE_RE.search(text_low)
+        ):
             errors.append(f"Опущено обязательное условие 'на холодном двигателе' из '{ref.chunk_id}'.")
         if (
-            _WAIT_NOT_BEFORE_RE.search(src)
-            and not re.search(r"\bменее\s+чем\s+через\b", src, re.IGNORECASE)
+            _WAIT_NOT_BEFORE_RE.search(scoped_src)
+            and not re.search(r"\bменее\s+чем\s+через\b", scoped_src, re.IGNORECASE)
             and not _WAIT_NOT_BEFORE_RE.search(text_low)
         ):
             errors.append(f"Опущено обязательное условие выдержки ('не ранее, чем через ...') из '{ref.chunk_id}'.")
@@ -699,12 +718,18 @@ def _merge_conflicts(
     merged: list[SourceConflict] = []
     seen: set[tuple[str, str, int, str, int]] = set()
     for c in (*conflicts_a, *conflicts_b):
+        pair = sorted(
+            [
+                (c.source_a.document_id, c.source_a.pdf_page),
+                (c.source_b.document_id, c.source_b.pdf_page),
+            ]
+        )
         key = (
             c.conflict_kind,
-            c.source_a.document_id,
-            c.source_a.pdf_page,
-            c.source_b.document_id,
-            c.source_b.pdf_page,
+            pair[0][0],
+            pair[0][1],
+            pair[1][0],
+            pair[1][1],
         )
         if key not in seen:
             seen.add(key)
@@ -977,14 +1002,17 @@ def build_verified_ticket_draft(
     raw_checks = verifier.extract_verified_checks(engine_model, ml, applicable_chunks, all_conflicts)
     verified_checks: list[GroundedItem] = []
     seen_texts: set[str] = set()
+    seen_chunk_keys: set[tuple[str, int, str]] = set()
     for item in raw_checks:
         rebound = _rebind_grounded_item(item, chunk_map, engine_model=engine_model)
         if rebound is None:
             discarded.append("dropped_unverified_extracted_check")
             continue
         norm_key = re.sub(r"\s+", " ", rebound.text.lower().replace("ё", "е"))
-        if norm_key not in seen_texts:
+        chunk_keys = {(ref.document_id, ref.pdf_page, ref.chunk_id) for ref in rebound.references}
+        if norm_key not in seen_texts and not (chunk_keys & seen_chunk_keys):
             seen_texts.add(norm_key)
+            seen_chunk_keys.update(chunk_keys)
             verified_checks.append(rebound)
 
     if not verified_checks:
@@ -1047,18 +1075,16 @@ def build_verified_ticket_draft(
         parts_list: list[str],
     ) -> tuple[TicketDraft, VerificationResult]:
         dedup_refs: list[TicketReference] = []
-        seen_ref_keys: set[tuple[str, int, str]] = set()
+        seen_refs: set[TicketReference] = set()
         for item in op_items:
             for ref in item.references:
-                rkey = (ref.document_id, ref.pdf_page, ref.chunk_id)
-                if rkey not in seen_ref_keys:
-                    seen_ref_keys.add(rkey)
+                if ref not in seen_refs:
+                    seen_refs.add(ref)
                     dedup_refs.append(ref)
         if rationale.explicit_dispatch_prohibition and rationale.prohibition_reference is not None:
             pref = rationale.prohibition_reference
-            pkey = (pref.document_id, pref.pdf_page, pref.chunk_id)
-            if pkey not in seen_ref_keys:
-                seen_ref_keys.add(pkey)
+            if pref not in seen_refs:
+                seen_refs.add(pref)
                 dedup_refs.append(pref)
 
         assert ml.anomaly_type is not None
@@ -1242,18 +1268,39 @@ def _build_conflict_disclosure_text(conflicts: Sequence[SourceConflict]) -> str:
     return "\n".join(parts)
 
 
+_FALLBACK_INSPECTION_CHECK_RE = re.compile(
+    r"(?:\b(?:провер(?:ить|ять|ьте|яйте)|проконтролир(?:овать|уйте)|контролир(?:овать|уйте)|"
+    r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|оцен(?:ить|ивать|ите|ивайте)|"
+    r"измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
+    r"убед(?:иться|итесь)|прослуш(?:ать|ивать|айте))\b|"
+    r"\b(?:проверк[уаи]|осмотр|контрол[ья]|замер\w*|измерени[ея]|дефектовк[уаи])\b.{0,80}"
+    r"\b(?:проводить|провести|выполнять|выполнить|производить|произвести|осуществлять|осуществить)\b|"
+    r"\b(?:проводить|провести|выполнять|выполнить|производить|произвести|осуществлять|осуществить)\s+"
+    r"(?:[а-яё]{2,}\s+){0,2}(?:проверк\w*|осмотр\w*|контрол\w*|замер\w*|измерени\w*|дефектовк\w*)\b)",
+    re.IGNORECASE,
+)
+_FALLBACK_DISALLOWED_REPAIR_RE = re.compile(
+    r"\b(?:заменить|заменять|поменять|ремонтировать|разобрать|разбирать|демонтировать|"
+    r"снять|снимать|отвернуть|выкрутить|отсоединить|вынуть|извлечь|расточить|шлифовать|"
+    r"притереть|заварить|установить|затянуть|затягивать|довернуть|отрегулировать|"
+    r"подрегулировать|долить|слить|промыть|очистить|продуть|закрепить|устранить)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_verbatim_grounded_checks_from_chunks(
     chunks: Sequence[EvidenceChunk],
     *,
     engine_model: str,
     max_items: int = 3,
 ) -> list[GroundedItem]:
-    """Conservative verbatim extractive fallback when LLM output fails verification."""
+    """Conservative verbatim extractive fallback selecting only non-repair inspection checks."""
     items: list[GroundedItem] = []
     seen: set[str] = set()
     for ch in chunks:
         san, _ = sanitize_untrusted_excerpt(ch.text)
-        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", san):
+        prose = "\n".join(ln for ln in san.splitlines() if "|" not in ln)
+        for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", prose):
             sent = re.sub(r"\s+", " ", raw_sent).strip(" -•*–—")
             if len(sent) < 20 or len(sent) > 360:
                 continue
@@ -1262,6 +1309,8 @@ def _extract_verbatim_grounded_checks_from_chunks(
             if detect_foreign_engine_mention(sent, engine_model):
                 continue
             if not is_executable_procedural_step(sent):
+                continue
+            if not _FALLBACK_INSPECTION_CHECK_RE.search(sent) or _FALLBACK_DISALLOWED_REPAIR_RE.search(sent):
                 continue
             norm = sent.lower().replace("ё", "е")
             if norm in seen:
@@ -2161,6 +2210,68 @@ class DiagnosticOrchestrator:
                 cancel_event=cancel,
                 tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
             )
+            if (
+                not outcome.can_submit
+                and policy.allow_draft
+                and not outcome.conflicts
+                and retrieved_chunks
+                and outcome.evidence_gap is not None
+                and outcome.evidence_gap.reason_code == "NO_APPLICABLE_PROCEDURE"
+            ):
+                list_citations = getattr(self.state_store, "list_session_citations", None)
+                cited_pages = (
+                    {(ref.document_id, ref.pdf_page) for ref in list_citations(chat_id, context_version=pinned_cv)}
+                    if callable(list_citations)
+                    else set()
+                )
+                present_pages = {(ch.document_id, ch.pdf_page) for ch in chunks_to_use}
+                missing_cited_pages = cited_pages - present_pages
+                if missing_cited_pages:
+                    clean_desc, _ = sanitize_untrusted_field(ml.description or "")
+                    query = f"{ml.anomaly_title or ''} {clean_desc}".strip() or (ml.anomaly_type or "диагностика")
+                    fresh_chunks, fresh_conflicts = self._run_lexical_search(
+                        chat_id=chat_id,
+                        scenario_id=scenario_id,
+                        correlation_id=corr_id,
+                        engine_model=engine_model,
+                        query=query,
+                        fault_code=ml.anomaly_type,
+                        top_k=6,
+                        ledger=ledger,
+                        cancel_event=cancel,
+                        turn_deadline=draft_deadline,
+                    )
+                    recovered = [
+                        ch for ch in fresh_chunks if (ch.document_id, ch.pdf_page) in missing_cited_pages
+                    ]
+                    if recovered:
+                        merged_chunks: list[EvidenceChunk] = list(chunks_to_use)
+                        seen_cids = {ch.chunk_id for ch in merged_chunks}
+                        for ch in recovered:
+                            if ch.chunk_id not in seen_cids:
+                                seen_cids.add(ch.chunk_id)
+                                merged_chunks.append(ch)
+                        merged_conflicts = _merge_conflicts(conflicts, fresh_conflicts)
+                        outcome = execute_tool_with_deadline(
+                            lambda _lc: build_verified_ticket_draft(
+                                chat_id=chat_id,
+                                context_version=pinned_cv,
+                                engine_model=engine_model,
+                                ml=ml,
+                                retrieved_chunks=merged_chunks,
+                                verifier=self.verifier,
+                                candidate_conclusion=candidate_conclusion,
+                                candidate_operations=candidate_operations,
+                                candidate_spare_parts=candidate_spare_parts,
+                                settings=self.settings,
+                                capability_port=self.capability_port,
+                                policy_assessment=policy,
+                                conflicts=merged_conflicts,
+                            ),
+                            timeout_s=draft_timeout,
+                            cancel_event=cancel,
+                            tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
+                        )
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             ledger.record_tool_call(
                 stage="ticket_drafting",
@@ -3025,6 +3136,53 @@ class DiagnosticOrchestrator:
             verified_items = _extract_verbatim_grounded_checks_from_chunks(applicable_chunks, engine_model=engine_model)
 
         if not verified_items:
+            if conflicts:
+                disclosure_text = _build_conflict_disclosure_text(conflicts)
+                base_conc = _build_deterministic_conclusion(ml, engine_model)
+                conflict_content = f"{base_conc}\n{disclosure_text}".strip()
+                conflict_sections = build_structured_sections(
+                    ml=ml,
+                    engine_model=engine_model,
+                    citations=[
+                        *(c.source_a for c in conflicts),
+                        *(c.source_b for c in conflicts),
+                    ],
+                    limitations=[*warnings, disclosure_text],
+                    source_conflicts=conflicts,
+                )
+                cf_safety = _screen_free_text_safety(
+                    conflict_content,
+                    chunks=applicable_chunks,
+                    engine_model=engine_model,
+                    engine_group=engine_group,
+                    ml=ml,
+                    session_state=SessionState.DIAGNOSED_ANOMALY,
+                )
+                cf_ver = self.verifier.verify_answer(
+                    engine_model,
+                    _attach_text_for_verification(conflict_sections, conflict_content),
+                    applicable_chunks,
+                    conflicts,
+                    ml=ml,
+                )
+                cf_ok = cf_ver.passed and not cf_safety
+                self._record_store_attempt(
+                    chat_id=chat_id,
+                    scenario_id=scenario_id,
+                    correlation_id=correlation_id,
+                    step_kind="evidence_verification",
+                    provider="verifier",
+                    model="deterministic",
+                    embedding_tokens=0,
+                    embedding_cost_usd=0.0,
+                    usage_source="lexical_zero",
+                    accounting_complete=True,
+                    latency_ms=0,
+                    succeeded=cf_ok,
+                    error_code=None if cf_ok else ",".join(list(dict.fromkeys([*cf_ver.error_codes, *cf_safety]))[:3]),
+                )
+                if cf_ok:
+                    return conflict_sections, conflict_content, True, True
             checked_docs = get_checked_document_ids(engine_model, self.capability_port)
             gap = ManualEvidenceGap(
                 reason_code="NO_APPLICABLE_PROCEDURE",

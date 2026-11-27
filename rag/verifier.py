@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 from contracts.models import (
@@ -412,8 +413,10 @@ _CHECK_VERB_RE = re.compile(
     r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|оцен(?:ить|ивать|ите|ивайте)|"
     r"измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
     r"убед(?:иться|итесь)|прослуш(?:ать|ивать|айте))\b|"
-    r"\bпроверк[уаи]\s+.{0,80}\s+(?:проводить|выполнять|производить)\b|"
-    r"\b(?:проводить|выполнять|производить)\s+проверк\w*\b)",
+    r"\b(?:проверк[уаи]|осмотр|контрол[ья]|замер\w*|измерени[ея]|дефектовк[уаи])\b.{0,80}"
+    r"\b(?:проводить|провести|выполнять|выполнить|производить|произвести|осуществлять|осуществить)\b|"
+    r"\b(?:проводить|провести|выполнять|выполнить|производить|произвести|осуществлять|осуществить)\s+"
+    r"(?:[а-яё]{2,}\s+){0,2}(?:проверк\w*|осмотр\w*|контрол\w*|замер\w*|измерени\w*|дефектовк\w*)\b)",
     re.IGNORECASE,
 )
 
@@ -830,6 +833,27 @@ def extract_quantities(
     is_source_text: bool = False,
 ) -> list[QuantitySpec]:
     """Extract normalized engineering quantities, tolerances, prose ranges, and spelled time units."""
+    if not text:
+        return []
+    if len(text) <= 8192:
+        return list(_extract_quantities_cached(text, allow_table_header_inheritance, is_source_text))
+    return list(_extract_quantities_uncached(text, allow_table_header_inheritance, is_source_text))
+
+
+@lru_cache(maxsize=4096)
+def _extract_quantities_cached(
+    text: str,
+    allow_table_header_inheritance: bool,
+    is_source_text: bool,
+) -> tuple[QuantitySpec, ...]:
+    return _extract_quantities_uncached(text, allow_table_header_inheritance, is_source_text)
+
+
+def _extract_quantities_uncached(
+    text: str,
+    allow_table_header_inheritance: bool,
+    is_source_text: bool,
+) -> tuple[QuantitySpec, ...]:
     norm = normalize_for_matching(text)
     if is_source_text or allow_table_header_inheritance:
         norm = normalize_pdf_source_quantities(norm)
@@ -1005,7 +1029,7 @@ def extract_quantities(
             specs.append(QuantitySpec(low=lo, high=hi, unit="unitless_torque", raw=m.group(0).strip(), span=(s, e)))
             covered.append((s, e))
 
-    return specs
+    return tuple(specs)
 
 
 def _quantity_supported_by_source(
@@ -1276,6 +1300,7 @@ def _detect_engine_violations(
     return sorted(set(submodel_hits)), sorted(set(cross_hits))
 
 
+@lru_cache(maxsize=2048)
 def _partition_source_clauses_for_submodel(
     chunk_text: str,
     locked_engine_model: str,
@@ -1416,12 +1441,28 @@ def _extract_uncovered_bare_numbers(
     return leftovers
 
 
-def _split_source_sentences(text: str) -> list[str]:
+_SPLIT_ABBREV_RE = re.compile(r"\b(рис|стр|табл|п|т\.е|т\.д|т\.п|см)\.", re.IGNORECASE)
+_SPLIT_SENT_RE = re.compile(r"(?<!\d)[.!?](?!\d)\s+|\n+")
+_SPLIT_WS_RE = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=2048)
+def _split_source_sentences_cached(text: str) -> tuple[str, ...]:
     if not text.strip():
+        return ()
+    protected = _SPLIT_ABBREV_RE.sub(r"\1<DOT>", text)
+    parts = _SPLIT_SENT_RE.split(protected)
+    return tuple(_SPLIT_WS_RE.sub(" ", p.replace("<DOT>", ".")).strip() for p in parts if len(p.strip()) >= 8)
+
+
+def _split_source_sentences(text: str) -> list[str]:
+    if not text or not text.strip():
         return []
-    protected = re.sub(r"\b(рис|стр|табл|п|т\.е|т\.д|т\.п|см)\.", r"\1<DOT>", text, flags=re.IGNORECASE)
-    parts = re.split(r"(?<!\d)[.!?](?!\d)\s+|\n+", protected)
-    return [re.sub(r"\s+", " ", p.replace("<DOT>", ".")).strip() for p in parts if len(p.strip()) >= 8]
+    if len(text) <= 8192:
+        return list(_split_source_sentences_cached(text))
+    protected = _SPLIT_ABBREV_RE.sub(r"\1<DOT>", text)
+    parts = _SPLIT_SENT_RE.split(protected)
+    return [_SPLIT_WS_RE.sub(" ", p.replace("<DOT>", ".")).strip() for p in parts if len(p.strip()) >= 8]
 
 
 def _check_condition_and_polarity(
@@ -1571,14 +1612,45 @@ def _is_toc_chunk(chunk: EvidenceChunk) -> bool:
     return len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 5 and "|" not in text
 
 
+_FAULT_SUBSYSTEM_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "F01": ("клапан", "зазор", "коромысл", "толкател", "штанга", "распредвал", "грм", "гбц"),
+    "F02": ("масл", "смазк", "давлен", "насос", "редукцион", "фильтр", "поддон", "вкладыш"),
+    "F03": (
+        "перегрев",
+        "охлажд",
+        "жидкост",
+        "тосол",
+        "антифриз",
+        "термостат",
+        "радиатор",
+        "вентилятор",
+        "прокладк",
+        "гбц",
+    ),
+    "F04": ("ремен", "ремн", "шкив", "натяжител", "ролик", "привод", "натяжен"),
+    "F05": ("генератор", "подшипник", "шкив", "ремен", "зарядк", "напряжен"),
+    "F06": ("сцеплен", "маховик", "выжимн", "корзин", "диск"),
+    "F07": ("коробк", "передач", "кпп", "синхронизатор", "шестерн"),
+    "F08": ("дизел", "топливоподач", "топливн", "тнвд", "форсунк", "распылител", "плунжер"),
+    "F09": ("турбокомпрес", "турбин", "наддув", "интеркулер", "охладител", "крыльчатк"),
+    "F10": ("компрессор", "пневмотормоз", "тормоз", "гур", "гидроусилител", "рулев"),
+    "F11": ("рециркуляц", "egr", "егр", "срог", "отработавш", "клапан", "охладител"),
+    "F12": ("зажиган", "свеч", "катушк", "модул", "искр", "провод", "пропуск"),
+    "F13": ("бензин", "топливн", "рамп", "форсунк", "инжектор", "бензонасос", "карбюратор"),
+    "F14": ("цеп", "грм", "гидронатяжител", "натяжител", "башмак", "успокоител", "звездочк"),
+}
+
+
 def _target_unit_stems(ml: MLDiagnosis | None) -> set[str]:
     if ml is None:
         return set()
     parts: list[str] = [ml.anomaly_title or "", ml.description or ""]
     if ml.anomaly_type:
-        ft = _FAULT_BY_CODE.get(ml.anomaly_type.strip().upper())
+        code = ml.anomaly_type.strip().upper()
+        ft = _FAULT_BY_CODE.get(code)
         if ft is not None:
             parts.extend([ft.title, ft.description])
+        parts.extend(_FAULT_SUBSYSTEM_KEYWORDS.get(code, ()))
     stems = set(tokenize_and_stem(" ".join(parts)))
     return {s for s in stems if s not in _GENERIC_UNIT_STOP_STEMS and len(s) >= 3}
 
@@ -3353,9 +3425,7 @@ class GroundingVerifier(VerifierPort):
                 continue
             if _is_toc_chunk(chunk) or _is_generic_maintenance_without_unit(chunk, ml):
                 continue
-            # Never synthesize partial inspection steps from multi-stage tightening tables or raw pipe tables.
-            if "|" in chunk.text:
-                continue
+            # Never synthesize partial inspection steps from multi-stage tightening sequences or raw pipe table rows.
             if re.search(
                 r"\b1\s*(?:[-–]\s*й\s+)?при[её]м\b.*\b2\s*(?:[-–]\s*й\s+)?при[её]м\b",
                 chunk.text,
@@ -3365,10 +3435,11 @@ class GroundingVerifier(VerifierPort):
 
             allowed_text, _ = _partition_source_clauses_for_submodel(chunk.text, canonical, group)
             allowed_no_hdr = _strip_chunk_printed_page_headers(allowed_text, _extract_chunk_printed_pages(chunk))
-            if not allowed_no_hdr.strip():
+            prose_no_tables = "\n".join(ln for ln in allowed_no_hdr.splitlines() if "|" not in ln).strip()
+            if not prose_no_tables:
                 continue
 
-            sentences = _split_source_sentences(allowed_no_hdr)
+            sentences = _split_source_sentences(prose_no_tables)
             if not sentences:
                 continue
 

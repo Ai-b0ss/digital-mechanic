@@ -6,10 +6,13 @@ import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import snowballstemmer
 
 _THREAD_LOCAL = threading.local()
+_HSPACE_RE = re.compile(r"[ \t]+")
+_WS_RE = re.compile(r"\s+")
 
 _BROKEN_GLYPH_BREAK_RE = re.compile(r"[\ufffe\x02\u00ad]\s*\r?\n?\s*")
 _KERN_SPACE_BEFORE_HYPHEN_RE = re.compile(r"([а-яё]{2,}) ([а-яё])-\s*\r?\n\s*([а-яё]{2,})", re.IGNORECASE)
@@ -228,10 +231,8 @@ def _get_stemmers() -> tuple[object, object]:
     return pair
 
 
-def normalize_oem_text(text: str) -> str:
-    """Clean PDF extraction artifacts, normalize ranges/glyphs, and detach glued footnotes."""
-    if not text:
-        return ""
+@lru_cache(maxsize=4096)
+def _normalize_oem_text_cached(text: str) -> str:
     out = text.replace("\r\n", "\n").replace("\r", "\n")
     out = _BROKEN_GLYPH_BREAK_RE.sub("", out)
     out = _KERN_SPACE_BEFORE_HYPHEN_RE.sub(r"\1\2\3", out)
@@ -243,7 +244,28 @@ def normalize_oem_text(text: str) -> str:
     out = _NUMERIC_ELLIPSIS_RANGE_RE.sub(r"\1–\2", out)
     out = _KGF_CM2_SPACE_RE.sub(r"\1²", out)
     out = _GLUED_FOOTNOTE_RE.sub(r"\1 [прим. \2]", out)
-    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in out.split("\n")]
+    lines = [_HSPACE_RE.sub(" ", ln).strip() for ln in out.split("\n")]
+    return "\n".join(lines).strip()
+
+
+def normalize_oem_text(text: str) -> str:
+    """Clean PDF extraction artifacts, normalize ranges/glyphs, and detach glued footnotes."""
+    if not text:
+        return ""
+    if len(text) <= 8192:
+        return _normalize_oem_text_cached(text)
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    out = _BROKEN_GLYPH_BREAK_RE.sub("", out)
+    out = _KERN_SPACE_BEFORE_HYPHEN_RE.sub(r"\1\2\3", out)
+    out = _HYPHEN_LINEBREAK_RE.sub(r"\1\2", out)
+    out = _ASCII_CONTROL_RE.sub("", out)
+    out = out.replace("\uf0c6", "∅")
+    out = out.replace("\u00ba", "°").replace("\uf0b0", "°")
+    out = out.replace("\uf0b1", "±")
+    out = _NUMERIC_ELLIPSIS_RANGE_RE.sub(r"\1–\2", out)
+    out = _KGF_CM2_SPACE_RE.sub(r"\1²", out)
+    out = _GLUED_FOOTNOTE_RE.sub(r"\1 [прим. \2]", out)
+    lines = [_HSPACE_RE.sub(" ", ln).strip() for ln in out.split("\n")]
     return "\n".join(lines).strip()
 
 
@@ -255,19 +277,32 @@ def normalize_pdf_source_quantities(text: str) -> str:
     return out
 
 
-def normalize_for_matching(text: str) -> str:
-    """Lowercase, fold ё->е, normalize dashes and superscript units for matching."""
+@lru_cache(maxsize=4096)
+def _normalize_for_matching_cached(text: str) -> str:
     cleaned = normalize_oem_text(text).lower().replace("ё", "е")
     cleaned = cleaned.replace("—", "-").replace("–", "-").replace("−", "-")
     cleaned = _KGF_CM2_ASCII_RE.sub(r"\1²", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def normalize_for_matching(text: str) -> str:
+    """Lowercase, fold ё->е, normalize dashes and superscript units for matching."""
+    if not text:
+        return ""
+    if len(text) <= 8192:
+        return _normalize_for_matching_cached(text)
+    cleaned = normalize_oem_text(text).lower().replace("ё", "е")
+    cleaned = cleaned.replace("—", "-").replace("–", "-").replace("−", "-")
+    cleaned = _KGF_CM2_ASCII_RE.sub(r"\1²", cleaned)
+    return _WS_RE.sub(" ", cleaned).strip()
 
 
 def strip_fault_codes(text: str) -> str:
     """Remove synthetic fault taxonomy codes F01..F14 prior to lexical retrieval scoring."""
-    return re.sub(r"\s+", " ", FAULT_CODE_RE.sub(" ", text)).strip()
+    return _WS_RE.sub(" ", FAULT_CODE_RE.sub(" ", text)).strip()
 
 
+@lru_cache(maxsize=65536)
 def stem_word(word: str) -> str:
     """Stem a single Russian or English token deterministically via BSD-3 snowballstemmer."""
     w = word.strip().lower().replace("ё", "е")
@@ -284,6 +319,19 @@ def stem_word(word: str) -> str:
     return w
 
 
+@lru_cache(maxsize=4096)
+def _tokenize_and_stem_cached(text: str, strip_f_codes: bool, drop_stopwords: bool) -> tuple[str, ...]:
+    cleaned = strip_fault_codes(text) if strip_f_codes else text
+    norm = normalize_for_matching(cleaned)
+    out: list[str] = []
+    for match in WORD_TOKEN_RE.finditer(norm):
+        tok = match.group(0)
+        if drop_stopwords and (tok in RU_STOPWORDS or len(tok) <= 1):
+            continue
+        out.append(stem_word(tok))
+    return tuple(out)
+
+
 def tokenize_and_stem(
     text: str,
     *,
@@ -291,6 +339,10 @@ def tokenize_and_stem(
     drop_stopwords: bool = True,
 ) -> list[str]:
     """Tokenize and stem text into normalized search/matching stems."""
+    if not text:
+        return []
+    if len(text) <= 8192:
+        return list(_tokenize_and_stem_cached(text, strip_f_codes, drop_stopwords))
     cleaned = strip_fault_codes(text) if strip_f_codes else text
     norm = normalize_for_matching(cleaned)
     out: list[str] = []
@@ -428,8 +480,33 @@ def _conflict_vals_compatible(x: str, y: str) -> bool:
     return False
 
 
+_CONFLICT_UNIT_STEMS: frozenset[str] = frozenset(
+    {
+        "мм",
+        "см",
+        "нм",
+        "кгс",
+        "кпа",
+        "мпа",
+        "бар",
+        "атм",
+        "град",
+        "н",
+        "м",
+        "с",
+        "c",
+        "mm",
+        "cm",
+        "nm",
+        "kpa",
+        "mpa",
+        "bar",
+    }
+)
+
+
 def _extract_clause_unit_entries(text: str) -> dict[str, list[tuple[str, str, set[str], str]]]:
-    """Extract numeric norms with local clause stems while preserving Markdown table row cells ('|')."""
+    """Extract numeric norms with local alphabetic domain stems while preserving Markdown table row cells ('|')."""
     by_unit: dict[str, list[tuple[str, str, set[str], str]]] = {}
     for m in CONFLICT_QTY_RE.finditer(text):
         u_raw = m.group("unit").lower().strip()
@@ -444,7 +521,13 @@ def _extract_clause_unit_entries(text: str) -> dict[str, list[tuple[str, str, se
         left_clause = re.split(r"(?<!\d)[.!?;](?!\d)\s*|\n", left)[-1]
         right_clause = re.split(r"(?<!\d)[.!?;](?!\d)\s*|\n", right)[0]
         clause_text = f"{left_clause}{m.group(0)}{right_clause}".strip()
-        loc_stems = {s for s in tokenize_and_stem(clause_text) if s not in _GENERIC_MODEL_STEMS}
+        loc_stems = {
+            s
+            for s in tokenize_and_stem(clause_text)
+            if s not in _GENERIC_MODEL_STEMS
+            and s not in _CONFLICT_UNIT_STEMS
+            and any(ch.isalpha() for ch in s)
+        }
         by_unit.setdefault(unit, []).append((nv, raw_v, loc_stems, clause_text))
     return by_unit
 
@@ -476,6 +559,32 @@ _POLARITY_TOPIC_STOP_STEMS: frozenset[str] = _GENERIC_MODEL_STEMS | frozenset(
         "услов",
     }
 )
+
+
+_DIRECTIVE_POLARITY_STOP_STEMS: frozenset[str] = _POLARITY_TOPIC_STOP_STEMS | frozenset(
+    {
+        "допуска",
+        "допустим",
+        "недопустим",
+        "разреша",
+        "разрешен",
+        "запреща",
+        "запрещен",
+        "работ",
+        "должн",
+        "следует",
+        "можн",
+        "возможн",
+    }
+)
+
+
+def _directive_topic_stems(sentence: str) -> set[str]:
+    return {
+        s
+        for s in tokenize_and_stem(sentence)
+        if s not in _DIRECTIVE_POLARITY_STOP_STEMS and any(ch.isalpha() for ch in s)
+    }
 
 
 def _split_conflict_sentences(text: str) -> list[str]:
@@ -592,11 +701,11 @@ def find_raw_source_conflicts(
                 b_allow = [s for s in sent_b_all if ALLOW_POLARITY_RE.search(s) and not FORBID_POLARITY_RE.search(s)]
                 pol_pair: tuple[str, str] | None = None
                 for fs in a_forbid:
-                    fs_stems = {s for s in tokenize_and_stem(fs) if s not in _GENERIC_MODEL_STEMS}
+                    fs_stems = _directive_topic_stems(fs)
                     if len(fs_stems) < 2:
                         continue
                     for als in b_allow:
-                        al_stems = {s for s in tokenize_and_stem(als) if s not in _GENERIC_MODEL_STEMS}
+                        al_stems = _directive_topic_stems(als)
                         if len(fs_stems & al_stems) >= 2:
                             pol_pair = (fs, als)
                             break
@@ -604,11 +713,11 @@ def find_raw_source_conflicts(
                         break
                 if pol_pair is None:
                     for fs in b_forbid:
-                        fs_stems = {s for s in tokenize_and_stem(fs) if s not in _GENERIC_MODEL_STEMS}
+                        fs_stems = _directive_topic_stems(fs)
                         if len(fs_stems) < 2:
                             continue
                         for als in a_allow:
-                            al_stems = {s for s in tokenize_and_stem(als) if s not in _GENERIC_MODEL_STEMS}
+                            al_stems = _directive_topic_stems(als)
                             if len(fs_stems & al_stems) >= 2:
                                 pol_pair = (als, fs)
                                 break
@@ -647,18 +756,38 @@ def find_raw_source_conflicts(
                 best_conflict: tuple[str, str, str, str] | None = None
 
                 for na, ra, sa, qa in a_entries:
+                    if not sa:
+                        continue
                     scored_b: list[tuple[float, int, str, str, str]] = []
                     for nb, rb, sb, qb in b_entries:
+                        if not sb:
+                            continue
                         ov = len(sa & sb)
                         union_sz = len(sa | sb)
-                        jacc = (ov / union_sz) if union_sz else (1.0 if single_norm_pair else 0.0)
-                        if single_norm_pair or (ov >= 2 and jacc >= 0.45) or (ov == 1 and sa == sb):
+                        jacc = (ov / union_sz) if union_sz else 0.0
+                        if (ov >= 2 and jacc >= 0.45) or (single_norm_pair and ov >= 2) or (ov == 1 and sa == sb):
                             scored_b.append((jacc, ov, nb, rb, qb))
                     if not scored_b:
                         continue
                     max_jacc = max(item[0] for item in scored_b)
                     top_matches = [item for item in scored_b if item[0] >= max_jacc - 1e-6]
                     if any(_conflict_vals_compatible(na, nb) for _, _, nb, _, _ in top_matches):
+                        continue
+                    top_nb = top_matches[0][2]
+                    # Do not flag two endpoints of the same tolerance range shared verbatim by both manuals.
+                    shared_covering_range = False
+                    for ra_n, _, _, _ in a_entries:
+                        bounds = _parse_conflict_bounds(ra_n)
+                        if (
+                            bounds is not None
+                            and bounds[0] < bounds[1]
+                            and _conflict_vals_compatible(na, ra_n)
+                            and _conflict_vals_compatible(top_nb, ra_n)
+                            and any(rb_n == ra_n for rb_n, _, _, _ in b_entries)
+                        ):
+                            shared_covering_range = True
+                            break
+                    if shared_covering_range:
                         continue
                     best_conflict = (ra, qa, top_matches[0][3], top_matches[0][4])
                     break

@@ -1003,3 +1003,170 @@ def test_ocr_sufficient_confidence_and_native_pages_preserve_eligibility_and_str
             ocr_backend=NoopOcrBackend(),
             validate_hashes_and_pages=True,
         )
+
+
+def test_fault_aware_retrieval_prioritizes_unit_checks_and_preserves_unconstrained_refusal() -> None:
+    """Fault-aware retrieval ranks unit checks above narrative/TOC chunks and preserves fault_code=None refusal."""
+    from contracts.models import EvidenceChunk
+    from rag.index_store import IndexStore, compute_chunks_content_sha256
+    from rag.retriever import BM25ManualRetriever
+
+    rec_op = next(m for m in OFFICIAL_MANUALS if m.document_id == "G1-YAMZ236M2-OP")
+    rec_rep = next(m for m in OFFICIAL_MANUALS if m.document_id == "G1-YAMZ236M2-REP")
+
+    def _mk(rec: ManualRecord, page: int, cid: str, text: str, breadcrumb: str = "Раздел") -> EvidenceChunk:
+        return EvidenceChunk(
+            chunk_id=cid,
+            document_id=rec.document_id,
+            manual=rec.manual_citation,
+            engine_group=rec.engine_group,
+            pdf_page=page,
+            document_sha256=rec.sha256,
+            document_version=f"{rec.document_id}@test",
+            index_version="idx-synth-fault",
+            text=text,
+            breadcrumb=breadcrumb,
+            score=0.0,
+            provenance_verified=True,
+            citation_eligible=True,
+            numeric_norms_eligible=True,
+        )
+
+    chunks = [
+        _mk(
+            rec_op,
+            2,
+            "G1-YAMZ236M2-OP-P0002-C01",
+            "1. Система смазки ......... 12\n2. Давление масла ......... 24\n3. Консервация ......... 58",
+            breadcrumb="Содержание",
+        ),
+        _mk(
+            rec_op,
+            58,
+            "G1-YAMZ236M2-OP-P0058-C01",
+            (
+                "При длительном хранении двигателя масло в системе смазки подвергается консервации. "
+                "Давление масла при консервации, масло для системы смазки и признаки снижения давления масла "
+                "описаны в разделе хранения техники без выполнения диагностических операций."
+            ),
+            breadcrumb="Длительное хранение",
+        ),
+        _mk(
+            rec_op,
+            24,
+            "G1-YAMZ236M2-OP-P0024-C01",
+            "Проверить уровень и давление масла в системе смазки двигателя манометром: норма 4,0–7,0 кгс/см².",
+            breadcrumb="Система смазки",
+        ),
+        _mk(
+            rec_rep,
+            267,
+            "G1-YAMZ236M2-REP-P0267-C01",
+            "Проверить герметичность масляного насоса и редукционного клапана системы смазки.",
+            breadcrumb="Проверка системы смазки",
+        ),
+        _mk(
+            rec_op,
+            71,
+            "G1-YAMZ236M2-OP-P0071-C01",
+            "Проверить крепление одного защитного кожуха рамы шасси.",
+            breadcrumb="Крепление",
+        ),
+    ]
+    manifest = IndexManifest(
+        snapshot_id="synth-fault-v1",
+        index_version="idx-synth-fault",
+        created_at="2026-11-26T00:00:00Z",
+        extractor_version="test-v1",
+        ocr_backend="noop",
+        documents=[rec_op, rec_rep],
+        total_pages=5,
+        total_chunks=len(chunks),
+        citable_chunks=len(chunks),
+        chunks_content_sha256=compute_chunks_content_sha256(chunks),
+    )
+    retriever = BM25ManualRetriever(IndexStore(manifest=manifest, chunks=chunks))
+
+    # Positive: fault-aware search ranks unit inspection procedures ahead of storage narrative and TOC,
+    # keeping sibling manual diversity across G1-OP and G1-REP.
+    res_f02 = retriever.search(
+        "ЯМЗ-236М2",
+        "Низкое давление масла Признак снижения давления масла одного узла в системе смазки.",
+        fault_code="F02",
+        top_k=3,
+    )
+    top_ids = [ch.chunk_id for ch in res_f02.chunks]
+    assert top_ids[0] in {"G1-YAMZ236M2-OP-P0024-C01", "G1-YAMZ236M2-REP-P0267-C01"}
+    assert "G1-YAMZ236M2-OP-P0024-C01" in top_ids[:2]
+    assert "G1-YAMZ236M2-REP-P0267-C01" in top_ids[:2]
+    assert "G1-YAMZ236M2-OP-P0002-C01" not in top_ids[:2]
+    assert "G1-YAMZ236M2-OP-P0071-C01" not in top_ids[:2]
+
+    # Negative: unconstrained search (fault_code=None) refuses out-of-corpus topics cleanly.
+    res_ooc = retriever.search(
+        "ЯМЗ-236М2",
+        "электронный блок автоматической трансмиссии телематики",
+        fault_code=None,
+        top_k=3,
+    )
+    assert res_ooc.chunks == []
+    assert res_ooc.coverage_refusal_reason == "LOW_LEXICAL_COVERAGE"
+
+
+def test_numeric_conflict_detection_separates_unrelated_units_and_shared_ranges_from_true_conflicts() -> None:
+    """Numeric conflict detection ignores unrelated units and shared ranges while catching true contradictions."""
+    from rag.text_norm import find_raw_source_conflicts
+
+    # Negative (no false positive): unrelated physical dimensions across sibling manuals do not conflict.
+    unrelated = [
+        ("G2-YAMZ536-OP", "G2", "Толщина уплотнительной прокладки крышки составляет 4 мм."),
+        ("G2-YAMZ536-REP", "G2", "Диаметр стержня впускного клапана составляет 14,8–15,2 мм."),
+    ]
+    assert find_raw_source_conflicts(unrelated) == []
+
+    # Negative (no false positive): unrelated torque specs for distinct fasteners do not conflict.
+    unrelated_torque = [
+        ("G1-YAMZ236M2-OP", "G1", "Момент затяжки болтов крепления крышек коренных подшипников 120–150 Н·м."),
+        ("G1-YAMZ236M2-REP", "G1", "Момент затяжки гаек выпускного коллектора 62 Н·м."),
+    ]
+    assert find_raw_source_conflicts(unrelated_torque) == []
+
+    # Negative (no false positive): identical covering tolerance range (0,25–0,30 мм) does not conflict with endpoints.
+    shared_range = [
+        ("G1-YAMZ236M2-OP", "G1", "Зазор клапанов составляет 0,25–0,30 мм (впуск 0,25 мм)."),
+        ("G1-YAMZ236M2-REP", "G1", "Зазор клапанов составляет 0,25–0,30 мм (выпуск 0,30 мм)."),
+    ]
+    assert find_raw_source_conflicts(shared_range) == []
+
+    # Positive: genuine contradictory numeric norms on the same unit trigger a numeric conflict.
+    true_conflict = [
+        (
+            "G1-YAMZ236M2-OP",
+            "G1",
+            "Давление масла в системе смазки на номинальной частоте составляет 4,0–7,0 кгс/см².",
+        ),
+        (
+            "G1-YAMZ236M2-REP",
+            "G1",
+            "Давление масла в системе смазки на номинальной частоте составляет 2,0–3,0 кгс/см².",
+        ),
+    ]
+    conflicts = find_raw_source_conflicts(true_conflict)
+    assert len(conflicts) == 1
+    assert conflicts[0].conflict_kind == "numeric"
+
+    # Negative (no false polarity conflict): unrelated allow/forbid clauses sharing only generic verb/work stems.
+    unrelated_directive = [
+        ("G1-YAMZ236M2-OP", "G1", "После длительной работы двигателя допускается потемнение смазки в поддоне."),
+        ("G1-YAMZ236M2-REP", "G1", "При работе двигателя на стенде не допускается резкое повышение оборотов."),
+    ]
+    assert find_raw_source_conflicts(unrelated_directive) == []
+
+    # Positive: genuine allow-vs-forbid contradiction on the same technical operation triggers condition_polarity.
+    true_directive = [
+        ("G1-YAMZ236M2-OP", "G1", "Повторное использование уплотнительных шайб форсунки допускается после осмотра."),
+        ("G1-YAMZ236M2-REP", "G1", "Повторное использование уплотнительных шайб форсунки категорически запрещается."),
+    ]
+    dir_conflicts = find_raw_source_conflicts(true_directive)
+    assert len(dir_conflicts) == 1
+    assert dir_conflicts[0].conflict_kind == "condition_polarity"
