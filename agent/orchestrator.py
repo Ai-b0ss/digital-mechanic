@@ -479,12 +479,24 @@ def _select_supporting_quote(chunk: EvidenceChunk, claim_text: str = "", max_len
     return best[:max_len].strip()
 
 
+_INNERMOST_THINK_BLOCK_RE = re.compile(
+    r"<think(?:\s+[^>]*)?>(?:(?!</?think\b).)*?</think\s*>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_OPEN_THINK_TAG_RE = re.compile(r"<think(?:\s+[^>]*)?(?:>|$)", flags=re.IGNORECASE)
+
+
 def _has_unclosed_think_tag(text: str) -> bool:
-    """Return True if any <think> tag remains unclosed after pairing closed blocks."""
+    """Return True if any <think> tag remains unclosed after iteratively stripping closed blocks."""
     if not text:
         return False
-    without_closed = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
-    return "<think>" in without_closed.lower()
+    cleaned = text
+    while True:
+        stripped = _INNERMOST_THINK_BLOCK_RE.sub("", cleaned)
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    return bool(_OPEN_THINK_TAG_RE.search(cleaned))
 
 
 def _has_phantom_submission_claim(
@@ -1720,11 +1732,10 @@ class DiagnosticOrchestrator:
                 )
         except (ToolCancelledError, LLMCancelledError) as exc:
             msg_low = str(exc).lower()
-            if (
-                "before dispatch" not in msg_low
-                and "before attempt" not in msg_low
-                and "before execution" not in msg_low
-            ):
+            is_pre_dispatch = bool(getattr(exc, "pre_dispatch", False)) or (
+                "before dispatch" in msg_low or "before attempt" in msg_low or "before execution" in msg_low
+            )
+            if not is_pre_dispatch:
                 trace.llm_calls += 1
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             if synthetic_res_att is not None:
@@ -1751,7 +1762,7 @@ class DiagnosticOrchestrator:
             )
             raise OrchestratorCancelledError("LLM call cancelled.") from exc
         except (ToolTimeoutError, LLMTimeoutError) as exc:
-            if getattr(exc, "timeout_kind", "") != "turn_deadline":
+            if not bool(getattr(exc, "pre_dispatch", False)) and getattr(exc, "timeout_kind", "") != "turn_deadline":
                 trace.llm_calls += 1
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             if synthetic_res_att is not None:
@@ -1805,10 +1816,14 @@ class DiagnosticOrchestrator:
         except BudgetExhaustedError:
             raise
         except Exception as exc:
-            is_pre_http_breaker = (
-                isinstance(exc, LLMUnavailableError) and "circuit breaker is open" in str(exc).lower()
+            is_pre_dispatch = bool(getattr(exc, "pre_dispatch", False)) or (
+                isinstance(exc, LLMUnavailableError)
+                and (
+                    getattr(exc, "error_code", "") == "circuit_breaker_open"
+                    or "circuit breaker is open" in str(exc).lower()
+                )
             )
-            if not is_pre_http_breaker:
+            if not is_pre_dispatch:
                 trace.llm_calls += 1
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             if synthetic_res_att is not None:
@@ -2673,7 +2688,7 @@ class DiagnosticOrchestrator:
                     query_hint=query_hint,
                 )
                 if _has_unclosed_think_tag(resp.content):
-                    raise LLMSchemaError("LLM response truncated inside <think> block.")
+                    raise LLMSchemaError("LLM response truncated inside <think> block.", error_code="unclosed_think")
                 parsed = extract_json_object(resp.content)
                 sections, summary_text = self._parse_diagnostic_sections_from_json(
                     parsed,
@@ -2687,8 +2702,9 @@ class DiagnosticOrchestrator:
                 if isinstance(exc, (EgressBlockedError, BudgetExhaustedError, LLMTimeoutError, LLMCancelledError)):
                     raise
                 last_errors = [f"INVALID_LLM_OUTPUT: {type(exc).__name__}"]
-                is_open_breaker = (
-                    isinstance(exc, LLMUnavailableError) and "circuit breaker is open" in str(exc).lower()
+                is_open_breaker = isinstance(exc, LLMUnavailableError) and (
+                    getattr(exc, "error_code", "") == "circuit_breaker_open"
+                    or "circuit breaker is open" in str(exc).lower()
                 )
                 if (
                     not is_open_breaker
@@ -2861,7 +2877,71 @@ class DiagnosticOrchestrator:
         conflict_tail = f"\n{_build_conflict_disclosure_text(conflicts)}" if conflicts else ""
         base_conc = _build_deterministic_conclusion(ml, engine_model)
         content = f"{base_conc}\nПодтверждённые проверки: {steps_text}{conflict_tail}"
-        return fb_sections, content, False, True
+
+        fb_safety_errors = _screen_free_text_safety(
+            content,
+            chunks=applicable_chunks,
+            engine_model=engine_model,
+            engine_group=engine_group,
+            ml=ml,
+            session_state=SessionState.DIAGNOSED_ANOMALY,
+        )
+        for item in verified_items:
+            if has_inline_citation_leak(item.text, applicable_chunks):
+                fb_safety_errors.append("INLINE_CITATION_LEAK")
+            fb_safety_errors.extend(
+                _screen_free_text_safety(
+                    item.text,
+                    chunks=applicable_chunks,
+                    engine_model=engine_model,
+                    engine_group=engine_group,
+                    ml=ml,
+                    session_state=SessionState.DIAGNOSED_ANOMALY,
+                )
+            )
+        fb_safety_dedup = list(dict.fromkeys(fb_safety_errors))
+        fb_sections_for_ver = _attach_text_for_verification(fb_sections, content)
+        fb_ver = self.verifier.verify_answer(engine_model, fb_sections_for_ver, applicable_chunks, conflicts, ml=ml)
+        fb_ok = fb_ver.passed and not fb_safety_dedup
+        fb_err_codes = list(dict.fromkeys([*fb_ver.error_codes, *fb_safety_dedup]))
+        self._record_store_attempt(
+            chat_id=chat_id,
+            scenario_id=scenario_id,
+            correlation_id=correlation_id,
+            step_kind="evidence_verification",
+            provider="verifier",
+            model="deterministic",
+            embedding_tokens=0,
+            embedding_cost_usd=0.0,
+            usage_source="lexical_zero",
+            accounting_complete=True,
+            latency_ms=0,
+            succeeded=fb_ok,
+            error_code=None if fb_ok else ",".join(fb_err_codes[:3]),
+        )
+        if not fb_ok:
+            checked_docs = get_checked_document_ids(engine_model, self.capability_port)
+            gap = ManualEvidenceGap(
+                reason_code="NO_APPLICABLE_PROCEDURE",
+                engine_model=engine_model,
+                fault_code=ml.anomaly_type,
+                checked_documents=checked_docs,
+                recommendation_text=(
+                    f"Не удалось подтвердить применимую процедуру проверки для {engine_model}; "
+                    "заявка не формируется, рекомендуется очная дефектовка вне системы."
+                ),
+                off_product_defectoscopy_suggested=True,
+            )
+            rejected_fb_sections = build_structured_sections(
+                ml=ml,
+                engine_model=engine_model,
+                citations=fb_sections.citations,
+                limitations=[*warnings, f"Верификация отклонила резервный ответ ({', '.join(fb_err_codes)})."],
+                source_conflicts=conflicts,
+                evidence_gap=gap,
+            )
+            return rejected_fb_sections, gap.recommendation_text, False, True
+        return fb_sections, content, True, True
 
     # ------------------------------------------------------------------
     # Model-Driven Tool-Selection Chat Loop
@@ -3876,9 +3956,31 @@ class DiagnosticOrchestrator:
                                 }
                             )
                             continue
-                        raise LLMSchemaError("LLM response truncated inside <think> block.")
+                        raise LLMSchemaError(
+                            "LLM response truncated inside <think> block.",
+                            error_code="unclosed_think",
+                        )
                     try:
                         parsed_answer = extract_json_object(raw_text)
+                    except LLMSchemaError as exc:
+                        if exc.error_code == "unclosed_think":
+                            if (
+                                not corrective_used
+                                and round_idx < max_rounds
+                                and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                            ):
+                                corrective_used = True
+                                trace.corrective_retries += 1
+                                observations.append(
+                                    {
+                                        "tool": "format_guard",
+                                        "status": "retry",
+                                        "detail": "Верни валидный JSON без <think>.",
+                                    }
+                                )
+                                continue
+                            raise
+                        parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
                     except ValueError:
                         parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
 
@@ -4162,135 +4264,66 @@ class DiagnosticOrchestrator:
                             is not None
                         ]
 
-                    needs_fb_reverify = is_op_drive or bool(active_conflicts) or (current_ml is None)
-                    if needs_fb_reverify:
-                        if not fb_items and fallback_chunks:
-                            fb_items = _extract_verbatim_grounded_checks_from_chunks(
-                                fallback_chunks, engine_model=engine_model
-                            )
-                        conflict_disclosure = (
-                            _build_conflict_disclosure_text(active_conflicts) if active_conflicts else ""
+                    if not fb_items and fallback_chunks:
+                        fb_items = _extract_verbatim_grounded_checks_from_chunks(
+                            fallback_chunks, engine_model=engine_model
                         )
-                        fb_content = ""
-                        fb_lim_notes: list[str] = [*warnings]
-                        if is_op_drive and (fb_citations or fallback_chunks):
-                            prohib_ref = find_verified_operation_prohibition(
-                                fallback_chunks,
-                                engine_model=engine_model,
-                                capability_port=self.capability_port,
-                            )
-                            caution_txt = (
-                                f"В применимом руководстве указан прямой запрет эксплуатации "
-                                f"({prohib_ref.manual}, стр. {prohib_ref.pdf_page})."
-                                if prohib_ref is not None
-                                else _CANONICAL_OPERATIONAL_CAUTION_TAIL
-                            )
-                            fb_content = (
-                                f"{caution_txt}\n{conflict_disclosure}".strip()
-                                if conflict_disclosure
-                                else caution_txt
-                            )
-                            fb_lim_notes.append(caution_txt)
-                        elif fb_items:
-                            base_fb = " ".join(item.text for item in fb_items)
-                            fb_content = (
-                                f"{base_fb}\n{conflict_disclosure}".strip()
-                                if conflict_disclosure
-                                else base_fb
-                            )
-                            fb_lim_notes.append("Использованы проверенные дословные выдержки руководства.")
-                        elif conflict_disclosure:
-                            fb_content = conflict_disclosure
-
-                        if conflict_disclosure and conflict_disclosure not in fb_lim_notes:
-                            fb_lim_notes.append(conflict_disclosure)
-
-                        if fb_content:
-                            fb_sections = build_structured_sections(
-                                ml=current_ml,
-                                engine_model=engine_model,
-                                manual_checks=fb_items,
-                                citations=fb_citations,
-                                limitations=fb_lim_notes,
-                                source_conflicts=active_conflicts,
-                            )
-                            fb_sections_for_ver = _attach_text_for_verification(fb_sections, fb_content)
-                            fb_ver = self.verifier.verify_answer(
-                                engine_model,
-                                fb_sections_for_ver,
-                                all_ev_chunks,
-                                active_conflicts,
-                                ml=current_ml,
-                            )
-                            fb_safety = _screen_free_text_safety(
-                                fb_content,
-                                chunks=fallback_chunks,
-                                engine_model=engine_model,
-                                engine_group=engine_group,
-                                ml=current_ml,
-                                session_state=current_state,
-                                history_data=history_data,
-                            )
-                            if fb_ver.passed and not fb_safety:
-                                self._assert_fresh_and_not_cancelled(
-                                    chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
-                                )
-                                self._persist_assistant_message(
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    content=fb_content,
-                                    sections=fb_sections,
-                                    correlation_id=corr_id,
-                                )
-                                return TurnOutcome(
-                                    status="completed",
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    final_state=current_state,
-                                    content=fb_content,
-                                    sections=fb_sections,
-                                    evidence=fallback_chunks,
-                                    ml=current_ml,
-                                    policy=current_policy,
-                                    history_data=history_data,
-                                    warnings=[
-                                        *warnings,
-                                        "Применён консервативный ответ с сохранением ссылок на руководство.",
-                                    ],
-                                    trace=trace,
-                                    ledger_summary=ledger.finalize(final_status="ok"),
-                                    correlation_id=corr_id,
-                                )
-                            refusal_fb = (
-                                conflict_disclosure
-                                if conflict_disclosure
-                                else (
-                                    f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
-                                    "неподтверждённый ответ заблокирован."
-                                )
-                            )
-                            return TurnOutcome(
-                                status="insufficient_evidence",
-                                chat_id=chat_id,
-                                context_version=pinned_cv,
-                                final_state=current_state,
-                                content=refusal_fb,
-                                sections=fb_sections,
-                                evidence=fallback_chunks,
-                                ml=current_ml,
-                                policy=current_policy,
-                                history_data=history_data,
-                                warnings=[*warnings, refusal_fb],
-                                errors=list(dict.fromkeys([*fb_ver.error_codes, *fb_safety])),
-                                trace=trace,
-                                ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
-                                correlation_id=corr_id,
-                                evidence_guard_triggered=True,
-                            )
+                    conflict_disclosure = (
+                        _build_conflict_disclosure_text(active_conflicts) if active_conflicts else ""
+                    )
+                    fb_content = ""
+                    fb_lim_notes: list[str] = [*warnings]
+                    if is_op_drive and (fb_citations or fallback_chunks):
+                        prohib_ref = find_verified_operation_prohibition(
+                            fallback_chunks,
+                            engine_model=engine_model,
+                            capability_port=self.capability_port,
+                        )
+                        caution_txt = (
+                            f"В применимом руководстве указан прямой запрет эксплуатации "
+                            f"({prohib_ref.manual}, стр. {prohib_ref.pdf_page})."
+                            if prohib_ref is not None
+                            else _CANONICAL_OPERATIONAL_CAUTION_TAIL
+                        )
+                        fb_content = (
+                            f"{caution_txt}\n{conflict_disclosure}".strip()
+                            if conflict_disclosure
+                            else caution_txt
+                        )
+                        fb_lim_notes.append(caution_txt)
                     elif fb_items:
-                        fb_text = " ".join(item.text for item in fb_items)
+                        base_fb = " ".join(item.text for item in fb_items)
+                        fb_content = (
+                            f"{base_fb}\n{conflict_disclosure}".strip()
+                            if conflict_disclosure
+                            else base_fb
+                        )
+                        fb_lim_notes.append("Использованы проверенные дословные выдержки руководства.")
+                    elif conflict_disclosure:
+                        fb_content = conflict_disclosure
+
+                    if conflict_disclosure and conflict_disclosure not in fb_lim_notes:
+                        fb_lim_notes.append(conflict_disclosure)
+
+                    if fb_content:
+                        fb_sections = build_structured_sections(
+                            ml=current_ml,
+                            engine_model=engine_model,
+                            manual_checks=fb_items,
+                            citations=fb_citations,
+                            limitations=fb_lim_notes,
+                            source_conflicts=active_conflicts,
+                        )
+                        fb_sections_for_ver = _attach_text_for_verification(fb_sections, fb_content)
+                        fb_ver = self.verifier.verify_answer(
+                            engine_model,
+                            fb_sections_for_ver,
+                            all_ev_chunks,
+                            active_conflicts,
+                            ml=current_ml,
+                        )
                         fb_safety = _screen_free_text_safety(
-                            fb_text,
+                            fb_content,
                             chunks=fallback_chunks,
                             engine_model=engine_model,
                             engine_group=engine_group,
@@ -4298,22 +4331,14 @@ class DiagnosticOrchestrator:
                             session_state=current_state,
                             history_data=history_data,
                         )
-                        if not fb_safety:
-                            fb_sections = build_structured_sections(
-                                ml=current_ml,
-                                engine_model=engine_model,
-                                manual_checks=fb_items,
-                                citations=fb_citations,
-                                limitations=[*warnings, "Использованы проверенные дословные выдержки руководства."],
-                                source_conflicts=active_conflicts,
-                            )
+                        if fb_ver.passed and not fb_safety:
                             self._assert_fresh_and_not_cancelled(
                                 chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
                             )
                             self._persist_assistant_message(
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
-                                content=fb_text,
+                                content=fb_content,
                                 sections=fb_sections,
                                 correlation_id=corr_id,
                             )
@@ -4322,17 +4347,46 @@ class DiagnosticOrchestrator:
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
                                 final_state=current_state,
-                                content=fb_text,
+                                content=fb_content,
                                 sections=fb_sections,
                                 evidence=fallback_chunks,
                                 ml=current_ml,
                                 policy=current_policy,
                                 history_data=history_data,
-                                warnings=[*warnings, "Использован консервативный дословный отбор из руководства."],
+                                warnings=[
+                                    *warnings,
+                                    "Применён консервативный ответ с сохранением ссылок на руководство.",
+                                ],
                                 trace=trace,
                                 ledger_summary=ledger.finalize(final_status="ok"),
                                 correlation_id=corr_id,
                             )
+                        refusal_fb = (
+                            conflict_disclosure
+                            if conflict_disclosure
+                            else (
+                                f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
+                                "неподтверждённый ответ заблокирован."
+                            )
+                        )
+                        return TurnOutcome(
+                            status="insufficient_evidence",
+                            chat_id=chat_id,
+                            context_version=pinned_cv,
+                            final_state=current_state,
+                            content=refusal_fb,
+                            sections=fb_sections,
+                            evidence=fallback_chunks,
+                            ml=current_ml,
+                            policy=current_policy,
+                            history_data=history_data,
+                            warnings=[*warnings, refusal_fb],
+                            errors=list(dict.fromkeys([*ver.error_codes, *fb_ver.error_codes, *fb_safety])),
+                            trace=trace,
+                            ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
+                            correlation_id=corr_id,
+                            evidence_guard_triggered=True,
+                        )
 
                     refusal_txt = (
                         f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
