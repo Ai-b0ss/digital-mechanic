@@ -120,7 +120,7 @@ class _ProfiledQwenStubLLM:
             prompt_tokens=est_total_p,
             completion_tokens=c_tok,
             usage_source="provider_observed",
-            latency_ms=round(proj_s * 1000.0, 1),
+            latency_ms=round(proj_s * 1000.0),
             finish_reason="length" if c_tok >= 1020 else "stop",
             correlation_id=correlation_id,
         )
