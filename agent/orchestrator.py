@@ -1634,13 +1634,20 @@ class DiagnosticOrchestrator:
         render_messages: Callable[[str], list[dict[str, Any]]],
         tools: Sequence[Mapping[str, Any]] | None = None,
         headroom_tokens: int = 192,
+        max_prompt_tokens: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Pack only evidence chunk bodies using query-focused windows before rendering the prompt template."""
+        """Pack only evidence chunk bodies using query-focused windows before rendering the prompt template.
+
+        Note: Never mutates or drops source chunks passed to the deterministic verifier; only caps the
+        text budget rendered into the LLM prompt so CPU prefill stays bounded.
+        """
         if not chunks:
             return render_messages("")
         ctx_window = int(self.settings.dm_llm_context_window)
         max_out = int(self.settings.dm_llm_max_tokens)
         target_input = ctx_window - max_out - max(0, headroom_tokens)
+        if max_prompt_tokens is not None and max_prompt_tokens > 0:
+            target_input = min(target_input, int(max_prompt_tokens))
 
         full_ev = format_evidence_blocks(chunks, sanitized_texts=sanitized_map)
         full_msgs = render_messages(full_ev)
@@ -2743,6 +2750,7 @@ class DiagnosticOrchestrator:
                 sanitized_map=sanitized_map,
                 query_hint=query,
                 render_messages=_render_diag_messages,
+                max_prompt_tokens=2200,
             )
 
             sections, content, ver_passed, guard_triggered = self._generate_and_verify_diagnostic_sections(
@@ -2976,9 +2984,12 @@ class DiagnosticOrchestrator:
         current_messages = list(messages)
         last_errors: list[str] = []
         chunk_ids_allowed = {c.chunk_id for c in applicable_chunks}
+        last_call_latency_s = 0.0
+        retry_skipped_reason: str | None = None
 
         for attempt in range(2):
             step_kind: AttemptStepKind = "answer_generation" if attempt == 0 else "retry_correction"
+            call_started = time.monotonic()
             try:
                 resp = self._call_llm(
                     messages=current_messages,
@@ -2993,6 +3004,10 @@ class DiagnosticOrchestrator:
                     ledger=ledger,
                     trace=trace,
                     query_hint=query_hint,
+                )
+                last_call_latency_s = max(
+                    time.monotonic() - call_started,
+                    float(resp.latency_ms or 0.0) / 1000.0,
                 )
                 if _has_unclosed_think_tag(resp.content):
                     raise LLMSchemaError("LLM response truncated inside <think> block.", error_code="unclosed_think")
@@ -3095,15 +3110,37 @@ class DiagnosticOrchestrator:
 
             last_errors = combined_err_codes or ["EMPTY_MANUAL_CHECKS"]
             if attempt == 0 and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn:
+                remaining_s = turn_deadline - time.monotonic()
+                # Skip a doomed second LLM call on slow CPU if remaining turn budget cannot fit a retry.
+                min_retry_budget_s = max(15.0, min(40.0, last_call_latency_s * 0.55))
+                if remaining_s < min_retry_budget_s:
+                    retry_skipped_reason = "retry_skipped_low_budget"
+                    break
                 trace.corrective_retries += 1
+                extra_hints: list[str] = []
+                if "NON_ACTIONABLE_ITEM" in last_errors:
+                    extra_hints.append(
+                        "Каждый шаг в manual_checks обязан начинаться с глагола действия "
+                        "(«Проверить...», «Измерить...», «Осмотреть...», «Отрегулировать...»)."
+                    )
+                if "MISSING_REQUIRED_CONDITION" in last_errors:
+                    extra_hints.append(
+                        "Сохрани точное условие выполнения из фрагмента "
+                        "(на холодном/прогретом/остановленном двигателе)."
+                    )
+                if "UNAPPLICABLE_PROCEDURE" in last_errors:
+                    extra_hints.append(
+                        "Используй только процедуры для указанного двигателя и узла, без посторонних разделов."
+                    )
+                hint_suffix = (" " + " ".join(extra_hints)) if extra_hints else ""
                 current_messages = [
                     *current_messages,
                     {
                         "role": "user",
                         "content": (
                             f"Предыдущий ответ отклонён верификатором ({', '.join(last_errors)}). "
-                            "Верни исправленный JSON строго на основе переданных фрагментов руководства "
-                            "с конкретными проверяемыми шагами в manual_checks и точными chunk_id."
+                            "Верни краткий исправленный JSON строго на основе переданных фрагментов "
+                            f"с точными chunk_ids.{hint_suffix}"
                         ),
                     },
                 ]
@@ -3111,6 +3148,10 @@ class DiagnosticOrchestrator:
 
         # Conservative extractive grounded fallback populating verified non-empty manual_checks.
         trace.fallback_used = True
+        fb_reason_parts = [
+            *(last_errors[:2] if last_errors else []),
+            *([retry_skipped_reason] if retry_skipped_reason else []),
+        ]
         self._record_store_attempt(
             chat_id=chat_id,
             scenario_id=scenario_id,
@@ -3124,6 +3165,7 @@ class DiagnosticOrchestrator:
             accounting_complete=True,
             latency_ms=0,
             succeeded=True,
+            error_code=",".join(fb_reason_parts) if fb_reason_parts else None,
         )
         extracted = self.verifier.extract_verified_checks(engine_model, ml, applicable_chunks, conflicts)
         chunk_map = {c.chunk_id: c for c in applicable_chunks}
@@ -3537,6 +3579,7 @@ class DiagnosticOrchestrator:
                     query_hint=cleaned_msg,
                     render_messages=_render_tool_loop_messages,
                     tools=tool_schemas,
+                    max_prompt_tokens=2000 if tool_schemas else 2200,
                 )
 
                 llm_resp = self._call_llm(
