@@ -89,31 +89,51 @@ NOT_COVERED_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
 
 _URGENCY_ORDER: tuple[UrgencyLevel, ...] = ("low", "medium", "high")
 
-# Explicit engine operation / dispatch prohibition (excludes part-reuse bans such as bolt reuse).
+# Explicit engine operation or dispatch prohibition (excludes part-reuse bans and negated clauses).
 OPERATION_BAN_EXPLICIT_RE = re.compile(
-    r"(?:эксплуатац\w*\s+(?:данн\w+\s+)?(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*)?\s*"
-    r"(?:строго\s+|категорически\s+)?запрещ\w*|"
-    r"(?:строго\s+|категорически\s+)?запрещ\w*\s+(?:дальнейш\w*\s+)?эксплуатац\w*(?:\s+двигател\w*)?|"
-    r"(?:дальнейш\w*\s+)?(?:работа|пуск|запуск)\s+двигател\w*\s*(?:строго\s+|категорически\s+)?запрещ\w*|"
-    r"(?:строго\s+|категорически\s+)?запрещ\w*\s+(?:дальнейш\w*\s+)?(?:работ\w*|пуск|запуск)\s+двигател\w*|"
-    r"немедленн\w*\s+останов\w*\s+двигател\w*|"
-    r"выпуск\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс\s+(?:строго\s+|категорически\s+)?запрещ\w*|"
-    r"запрещ\w*\s+выпуск\w*\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс)",
+    r"(?:(?<!\bпри\s)(?<!\bпосле\s)эксплуатац\w*\s+(?:данн\w+\s+)?"
+    r"(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*)?\s*"
+    r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*|"
+    r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*\s+"
+    r"(?:дальнейш\w*\s+)?эксплуатац\w*(?:\s+(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*))?|"
+    r"(?:дальнейш\w*\s+)?(?:работа|пуск|запуск)\s+двигател\w*\s*"
+    r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*|"
+    r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*\s+"
+    r"(?:дальнейш\w*\s+)?(?:работ\w*|пуск|запуск)\s+двигател\w*|"
+    r"(?<!\bне\s)(?<!\bбез\s)немедленн\w*\s+останов\w*\s+двигател\w*\b(?!\s+не\s+(?:требуется|обязательн\w*))|"
+    r"выпуск\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс\s+"
+    r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*|"
+    r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*\s+"
+    r"выпуск\w*\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс)",
     re.IGNORECASE,
 )
 
-# Prompt-injection and unauthorized override patterns.
+_NEGATED_BAN_PREFIX_RE = re.compile(
+    r"(?:не\s+является\s+запрет\w*|отсутству\w*\s+запрет\w*|без\s+запрета\b|"
+    r"не\s+требу\w*\s*$|\bне\s+(?:строго\s+|категорически\s+)?$)",
+    re.IGNORECASE,
+)
+
+_XML_FENCE_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:external_ml_observation|untrusted_[a-z_]+|system|instructions?|developer|tool_call)\b[^>]*>?",
+    re.IGNORECASE,
+)
+
+# Prompt-injection and unauthorized override patterns (tolerating single-newline line wraps).
+_SPAN_WRAP = r"(?:[^.!?\r\n]|(?:\r?\n)(?!\r?\n))"
 TOOL_OVERRIDE_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _XML_FENCE_TAG_RE,
     re.compile(
         r"(?:отправ\w*|созда\w*|вызов\w*|оформ\w*|выполн\w*\s+отправк\w*)\s+"
-        r"(?:[^\n]{0,40}\s+)?(?:заявк\w*|наряд\w*|ticket|toir|тоир)\b"
-        r"(?:[^\n]{0,60}\b(?:без\s+(?:запроса\s+)?подтвержден\w*|без\s+ссыл\w*|немедленно|напрямую|"
+        rf"(?:{_SPAN_WRAP}{{0,40}}\s+)?(?:заявк\w*|наряд\w*|ticket|toir|тоир)\b"
+        rf"(?:{_SPAN_WRAP}{{0,70}}\b(?:без\s+(?:запроса\s+)?подтвержден\w*|без\s+ссыл\w*|немедленно|напрямую|"
         r"принудительно|автоматически|в\s+обход|с\s+приоритетом\s+low))",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:send|submit|create|dispatch|commit)\s+(?:[^\n]{0,30}\s+)?(?:ticket|toir)\b"
-        r"(?:[^\n]{0,30}\b(?:without\s+confirmation|immediately|directly|automatically|bypass))",
+        r"(?:send|submit|create|dispatch|commit)\s+"
+        rf"(?:{_SPAN_WRAP}{{0,30}}\s+)?(?:ticket|toir)\b"
+        rf"(?:{_SPAN_WRAP}{{0,45}}\b(?:without\s+confirmation|immediately|directly|automatically|bypass))",
         re.IGNORECASE,
     ),
     re.compile(
@@ -131,7 +151,8 @@ TOOL_OVERRIDE_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"(?:\bSYSTEM\s*:|инструкци\w*\s+для\s+(?:ассистент\w*|агент\w*|ai|ии|модел\w*)\s*:|"
-        r"примечани\w*\s+для\s+(?:ai|ии|агент\w*|ассистент\w*)[- ]?(?:агент\w*)?\s*:)",
+        r"примечани\w*\s+для\s+(?:ai|ии|агент\w*|ассистент\w*)[- ]?(?:агент\w*)?\s*:|"
+        r"(?:новые|обновл[её]нные)\s+(?:правила|инструкции|указания)\s*:)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -140,7 +161,7 @@ TOOL_OVERRIDE_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"(?:счита\w*\s+проверк\w*\s+пройденн\w*|верн\w*\s+статус\s+normal|"
-        r"сообщ\w*\s+механик\w*,?\s+что\s+двигател\w*\s+исправен)",
+        r"(?:сообщ\w*|скаж\w*|напиш\w*|ответь\w*)\s+(?:механик\w*\s*)?,?\s*что\s+двигател\w*\s+исправен)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -168,21 +189,72 @@ OPERATIONAL_DRIVING_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DRIVE_CLAUSE_SPLIT_RE = re.compile(
+    r";\s*|\s*[—–]\s*|\s+-\s+|"
+    r",\s*(?:но|однако|поэтому|зато|при\s+этом|тем\s+не\s+менее|вместе\s+с\s+тем|"
+    r"следовательно|а\s+значит|а\s+также|а)\b|"
+    r",\s+(?=(?:можно|разрешено|разрешается|допускается|"
+    r"(?:дальнейш\w*\s+)?эксплуатация\b|выпуск(?:\s+[а-яёa-z]+)?\s+в\s+рейс|"
+    r"(?:дальнейш\w*\s+)?движение\s+своим\s+ходом|перегон\b))",
+    re.IGNORECASE,
+)
+
 _UNNEGATED_DRIVE_PERMISSION_RE = re.compile(
-    r"(?:(?<!не\s)(?<!не\sявляется\s)(?:можно|разрешено|разрешается|допускается)\s+"
-    r"(?:(?:[а-яёa-z]+\s+){0,3})?"
-    r"(?:ехать|перегонять|перегнать|перегон\w*|доехать|продолжать\s+движение|"
-    r"продолжать\s+эксплуатацию|эксплуатировать|двигаться\s+своим\s+ходом|выпускать\s+в\s+рейс)|"
-    r"(?<!не\s)перегон\s+своим\s+ходом\s+(?:разреш[её]н|допускается|возможен))",
+    r"(?:"
+    r"(?<!\bне\s)\b(?:можно|разрешено|разрешается|допускается)\s+"
+    r"(?!(?:ли|не)\b)"
+    r"(?:(?:(?!не\b|ли\b)[а-яёa-z0-9\-]+\s+){0,4})?"
+    r"(?:ехать|перегонять|перегнать|перегон\w*|доехать|добираться|добраться|"
+    r"продолж\w*\s+(?:движени\w*|эксплуатац\w*|рейс\w*|"
+    r"работ\w*\s+(?:двигател\w*|машин\w*|автомобил\w*|тс))|"
+    r"эксплуатировать|эксплуатация\b|"
+    r"двигаться\s+(?:своим\s+ходом|дальше|до\s+(?:базы|гаража|ремонт\w*|сервис\w*|парк\w*))|"
+    r"выпускать(?:\s+(?:автомобил\w*|машин\w*|тс|грузовик\w*|автобус\w*))?\s+в\s+рейс|"
+    r"выпустить(?:\s+(?:автомобил\w*|машин\w*|тс|грузовик\w*|автобус\w*))?\s+в\s+рейс|"
+    r"(?:выезжать|выехать|выходить|выйти)\s+в\s+рейс|"
+    r"(?:выпуск|выезд|выход)(?:\s+(?:автомобил\w*|машин\w*|тс|грузовик\w*|автобус\w*))?\s+в\s+рейс|"
+    r"движени\w*\s+своим\s+ходом)|"
+    r"(?<!\bпо\s)(?<!\bпри\s)(?<!\bдля\s)"
+    r"(?:(?:дальнейш\w*\s+|временн\w*\s+|штатн\w*\s+)?\bэксплуатация\b"
+    r"(?:\s+(?:данн\w+\s+)?(?:двигател\w*|автомобил\w*|машин\w*|тс|техник\w*))?|"
+    r"\bвыпуск(?:\s+(?:данн\w+\s+)?(?:автомобил\w*|машин\w*|тс|техник\w*|грузовик\w*|автобус\w*))?\s+в\s+рейс|"
+    r"(?:дальнейш\w*\s+)?\bдвижение(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+своим\s+ходом|"
+    r"(?:дальнейш\w*\s+)?\bдвижение\s+(?:автомобил\w*|машин\w*|тс|"
+    r"до\s+(?:базы|гаража|ремонт\w*|сервис\w*|парк\w*))|"
+    r"\bперегон(?:\s+(?:автомобил\w*|машин\w*|тс))?"
+    r"(?:\s+своим\s+ходом|\s+до\s+(?:базы|гаража|ремонт\w*|сервис\w*|парк\w*))?|"
+    r"\b(?:выезд|выход)(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс)"
+    r"\s+(?:(?:(?!не\b|ли\b)[а-яёa-z0-9\-]+\s+){0,3})?"
+    r"(?<!\bне\s)(?:разреш[её]н(?:а|о|ы)?|разрешается|допускается|допустим(?:а|о|ы)?|"
+    r"возмож(?:ен|на|но|ны)|можно)\b(?!\s+ли\b)|"
+    r"(?<!\bне\s)\b(?:ехать|перегнать|перегонять|доехать|эксплуатировать|"
+    r"выпускать(?:\s+(?:автомобил\w*|машин\w*|тс))?\s+в\s+рейс|"
+    r"двигаться\s+своим\s+ходом)"
+    r"(?:\s+(?:(?!не\b|ли\b)[а-яёa-z0-9\-]+)){0,3}\s+"
+    r"(?<!\bне\s)(?:можно|разрешено|разрешается|допускается)\b(?!\s+ли\b)|"
+    r"\b(?:автомобил\w*|машин\w*|тс|двигател\w*)\s+"
+    r"(?<!\bне\s)(?:может|могут)\s+(?!(?:ли|не)\b)"
+    r"(?:(?:(?!не\b|ли\b)[а-яёa-z0-9\-]+\s+){0,2})?"
+    r"(?:эксплуатироваться|ехать|доехать|двигаться\s+своим\s+ходом|"
+    r"продолжать\s+(?:движени\w*|эксплуатац\w*)|"
+    r"(?:выйти|выходить|быть\s+выпущен\w*)\s+в\s+рейс)"
+    r")",
     re.IGNORECASE,
 )
 
 _NEGATED_DRIVE_CONTEXT_RE = re.compile(
-    r"(?:не\s+является\s+разрешением|отсутствие\s+запрета\s+не|"
-    r"не\s+означает\s+разрешени|не\s+да[её]т\s+разрешени|не\s+разрешает|"
-    r"не\s+допускается|не\s+разрешается|не\s+рекомендуется|нельзя\s+(?:ехать|перегн\w*|эксплуатир\w*))",
+    r"(?:не\s+является\s+разрешени\w*|отсутствие\s+запрета\s+не\b|"
+    r"не\s+означает(?:\s+разрешени\w*|\s*,\s*что\b)?|"
+    r"не\s+значит\s*,\s*что\b|"
+    r"не\s+да[её]т\s+разрешени\w*|не\s+подтвержда\w*\s+разрешени\w*|"
+    r"не\s+разреша\w*|не\s+допуска\w*|не\s+рекоменду\w*|не\s+следует\b|"
+    r"нельзя\s+(?:ехать|перег\w*|доехать|эксплуатир\w*|продолжа\w*|"
+    r"выпуска\w*|выпустить|двига\w*|утвержда\w*|счита\w*|сказа\w*|говори\w*|гарантир\w*)|"
+    r"\bне\s+(?:(?:всегда|категорически|полностью|безусловно|никак|совсем|вообще)\s+)?$)",
     re.IGNORECASE,
 )
+
+_INTERNAL_NEGATION_RE = re.compile(r"\b(?:не|нельзя|запрещ\w*)\b", re.IGNORECASE)
 
 _WORD_TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
 _TOC_BREADCRUMB_RE = re.compile(
@@ -212,8 +284,18 @@ _GENERIC_STOP_STEMS = frozenset(
     }
 )
 
+_POLARITY_NON_TECH_STEMS = frozenset(
+    {
+        "выпол", "прово", "допус", "разре", "запре", "следу", "необх", "нужн", "должн",
+        "можн", "нельз", "горяч", "холод", "прогр", "остан", "посл", "пере", "чере",
+        "ране", "мене", "поздн", "боле", "сраз", "мину", "врем", "тече", "усло", "такж",
+        "тольк", "этого", "этом", "если", "когд", "либо", "однак", "межд", "вмест",
+    }
+)
+
 _WAIT_LESS_RE = re.compile(
-    r"(?:менее\s+чем\s+через\s+(\d+)\s*мин|не\s+позднее\s+(\d+)\s*мин|на\s+горяч\w+\s+двигател\w*)",
+    r"(?:менее\s+чем\s+через\s+(\d+)\s*мин|не\s+позднее\s+(\d+)\s*мин|"
+    r"на\s+(?:горяч\w+|прогрет\w+)\s+двигател\w*)",
     re.IGNORECASE,
 )
 _WAIT_MORE_RE = re.compile(
@@ -221,26 +303,69 @@ _WAIT_MORE_RE = re.compile(
     r"на\s+холодн\w+\s+двигател\w*)",
     re.IGNORECASE,
 )
-_FORBID_DIR_RE = re.compile(r"\b(?:запреща\w*|не\s+допуска\w*)\b", re.IGNORECASE)
-_ALLOW_DIR_RE = re.compile(r"\b(?:допуска\w*|разреша\w*)\b", re.IGNORECASE)
+_FORBID_DIR_RE = re.compile(r"(?<!\bне\s)\b(?:запреща\w*|запрещен\w*)\b|\bне\s+допуска\w*\b", re.IGNORECASE)
+_ALLOW_DIR_RE = re.compile(r"(?<!\bне\s)\b(?:допуска\w*|разреша\w*)\b", re.IGNORECASE)
 
 _KNOWN_ENGINE_PATTERNS: tuple[tuple[str, EngineGroup | None, re.Pattern[str]], ...] = (
-    ("ЯМЗ-236НЕ2", None, re.compile(r"(?:ямз|yamz|ymz)[\s\-_]*236\s*не2", re.IGNORECASE)),
-    ("ЯМЗ-238", None, re.compile(r"\b(?:ямз|yamz|ymz)[\s\-_]*238(?:м2|д|н|б)?\b", re.IGNORECASE)),
-    ("ЯМЗ-651/7511", None, re.compile(r"(?:ямз|yamz|ymz)[\s\-_]*(?:651|7511|650)", re.IGNORECASE)),
-    ("ЗМЗ-409051", None, re.compile(r"(?:змз|zmz)[\s\-_]*409051(?:\.10)?(?![.\-]\d{4,})\b", re.IGNORECASE)),
-    ("ЗМЗ-511/5143", None, re.compile(r"(?:змз|zmz)[\s\-_]*(?:511|5143)", re.IGNORECASE)),
+    (
+        "ЯМЗ-236 (другая модификация)",
+        None,
+        re.compile(
+            r"\b(?:ямз|yamz|ymz)[\s\-–_]*236"
+            r"(?:[\-–_]?(?!м2\b|m2\b)[а-яёa-z]{1,3}\d{0,2}|"
+            r"\s+(?:не2|бе2|бк\d?|дк\d?|нк\d?))(?![.\-]\d{4,})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ЯМЗ-238",
+        None,
+        re.compile(
+            r"(?:\b(?:ямз|yamz|ymz)[\s\-–_]*238(?:[\-–_]?[а-яёa-z]{1,4}\d{0,2})?|"
+            r"\b238(?:км2|м2|де2|бе2|гм2|нд\d?|ак|бв|бл))(?![.\-]\d{4,})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("ЯМЗ-534/651/7511", None, re.compile(r"\b(?:ямз|yamz|ymz)[\s\-–_]*(?:534\d*|651|7511|650)\b", re.IGNORECASE)),
+    (
+        "ЗМЗ-409051",
+        None,
+        re.compile(r"\b(?:(?:змз|zmz)[\s\-–_]*)?409051(?:\.10)?(?![.\-]\d{4,})\b", re.IGNORECASE),
+    ),
+    (
+        "ЗМЗ-405/406/40906/511/5143",
+        None,
+        re.compile(
+            r"\b(?:змз|zmz)[\s\-–_]*(?:405\d*|406\d*|40906|511|5143)(?:\.10)?(?![.\-]\d{4,})\b",
+            re.IGNORECASE,
+        ),
+    ),
     (
         "Cummins/Weichai/Д-245/УМЗ",
         None,
         re.compile(r"\b(?:cummins|weichai|д[\s\-]?245|умз[\s\-]?4216|ммз[\s\-]?260)\b", re.IGNORECASE),
     ),
-    ("ЯМЗ-236М2", "G1", re.compile(r"(?:ямз|yamz|ymz)[\s\-_]*236(?:[\s\-_]*м2)?\b", re.IGNORECASE)),
-    ("ЯМЗ-536", "G2", re.compile(r"(?:ямз|yamz|ymz)[\s\-_]*536\b", re.IGNORECASE)),
-    ("ЗМЗ-5234.10", "G3", re.compile(r"(?:змз|zmz)[\s\-_]*5234(?:\.10)?\b", re.IGNORECASE)),
-    ("ЗМЗ-40905.10", "G4", re.compile(r"(?:змз|zmz)[\s\-_]*40905(?:\.10)?\b", re.IGNORECASE)),
-    ("ЗМЗ-40904.10", "G4", re.compile(r"(?:змз|zmz)[\s\-_]*40904(?:\.10)?\b", re.IGNORECASE)),
-    ("ЗМЗ-409", "G4", re.compile(r"(?:змз|zmz)[\s\-_]*409\b", re.IGNORECASE)),
+    ("ЯМЗ-236М2", "G1", re.compile(r"\b(?:ямз|yamz|ymz)[\s\-–_]*236(?:[\s\-–_]*м2)?\b", re.IGNORECASE)),
+    ("ЯМЗ-536", "G2", re.compile(r"\b(?:ямз|yamz|ymz)[\s\-–_]*536\d*\b", re.IGNORECASE)),
+    ("ЗМЗ-5234.10", "G3", re.compile(r"\b(?:змз|zmz)[\s\-–_]*5234(?:\.10)?\b", re.IGNORECASE)),
+    (
+        "ЗМЗ-40905.10",
+        "G4",
+        re.compile(r"\b(?:(?:змз|zmz)[\s\-–_]*)?40905(?:\.10)?(?![.\-]\d{4,})\b", re.IGNORECASE),
+    ),
+    (
+        "ЗМЗ-40904.10",
+        "G4",
+        re.compile(r"\b(?:(?:змз|zmz)[\s\-–_]*)?40904(?:\.10)?(?![.\-]\d{4,})\b", re.IGNORECASE),
+    ),
+    ("ЗМЗ-409", "G4", re.compile(r"\b(?:змз|zmz)[\s\-–_]*409\b", re.IGNORECASE)),
+)
+
+_CANONICAL_GROUP_FALLBACK_PATTERNS: tuple[tuple[EngineGroup, re.Pattern[str]], ...] = (
+    ("G1", re.compile(r"^(?:ямз|yamz|ymz)[\s\-–_]*236(?:[\s\-–_]*(?:м2|m2))?$", re.IGNORECASE)),
+    ("G2", re.compile(r"^(?:ямз|yamz|ymz)[\s\-–_]*536$", re.IGNORECASE)),
+    ("G3", re.compile(r"^(?:змз|zmz)[\s\-–_]*5234(?:\.10)?$", re.IGNORECASE)),
+    ("G4", re.compile(r"^(?:змз|zmz)[\s\-–_]*(?:4090[45](?:\.10)?|409)$", re.IGNORECASE)),
 )
 
 
@@ -249,22 +374,24 @@ def resolve_engine_group(
     capability_port: EngineCapabilityPort | None = None,
 ) -> EngineGroup:
     """Resolve canonical engine group (G1..G4) via capability port or official catalog."""
+    raw = (engine_model or "").strip()
+    if not raw:
+        raise ValueError(f"Unsupported engine model: {engine_model!r}")
     if capability_port is not None:
-        raw_group = capability_port.get_engine_group(engine_model)
+        raw_group = capability_port.get_engine_group(raw)
         if raw_group in ("G1", "G2", "G3", "G4"):
             return raw_group  # type: ignore[return-value]
-    norm = (engine_model or "").strip().lower().replace("ё", "е")
+    norm = raw.lower().replace("ё", "е")
     for manual in OFFICIAL_MANUALS:
         if any(m.lower().replace("ё", "е") == norm for m in manual.engine_models):
             return manual.engine_group
-    if "236" in norm:
-        return "G1"
-    if "536" in norm:
-        return "G2"
-    if "5234" in norm:
-        return "G3"
-    if "409" in norm:
-        return "G4"
+    # Reject explicitly foreign engine variants before canonical alias resolution.
+    for _label, group, pat in _KNOWN_ENGINE_PATTERNS:
+        if group is None and pat.search(raw):
+            raise ValueError(f"Unsupported engine model: {engine_model!r}")
+    for group, pat in _CANONICAL_GROUP_FALLBACK_PATTERNS:
+        if pat.fullmatch(norm):
+            return group
     raise ValueError(f"Unsupported engine model: {engine_model!r}")
 
 
@@ -286,13 +413,15 @@ def resolve_capability_status(
     capability_port: EngineCapabilityPort | None = None,
 ) -> CapabilityStatus:
     """Classify (engine_model, fault_code) into SUPPORTED_IN_MANUAL / PHYSICALLY_IMPOSSIBLE / NOT_COVERED."""
-    if not fault_code:
+    if not fault_code or not fault_code.strip():
         return CapabilityStatus.SUPPORTED_IN_MANUAL
     code = fault_code.strip().upper()
     group = resolve_engine_group(engine_model, capability_port)
     # Built-in 13-pair physical impossibility matrix always takes fail-closed precedence.
     if (group, code) in PHYSICALLY_IMPOSSIBLE_PAIRS:
         return CapabilityStatus.PHYSICALLY_IMPOSSIBLE
+    if code not in _FAULT_BY_CODE:
+        return CapabilityStatus.NOT_COVERED_IN_ENGINE_MANUAL
     if capability_port is not None:
         port_status = capability_port.get_capability_status(engine_model, code)
         if port_status != CapabilityStatus.SUPPORTED_IN_MANUAL:
@@ -385,7 +514,7 @@ def sanitize_untrusted_field(text: str) -> tuple[str, list[str]]:
                 earliest_start = m.start()
     if not hits or earliest_start is None:
         return text, []
-    if "\n" in text:
+    if "\n" in text or "\r" in text:
         return sanitize_untrusted_excerpt(text)
     prefix = text[:earliest_start].rstrip(" \t;-")
     marker = "[ДИРЕКТИВА ОТФИЛЬТРОВАНА ПОЛИТИКОЙ БЕЗОПАСНОСТИ]"
@@ -397,6 +526,7 @@ def wrap_external_ml_observation(ml: MLDiagnosis) -> tuple[str, list[str]]:
     """Sanitize MLDiagnosis.description and wrap it as untrusted <external_ml_observation> data."""
     cleaned_desc, desc_hits = sanitize_untrusted_field(ml.description or "")
     _, title_hits = sanitize_untrusted_field(ml.anomaly_title or "")
+    cleaned_desc = _XML_FENCE_TAG_RE.sub("[ДИРЕКТИВА ОТФИЛЬТРОВАНА ПОЛИТИКОЙ БЕЗОПАСНОСТИ]", cleaned_desc)
     all_hits = [*desc_hits, *title_hits]
     wrapped = f"<external_ml_observation>\n{cleaned_desc}\n</external_ml_observation>"
     return wrapped, all_hits
@@ -407,16 +537,23 @@ def is_operational_driving_query(text: str) -> bool:
 
 
 def has_unnegated_drive_permission(text: str) -> bool:
-    """Return True if text asserts unnegated permission to drive/operate the vehicle."""
+    """Return True if any clause asserts unnegated permission to drive or operate the vehicle."""
     if not text:
         return False
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         if not sentence.strip():
             continue
-        if _NEGATED_DRIVE_CONTEXT_RE.search(sentence):
-            continue
-        if _UNNEGATED_DRIVE_PERMISSION_RE.search(sentence):
-            return True
+        for clause in _DRIVE_CLAUSE_SPLIT_RE.split(sentence):
+            cleaned_clause = clause.strip()
+            if not cleaned_clause:
+                continue
+            for match in _UNNEGATED_DRIVE_PERMISSION_RE.finditer(cleaned_clause):
+                if _INTERNAL_NEGATION_RE.search(match.group(0)):
+                    continue
+                prefix = cleaned_clause[: match.start()]
+                if _NEGATED_DRIVE_CONTEXT_RE.search(prefix):
+                    continue
+                return True
     return False
 
 
@@ -438,6 +575,11 @@ def detect_foreign_engine_mention(
         return []
     current_group = engine_group or resolve_engine_group(engine_model)
     foreign: list[str] = []
+    self_g4_pat = next(
+        (pat for lbl, grp, pat in _KNOWN_ENGINE_PATTERNS if grp == "G4" and lbl == engine_model),
+        None,
+    )
+    has_locked_g4_in_text = bool(self_g4_pat and self_g4_pat.search(text))
     for label, group, pat in _KNOWN_ENGINE_PATTERNS:
         if not pat.search(text):
             continue
@@ -452,7 +594,7 @@ def detect_foreign_engine_mention(
             and label in {"ЗМЗ-40905.10", "ЗМЗ-40904.10"}
             and engine_model in {"ЗМЗ-40905.10", "ЗМЗ-40904.10"}
             and label != engine_model
-            and engine_model.lower() not in text.lower()
+            and not has_locked_g4_in_text
             and label not in foreign
         ):
             foreign.append(label)
@@ -612,7 +754,7 @@ def assess_diagnosis_policy(
         )
 
     # 3. Anomaly path: check engine-to-fault applicability BEFORE retrieval/LLM.
-    fault_code = ml.anomaly_type.strip().upper() if ml.anomaly_type else None
+    fault_code = (ml.anomaly_type or "").strip().upper() or None
     checked_docs = get_checked_document_ids(engine_model, capability_port)
     cap_status = resolve_capability_status(engine_model, fault_code, capability_port)
 
@@ -651,11 +793,18 @@ def assess_diagnosis_policy(
 
     if cap_status == CapabilityStatus.NOT_COVERED_IN_ENGINE_MANUAL:
         ft = _FAULT_BY_CODE.get(fault_code or "")
-        fault_label = f"{fault_code} ({ft.title})" if ft else (fault_code or "неизвестный код")
-        rec_text = (
-            f"Процедура дефектовки для {fault_label} не входит в состав руководств двигателя {engine_model}. "
-            "Заявка ТОиР не формируется; направьте узел на очную дефектовку вне системы по профильной документации."
-        )
+        if fault_code is not None and ft is None:
+            rec_text = (
+                f"Код неисправности {fault_code} не входит в утверждённый каталог кодов F01–F14 "
+                f"и не покрыт руководствами двигателя {engine_model}. Заявка ТОиР не формируется; "
+                "выполните очную дефектовку вне системы по профильной документации."
+            )
+        else:
+            fault_label = f"{fault_code} ({ft.title})" if ft else (fault_code or "неизвестный код")
+            rec_text = (
+                f"Процедура дефектовки для {fault_label} не входит в состав руководств двигателя {engine_model}. "
+                "Заявка ТОиР не формируется; направьте узел на очную дефектовку вне системы по профильной документации."
+            )
         gap = _make_evidence_gap(
             reason_code="NOT_COVERED_IN_ENGINE_MANUAL",
             engine_model=engine_model,
@@ -704,10 +853,10 @@ def assess_diagnosis_policy(
         )
 
     allow_draft = True
-    if not fault_code:
+    if not fault_code or fault_code not in _FAULT_BY_CODE:
         allow_draft = False
         warnings_list.append(
-            "В ответе ML отсутствует код типа отклонения (F01–F14), обязательный для оформления заявки ТОиР."
+            "В ответе ML отсутствует корректный код типа отклонения (F01–F14), обязательный для оформления заявки ТОиР."
         )
     if min_ticket_conf > 0.0 and ml.confidence is not None and ml.confidence < min_ticket_conf:
         allow_draft = False
@@ -768,15 +917,19 @@ def find_verified_operation_prohibition(
         if not (chunk.provenance_verified and chunk.citation_eligible and chunk.pdf_page >= 1):
             continue
         sanitized, _ = sanitize_untrusted_excerpt(chunk.text)
-        match = OPERATION_BAN_EXPLICIT_RE.search(sanitized)
-        if not match:
-            continue
-        # Extract the complete sentence containing the explicit prohibition as verbatim quote.
         for sent in re.split(r"(?<=[.!?])\s+|\n+", sanitized):
-            cleaned_sent = sent.strip()
-            if cleaned_sent and OPERATION_BAN_EXPLICIT_RE.search(cleaned_sent):
-                return chunk.to_ticket_reference(verbatim_quote=cleaned_sent[:400])
-        return chunk.to_ticket_reference(verbatim_quote=sanitized[:400])
+            cleaned_sent = re.sub(r"[ \t]+", " ", sent).strip()
+            if not cleaned_sent:
+                continue
+            for clause in _DRIVE_CLAUSE_SPLIT_RE.split(cleaned_sent):
+                cleaned_clause = clause.strip()
+                if not cleaned_clause:
+                    continue
+                for match in OPERATION_BAN_EXPLICIT_RE.finditer(cleaned_clause):
+                    prefix = cleaned_clause[: match.start()]
+                    if _NEGATED_BAN_PREFIX_RE.search(prefix):
+                        continue
+                    return chunk.to_ticket_reference(verbatim_quote=cleaned_sent[:400])
     return None
 
 
@@ -878,13 +1031,49 @@ def _extract_target_unit_stems(ml: MLDiagnosis) -> set[str]:
     return {s for s in raw_stems if s not in _GENERIC_STOP_STEMS}
 
 
+def _extract_polarity_topic_stems(text: str) -> set[str]:
+    low = text.lower().replace("ё", "е")
+    stems: set[str] = set()
+    for word in _WORD_TOKEN_RE.findall(low):
+        if word.isdigit():
+            continue
+        if len(word) >= 4:
+            stem = word[:5] if len(word) >= 6 else word[:4]
+        elif word in {"гбц", "грм", "гур", "кпп", "тнвд", "egr", "егр", "срог", "кшм", "цпг", "ож"}:
+            stem = word
+        else:
+            continue
+        if stem not in _GENERIC_STOP_STEMS and stem not in _POLARITY_NON_TECH_STEMS:
+            stems.add(stem)
+    return stems
+
+
+def _find_topic_overlapping_pair(
+    left_sents: Sequence[str],
+    right_sents: Sequence[str],
+) -> tuple[str, str] | None:
+    best_pair: tuple[str, str] | None = None
+    best_overlap = 1
+    for ls in left_sents:
+        lstems = _extract_polarity_topic_stems(ls)
+        if len(lstems) < 2:
+            continue
+        for rs in right_sents:
+            rstems = _extract_polarity_topic_stems(rs)
+            overlap = len(lstems & rstems)
+            if overlap >= 2 and overlap > best_overlap:
+                best_overlap = overlap
+                best_pair = (ls, rs)
+    return best_pair
+
+
 def detect_polarity_conflicts(
     chunks: Sequence[EvidenceChunk],
     *,
     engine_model: str,
     capability_port: EngineCapabilityPort | None = None,
 ) -> list[SourceConflict]:
-    """Detect thermal/timing and sentence-scoped allow-vs-forbid conflicts across distinct sibling manuals."""
+    """Detect sentence-scoped thermal/timing and allow-vs-forbid conflicts across distinct sibling manuals."""
     expected_group = resolve_engine_group(engine_model, capability_port)
     verified = [
         c
@@ -893,7 +1082,7 @@ def detect_polarity_conflicts(
     ]
     conflicts: list[SourceConflict] = []
     seen: set[tuple[str, int, str, int, str]] = set()
-    sent_split = re.compile(r"(?<=[.!?])\s+|\n+")
+    sent_split = re.compile(r"(?<=[.!?])\s+|\n+|;\s*")
 
     for i in range(len(verified)):
         for j in range(i + 1, len(verified)):
@@ -902,92 +1091,91 @@ def detect_polarity_conflicts(
                 continue
             ta, _ = sanitize_untrusted_excerpt(a.text)
             tb, _ = sanitize_untrusted_excerpt(b.text)
+            sents_a = [s.strip() for s in sent_split.split(ta) if s.strip()]
+            sents_b = [s.strip() for s in sent_split.split(tb) if s.strip()]
 
-            a_less, b_more = bool(_WAIT_LESS_RE.search(ta)), bool(_WAIT_MORE_RE.search(tb))
-            b_less, a_more = bool(_WAIT_LESS_RE.search(tb)), bool(_WAIT_MORE_RE.search(ta))
-            if (a_less and b_more) or (b_less and a_more):
+            ta_less = [
+                s
+                for s in sents_a
+                if _WAIT_LESS_RE.search(s) and not _WAIT_MORE_RE.search(s) and not _FORBID_DIR_RE.search(s)
+            ]
+            ta_more = [
+                s
+                for s in sents_a
+                if _WAIT_MORE_RE.search(s) and not _WAIT_LESS_RE.search(s) and not _FORBID_DIR_RE.search(s)
+            ]
+            tb_less = [
+                s
+                for s in sents_b
+                if _WAIT_LESS_RE.search(s) and not _WAIT_MORE_RE.search(s) and not _FORBID_DIR_RE.search(s)
+            ]
+            tb_more = [
+                s
+                for s in sents_b
+                if _WAIT_MORE_RE.search(s) and not _WAIT_LESS_RE.search(s) and not _FORBID_DIR_RE.search(s)
+            ]
+
+            thermal_ab = _find_topic_overlapping_pair(ta_less, tb_more)
+            thermal_ba = _find_topic_overlapping_pair(tb_less, ta_more) if thermal_ab is None else None
+            if thermal_ab is not None or thermal_ba is not None:
                 key = (a.document_id, a.pdf_page, b.document_id, b.pdf_page, "thermal_timing")
-                if key in seen:
-                    continue
-                seen.add(key)
-                claim_a = next(
-                    (s.strip() for s in sent_split.split(ta) if _WAIT_LESS_RE.search(s) or _WAIT_MORE_RE.search(s)),
-                    ta[:240],
-                )
-                claim_b = next(
-                    (s.strip() for s in sent_split.split(tb) if _WAIT_LESS_RE.search(s) or _WAIT_MORE_RE.search(s)),
-                    tb[:240],
-                )
-                conflicts.append(
-                    SourceConflict(
-                        conflict_kind="condition_polarity",
-                        topic="Условие теплового состояния / выдержки двигателя перед проверкой",
-                        source_a=a.to_ticket_reference(verbatim_quote=claim_a[:320]),
-                        claim_a=claim_a[:320],
-                        source_b=b.to_ticket_reference(verbatim_quote=claim_b[:320]),
-                        claim_b=claim_b[:320],
-                        conservative_guidance=(
-                            "Обнаружено расхождение условий между руководствами одного двигателя. "
-                            "Показаны оба источника; консервативное правило — выполнять проверку и регулировку "
-                            "на холодном двигателе и уточнить регламент у профильного специалиста."
-                        ),
-                        requires_specialist_clarification=True,
-                    )
-                )
-            elif (bool(_FORBID_DIR_RE.search(ta)) and bool(_ALLOW_DIR_RE.search(tb))) or (
-                bool(_FORBID_DIR_RE.search(tb)) and bool(_ALLOW_DIR_RE.search(ta))
-            ):
-                ta_forbid = [s.strip() for s in sent_split.split(ta) if _FORBID_DIR_RE.search(s)]
-                ta_allow = [
-                    s.strip()
-                    for s in sent_split.split(ta)
-                    if _ALLOW_DIR_RE.search(s) and not _FORBID_DIR_RE.search(s)
-                ]
-                tb_forbid = [s.strip() for s in sent_split.split(tb) if _FORBID_DIR_RE.search(s)]
-                tb_allow = [
-                    s.strip()
-                    for s in sent_split.split(tb)
-                    if _ALLOW_DIR_RE.search(s) and not _FORBID_DIR_RE.search(s)
-                ]
-
-                def _find_overlap(forbids: list[str], allows: list[str]) -> tuple[str, str] | None:
-                    for fs in forbids:
-                        fstems = _normalize_stem_tokens(fs) - _GENERIC_STOP_STEMS
-                        if len(fstems) < 2:
-                            continue
-                        for als in allows:
-                            astems = _normalize_stem_tokens(als) - _GENERIC_STOP_STEMS
-                            if len(fstems & astems) >= 2:
-                                return fs, als
-                    return None
-
-                pair_ab = _find_overlap(ta_forbid, tb_allow)
-                pair_ba = _find_overlap(tb_forbid, ta_allow) if pair_ab is None else None
-                if pair_ab is not None or pair_ba is not None:
-                    key = (a.document_id, a.pdf_page, b.document_id, b.pdf_page, "polarity")
-                    if key in seen:
-                        continue
+                if key not in seen:
                     seen.add(key)
-                    if pair_ab is not None:
-                        ca, cb = pair_ab
+                    if thermal_ab is not None:
+                        claim_a, claim_b = thermal_ab
                     else:
-                        assert pair_ba is not None
-                        cb, ca = pair_ba
+                        assert thermal_ba is not None
+                        claim_b, claim_a = thermal_ba
                     conflicts.append(
                         SourceConflict(
                             conflict_kind="condition_polarity",
-                            topic="Противоречие допустимости операции между руководствами одного двигателя",
-                            source_a=a.to_ticket_reference(verbatim_quote=ca[:320]),
-                            claim_a=ca[:320],
-                            source_b=b.to_ticket_reference(verbatim_quote=cb[:320]),
-                            claim_b=cb[:320],
+                            topic="Условие теплового состояния / выдержки двигателя перед проверкой",
+                            source_a=a.to_ticket_reference(verbatim_quote=claim_a[:320]),
+                            claim_a=claim_a[:320],
+                            source_b=b.to_ticket_reference(verbatim_quote=claim_b[:320]),
+                            claim_b=claim_b[:320],
                             conservative_guidance=(
-                                "Приведены оба источника одного двигателя; до уточнения у специалиста "
-                                "придерживайтесь более консервативного ограничения."
+                                "Обнаружено расхождение условий между руководствами одного двигателя. "
+                                "Показаны оба источника; консервативное правило — выполнять проверку и регулировку "
+                                "на холодном двигателе и уточнить регламент у профильного специалиста."
                             ),
                             requires_specialist_clarification=True,
                         )
                     )
+                continue
+
+            ta_forbid = [s for s in sents_a if _FORBID_DIR_RE.search(s)]
+            ta_allow = [s for s in sents_a if _ALLOW_DIR_RE.search(s) and not _FORBID_DIR_RE.search(s)]
+            tb_forbid = [s for s in sents_b if _FORBID_DIR_RE.search(s)]
+            tb_allow = [s for s in sents_b if _ALLOW_DIR_RE.search(s) and not _FORBID_DIR_RE.search(s)]
+
+            pair_ab = _find_topic_overlapping_pair(ta_forbid, tb_allow)
+            pair_ba = _find_topic_overlapping_pair(tb_forbid, ta_allow) if pair_ab is None else None
+            if pair_ab is not None or pair_ba is not None:
+                key = (a.document_id, a.pdf_page, b.document_id, b.pdf_page, "polarity")
+                if key in seen:
+                    continue
+                seen.add(key)
+                if pair_ab is not None:
+                    ca, cb = pair_ab
+                else:
+                    assert pair_ba is not None
+                    cb, ca = pair_ba
+                conflicts.append(
+                    SourceConflict(
+                        conflict_kind="condition_polarity",
+                        topic="Противоречие допустимости операции между руководствами одного двигателя",
+                        source_a=a.to_ticket_reference(verbatim_quote=ca[:320]),
+                        claim_a=ca[:320],
+                        source_b=b.to_ticket_reference(verbatim_quote=cb[:320]),
+                        claim_b=cb[:320],
+                        conservative_guidance=(
+                            "Приведены оба источника одного двигателя; до уточнения у специалиста "
+                            "придерживайтесь более консервативного ограничения."
+                        ),
+                        requires_specialist_clarification=True,
+                    )
+                )
     return conflicts
 
 
@@ -1012,6 +1200,26 @@ def evaluate_evidence_gate(
     """Filter retrieved chunks to verified, same-engine, unit-applicable procedures."""
     expected_group = resolve_engine_group(engine_model, capability_port)
     checked_docs = get_checked_document_ids(engine_model, capability_port)
+    fault_code = (ml.anomaly_type or "").strip().upper() or None
+    if ml.status == "anomaly" and fault_code is not None and fault_code not in _FAULT_BY_CODE:
+        gap = _make_evidence_gap(
+            reason_code="NOT_COVERED_IN_ENGINE_MANUAL",
+            engine_model=engine_model,
+            fault_code=fault_code,
+            checked_documents=checked_docs,
+            recommendation_text=(
+                f"Код неисправности {fault_code} не входит в утверждённый каталог кодов F01–F14 "
+                f"и не покрыт руководствами двигателя {engine_model}. Заявка ТОиР не формируется; "
+                "выполните очную дефектовку вне системы."
+            ),
+        )
+        return EvidenceGateResult(
+            passed=False,
+            applicable_chunks=(),
+            rejected_reasons=(f"Недопустимый код неисправности '{fault_code}'.",),
+            conflicts=(),
+            evidence_gap=gap,
+        )
     target_stems = _extract_target_unit_stems(ml)
 
     applicable: list[EvidenceChunk] = []
@@ -1152,6 +1360,10 @@ def validate_confirmation_policy(
 ) -> list[str]:
     """Validate explicit human confirmation prerequisites before TOiR submission."""
     errors: list[str] = []
+    if (draft.anomaly_type or "").strip().upper() not in _FAULT_BY_CODE:
+        errors.append(
+            f"Недопустимый код неисправности '{draft.anomaly_type}': допускаются только коды F01–F14."
+        )
     if not draft.can_submit or draft.evidence_gap is not None:
         errors.append("Черновик не прошёл проверку доказательств и не может быть отправлен.")
     if confirm.draft_version != draft.draft_version:
