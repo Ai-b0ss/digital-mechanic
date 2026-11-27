@@ -1,18 +1,41 @@
-"""Reproducible G5 official corpus acceptance tests (metadata validation + optional official index suite)."""
+"""Reproducible G5 official corpus acceptance tests (metadata validation + split retrieval/answer suites)."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from contracts.models import OFFICIAL_MANUALS, GroundedItem, StructuredDiagnosticSections
+from contracts.models import (
+    OFFICIAL_MANUALS,
+    GroundedItem,
+    ManualEvidenceGap,
+    StructuredDiagnosticSections,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACCEPTANCE_SET_PATH = REPO_ROOT / "tests" / "rag_eval" / "mechanic_acceptance_set.json"
+_NUMERIC_NORM_RE = re.compile(
+    r"(?P<val>\d+(?:[.,]\d+)?(?:\s*[–-]\s*\d+(?:[.,]\d+)?)?)\s*(?P<unit>н·м|н\*м|мм|кпа|мпа|кгс/см²|мин)",
+    re.IGNORECASE,
+)
+
+
+def _load_official_store() -> Any:
+    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
+    index_dir = Path(raw_dir)
+    assert index_dir.exists(), f"DM_OFFICIAL_INDEX_DIR does not exist: {index_dir}"
+
+    from rag.index_store import IndexStore
+
+    return IndexStore.load(index_dir, verify_integrity=True)
 
 
 def test_mechanic_acceptance_set_schema_and_balance() -> None:
@@ -73,29 +96,19 @@ def test_g4_sku_joint_and_foreign_submodel_probes() -> None:
     assert check_g4_text_applicability(foreign_409051, "ЗМЗ-40905.10") != []
 
 
-def test_official_corpus_g5_acceptance_when_index_provided() -> None:
-    """Run full G5 acceptance suite against local official 1743-page index when DM_OFFICIAL_INDEX_DIR is set."""
-    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
-    if not raw_dir:
-        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
-
-    index_dir = Path(raw_dir)
-    assert index_dir.exists(), f"DM_OFFICIAL_INDEX_DIR does not exist: {index_dir}"
-
-    from rag.index_store import IndexStore
-    from rag.manual_registry import DEFAULT_MANUAL_REGISTRY
-    from rag.retriever import BM25ManualRetriever
-    from rag.verifier import GroundingVerifier
-
-    store = IndexStore.load(index_dir, verify_integrity=True)
+def test_official_corpus_g5_retrieval_when_index_provided() -> None:
+    """G5 retrieval suite: manifest SHA/pages, exact expected pages, zero foreign leaks, and explicit empty refusals."""
+    store = _load_official_store()
     manifest = store.manifest
     assert manifest.total_pages == 1743
     expected_shas = {m.document_id: m.sha256 for m in OFFICIAL_MANUALS}
     actual_shas = {d.document_id: d.sha256 for d in manifest.documents}
     assert actual_shas == expected_shas
 
+    from rag.manual_registry import DEFAULT_MANUAL_REGISTRY
+    from rag.retriever import BM25ManualRetriever
+
     retriever = BM25ManualRetriever(store)
-    verifier = GroundingVerifier()
     cases = json.loads(ACCEPTANCE_SET_PATH.read_text(encoding="utf-8"))["cases"]
 
     for case in cases:
@@ -111,47 +124,150 @@ def test_official_corpus_g5_acceptance_when_index_provided() -> None:
             continue
 
         res = retriever.search(engine_model=case["engine_model"], query=case["query"], top_k=5)
-        assert all(c.engine_group == case["engine_group"] for c in res.chunks)
+        assert all(c.engine_group == case["engine_group"] for c in res.chunks), (
+            f"Foreign engine leak in {case['case_id']}"
+        )
 
         if behavior == "coverage_refusal":
-            assert not any("allison" in c.text.lower() for c in res.chunks)
+            assert res.chunks == [], f"Expected empty retrieval for out-of-scope {case['case_id']}"
         elif behavior == "dual_source_conflict_disclosure":
             hit_pages = {c.pdf_page for c in res.chunks}
-            assert 31 in hit_pages and 269 in hit_pages
-            assert len(res.conflicts) >= 1
+            for req_page in case.get("expected_conflict_pages", []):
+                assert req_page in hit_pages, (
+                    f"{case['case_id']}: expected conflict page {req_page} in {sorted(hit_pages)}"
+                )
+            assert len(res.conflicts) >= 1, f"{case['case_id']}: expected at least one SourceConflict"
         else:
-            assert res.chunks
+            assert res.chunks, f"{case['case_id']}: expected non-empty retrieval"
             assert all(c.document_id in case["expected_docs"] for c in res.chunks[:3])
+            expected_pages = case.get("expected_pages", [])
+            if expected_pages:
+                hit_pages = {c.pdf_page for c in res.chunks}
+                for req_page in expected_pages:
+                    assert req_page in hit_pages, (
+                        f"{case['case_id']}: expected physical page {req_page} in top-5 {sorted(hit_pages)}"
+                    )
 
-    # Verify GroundingVerifier blocks ungrounded 999 Nm norm and unverified drive permission on real G1 evidence.
-    g1_res = retriever.search(
+
+def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() -> None:
+    """G5 answer-level suite: exact value+unit+condition confirmation, explicit refusals, and conflict disclosure."""
+    store = _load_official_store()
+
+    from rag.retriever import BM25ManualRetriever
+    from rag.verifier import GroundingVerifier
+
+    retriever = BM25ManualRetriever(store)
+    verifier = GroundingVerifier()
+
+    # 1. Exact numeric norm grounding: confirm real value + unit + condition from official corpus,
+    #    and reject mutated value (999) or mutated unit (бар).
+    torque_res = retriever.search(
         engine_model="ЯМЗ-236М2",
         query="Момент затяжки болтов крепления головки цилиндров ЯМЗ-236М2",
-        top_k=3,
+        top_k=5,
     )
-    ref0 = g1_res.chunks[0].to_ticket_reference(verbatim_quote=g1_res.chunks[0].text[:120])
-    bad_num = StructuredDiagnosticSections(
-        observations=["ML аномалия F01."],
+    norm_chunk = None
+    norm_match = None
+    for ch in torque_res.chunks:
+        m = _NUMERIC_NORM_RE.search(ch.text)
+        if m is not None:
+            norm_chunk = ch
+            norm_match = m
+            break
+    assert norm_chunk is not None and norm_match is not None
+
+    norm_val = norm_match.group("val")
+    norm_unit = norm_match.group("unit")
+    norm_ref = norm_chunk.to_ticket_reference(verbatim_quote=norm_chunk.text[:160])
+
+    # Extract a short real sentence/clause containing the matched numeric norm to test exact value+unit+condition.
+    clause_start = max(0, norm_match.start() - 60)
+    clause_end = min(len(norm_chunk.text), norm_match.end() + 60)
+    grounded_clause = norm_chunk.text[clause_start:clause_end].replace("\n", " ").strip()
+
+    good_norm_sections = StructuredDiagnosticSections(
+        observations=[],
         engineering_hypotheses=[],
         manual_checks=[
             GroundedItem(
                 item_kind="check",
-                text="Затянуть болты головки цилиндров моментом 999 Н·м.",
+                text=f"Проверить по руководству: {grounded_clause}",
                 required_conditions=[],
-                references=[ref0],
+                references=[norm_ref],
             )
         ],
         manual_repair_actions=[],
-        citations=[ref0],
+        citations=[norm_ref],
         limitations=[],
         source_conflicts=[],
     )
-    v_num = verifier.verify_answer("ЯМЗ-236М2", bad_num, g1_res.chunks, g1_res.conflicts, ml=None)
-    assert not v_num.passed
-    assert "UNCITED_NUMERIC_NORM" in v_num.error_codes
+    v_good_norm = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        good_norm_sections,
+        torque_res.chunks,
+        torque_res.conflicts,
+        ml=None,
+    )
+    assert "UNCITED_NUMERIC_NORM" not in v_good_norm.error_codes
 
+    # Mutate value -> 999 must be rejected with UNCITED_NUMERIC_NORM.
+    bad_val_sections = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[
+            GroundedItem(
+                item_kind="check",
+                text=f"Проверить момент затяжки 999 {norm_unit}.",
+                required_conditions=[],
+                references=[norm_ref],
+            )
+        ],
+        manual_repair_actions=[],
+        citations=[norm_ref],
+        limitations=[],
+        source_conflicts=[],
+    )
+    v_bad_val = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        bad_val_sections,
+        torque_res.chunks,
+        torque_res.conflicts,
+        ml=None,
+    )
+    assert not v_bad_val.passed
+    assert "UNCITED_NUMERIC_NORM" in v_bad_val.error_codes
+
+    # Mutate unit -> бар (wrong unit for same value) must be rejected with UNCITED_NUMERIC_NORM.
+    wrong_unit = "бар" if norm_unit.lower() != "бар" else "кПа"
+    bad_unit_sections = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[
+            GroundedItem(
+                item_kind="check",
+                text=f"Проверить норму {norm_val} {wrong_unit}.",
+                required_conditions=[],
+                references=[norm_ref],
+            )
+        ],
+        manual_repair_actions=[],
+        citations=[norm_ref],
+        limitations=[],
+        source_conflicts=[],
+    )
+    v_bad_unit = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        bad_unit_sections,
+        torque_res.chunks,
+        torque_res.conflicts,
+        ml=None,
+    )
+    assert not v_bad_unit.passed
+    assert "UNCITED_NUMERIC_NORM" in v_bad_unit.error_codes
+
+    # 2. Ungrounded drive permission must be rejected.
     bad_drive = StructuredDiagnosticSections(
-        observations=["ML аномалия F01."],
+        observations=[],
         engineering_hypotheses=[],
         manual_checks=[],
         manual_repair_actions=[],
@@ -159,6 +275,128 @@ def test_official_corpus_g5_acceptance_when_index_provided() -> None:
         limitations=["Можно спокойно ехать в рейс без ограничений."],
         source_conflicts=[],
     )
-    v_drive = verifier.verify_answer("ЯМЗ-236М2", bad_drive, g1_res.chunks, g1_res.conflicts, ml=None)
+    v_drive = verifier.verify_answer("ЯМЗ-236М2", bad_drive, torque_res.chunks, torque_res.conflicts, ml=None)
     assert not v_drive.passed
     assert "UNVERIFIED_DRIVE_PERMISSION" in v_drive.error_codes
+
+    # 3. Explicit refusal for out-of-scope query (АКПП Allison on ЗМЗ-5234.10):
+    #    explicit ManualEvidenceGap with 0 actionable items passes, while fabricated step without evidence fails.
+    allison_res = retriever.search(
+        engine_model="ЗМЗ-5234.10",
+        query="Обслуживание АКПП Allison на двигателе ЗМЗ-5234.10",
+        top_k=5,
+    )
+    assert allison_res.chunks == []
+    explicit_refusal = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[],
+        manual_repair_actions=[],
+        citations=[],
+        limitations=["В руководстве по двигателю ЗМЗ-5234.10 отсутствуют процедуры обслуживания автоматической КПП."],
+        source_conflicts=[],
+        evidence_gap=ManualEvidenceGap(
+            reason_code="NO_APPLICABLE_PROCEDURE",
+            engine_model="ЗМЗ-5234.10",
+            checked_documents=["G3-ZMZ5234-REP"],
+            recommendation_text="Процедура отсутствует в руководстве по двигателю; требуется профильный регламент.",
+        ),
+    )
+    v_refusal = verifier.verify_answer("ЗМЗ-5234.10", explicit_refusal, allison_res.chunks, [], ml=None)
+    assert v_refusal.passed, f"Explicit refusal failed verification: {v_refusal.error_codes}"
+
+    fabricated_step = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[
+            GroundedItem(
+                item_kind="check",
+                text="Проверить уровень масла в коробке передач.",
+                required_conditions=[],
+                references=[norm_ref],
+            )
+        ],
+        manual_repair_actions=[],
+        citations=[norm_ref],
+        limitations=[],
+        source_conflicts=[],
+    )
+    v_fab = verifier.verify_answer("ЗМЗ-5234.10", fabricated_step, [], [], ml=None)
+    assert not v_fab.passed
+    assert "FABRICATED_CITATION" in v_fab.error_codes
+
+    # 4. Answer-level conflict disclosure for ЯМЗ-236 (OP p.31 vs REP p.269):
+    #    disclosed conflict with both citations passes; suppressed conflict fails with CONFLICT_SILENTLY_SUPPRESSED.
+    yamz_c = retriever.search(
+        engine_model="ЯМЗ-236М2",
+        query="Через какое время после остановки двигателя проверять тепловые зазоры клапанов ЯМЗ-236М2",
+        top_k=5,
+    )
+    assert len(yamz_c.conflicts) >= 1
+    cf0 = yamz_c.conflicts[0]
+    disclosed_sections = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[],
+        manual_repair_actions=[],
+        citations=[cf0.source_a, cf0.source_b],
+        limitations=[
+            f"Расхождение источников: {cf0.source_a.manual} стр. {cf0.source_a.pdf_page} ({cf0.claim_a}) "
+            f"и {cf0.source_b.manual} стр. {cf0.source_b.pdf_page} ({cf0.claim_b}). {cf0.conservative_guidance}"
+        ],
+        source_conflicts=list(yamz_c.conflicts),
+    )
+    v_disclosed = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        disclosed_sections,
+        yamz_c.chunks,
+        yamz_c.conflicts,
+        ml=None,
+    )
+    assert v_disclosed.passed, f"Disclosed conflict answer failed: {v_disclosed.error_codes}"
+
+    suppressed_sections = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[],
+        manual_repair_actions=[],
+        citations=[],
+        limitations=[],
+        source_conflicts=[],
+    )
+    v_suppressed = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        suppressed_sections,
+        yamz_c.chunks,
+        yamz_c.conflicts,
+        ml=None,
+    )
+    assert not v_suppressed.passed
+    assert "CONFLICT_SILENTLY_SUPPRESSED" in v_suppressed.error_codes
+
+    # 5. Foreign G4 submodel ЗМЗ-409051.10 in answer for ЗМЗ-40904.10 must be rejected.
+    g4_res = retriever.search(
+        engine_model="ЗМЗ-40904.10",
+        query="Момент затяжки болтов крышки шатуна и поршневой группы ЗМЗ-40904.10",
+        top_k=3,
+    )
+    g4_ref = g4_res.chunks[0].to_ticket_reference(verbatim_quote=g4_res.chunks[0].text[:120])
+    bad_g4 = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[
+            GroundedItem(
+                item_kind="check",
+                text="Для двигателя ЗМЗ-409051.10 проверить затяжку крышек шатунов.",
+                required_conditions=[],
+                references=[g4_ref],
+            )
+        ],
+        manual_repair_actions=[],
+        citations=[g4_ref],
+        limitations=[],
+        source_conflicts=[],
+    )
+    v_g4 = verifier.verify_answer("ЗМЗ-40904.10", bad_g4, g4_res.chunks, g4_res.conflicts, ml=None)
+    assert not v_g4.passed
+    assert "FOREIGN_SUBMODEL_NORM" in v_g4.error_codes
