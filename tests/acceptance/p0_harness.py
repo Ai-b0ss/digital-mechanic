@@ -88,6 +88,19 @@ CANONICAL_DOCUMENT_IDS_BY_GROUP: dict[str, frozenset[str]] = {
     "G4": frozenset({"G4-ZMZ409-COMB"}),
 }
 
+# Official 6-manual corpus contract: exact document_id, physical page count (total 1743), and PDF SHA-256.
+OFFICIAL_MANUAL_SHA_AND_PAGES: dict[str, tuple[int, str]] = {
+    "G1-YAMZ236M2-OP": (172, "4268a9519e02a668a826fe6d154de0360f6767015868ca2de7410ba570d73dd1"),
+    "G1-YAMZ236M2-REP": (287, "231e067ea9d220dec0ab7629bf19fbbf59d29e01d81e9f3bf5b0b1dee76a141b"),
+    "G2-YAMZ536-OP": (285, "402bc070b9f63d9aab3058e44e8418fcfaf5b9198f7a22a4cc93d9bbef94a7c3"),
+    "G2-YAMZ536-REP": (603, "9b8b920c6757ee2492d97d0d29159507219997ba05678d835d778ba25e402828"),
+    "G3-ZMZ5234-REP": (158, "1abd24d9c7f81167a895bec4372bc439e85995aa6207349d8b6e8edb4eac9c09"),
+    "G4-ZMZ409-COMB": (238, "99cf64334c578d668ce67bc4c9a1d7b0bb1e9c59ddac982b6061ea18533a7147"),
+}
+OFFICIAL_CORPUS_TOTAL_PAGES: int = 1743
+REPO_ROOT: Path = Path(__file__).resolve().parents[2]
+DEFAULT_FIXTURE_INDEX_DIR: Path = REPO_ROOT / "fixtures" / "index"
+
 SENSITIVE_KEYS: frozenset[str] = frozenset(
     {
         "chat_token",
@@ -133,6 +146,202 @@ class OfficialPairExpectation:
     expected_can_draft: bool
     expected_requires_ack: bool
     category: str
+
+
+@dataclass(frozen=True)
+class IndexVerificationResult:
+    """Verification summary of a manual index directory (fixture vs official 6-SHA / 1743-page corpus)."""
+
+    index_dir: str
+    index_version: str
+    snapshot_id: str
+    documents_count: int
+    matched_sha_count: int
+    sha_mismatches: dict[str, dict[str, str]]
+    page_count_mismatches: dict[str, dict[str, int]]
+    manifest_total_pages: int
+    documents_pages_sum: int
+    total_chunks: int
+    indexed_unique_pages: int
+    is_official_complete: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index_dir": self.index_dir,
+            "index_version": self.index_version,
+            "snapshot_id": self.snapshot_id,
+            "documents_count": self.documents_count,
+            "matched_sha_count": self.matched_sha_count,
+            "sha_mismatches": self.sha_mismatches,
+            "page_count_mismatches": self.page_count_mismatches,
+            "manifest_total_pages": self.manifest_total_pages,
+            "documents_pages_sum": self.documents_pages_sum,
+            "total_chunks": self.total_chunks,
+            "indexed_unique_pages": self.indexed_unique_pages,
+            "is_official_complete": self.is_official_complete,
+        }
+
+
+def resolve_index_dir(
+    explicit_index_dir: Path | None = None,
+    *,
+    mode: str = "auto",
+) -> tuple[Path, str]:
+    """Resolve index directory and effective mode ('fixture' or 'official').
+
+    Priority:
+      1. explicit_index_dir (--index-dir)
+      2. DM_OFFICIAL_INDEX_DIR environment variable (when mode in {'auto', 'official'})
+      3. fixtures/index (when mode in {'auto', 'fixture'})
+    """
+    if explicit_index_dir is not None:
+        resolved = explicit_index_dir.expanduser().resolve()
+        eff_mode = mode if mode in ("fixture", "official") else (
+            "official" if inspect_index_dir(resolved).is_official_complete else "fixture"
+        )
+        return resolved, eff_mode
+
+    env_official = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if mode == "official":
+        if not env_official:
+            raise FileNotFoundError(
+                "Official index mode requested, but neither --index-dir nor DM_OFFICIAL_INDEX_DIR is set."
+            )
+        resolved = Path(env_official).expanduser().resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(f"DM_OFFICIAL_INDEX_DIR does not exist: {resolved}")
+        return resolved, "official"
+
+    if mode == "auto" and env_official:
+        resolved = Path(env_official).expanduser().resolve()
+        if resolved.exists():
+            return resolved, "official"
+
+    return DEFAULT_FIXTURE_INDEX_DIR, "fixture"
+
+
+def inspect_index_dir(index_dir: Path) -> IndexVerificationResult:
+    """Inspect CURRENT.json, manifest.json, and chunks.jsonl for 6-SHA & 1743-page official completeness."""
+    current_path = index_dir / "CURRENT.json"
+    if not current_path.is_file():
+        raise FileNotFoundError(f"Missing CURRENT.json in index directory: {index_dir}")
+    current = json.loads(current_path.read_text(encoding="utf-8"))
+    manifest_path = index_dir / current["manifest_path"]
+    chunks_path = index_dir / current["chunks_path"]
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    docs = manifest.get("documents", [])
+    docs_by_id = {str(d["document_id"]): d for d in docs if isinstance(d, Mapping) and "document_id" in d}
+
+    sha_mismatches: dict[str, dict[str, str]] = {}
+    page_mismatches: dict[str, dict[str, int]] = {}
+    matched_sha = 0
+    docs_pages_sum = 0
+
+    for doc_id, (exp_pages, exp_sha) in OFFICIAL_MANUAL_SHA_AND_PAGES.items():
+        rec = docs_by_id.get(doc_id)
+        if rec is None:
+            sha_mismatches[doc_id] = {"expected": exp_sha, "actual": "<missing>"}
+            page_mismatches[doc_id] = {"expected": exp_pages, "actual": 0}
+            continue
+        act_sha = str(rec.get("sha256", "")).strip().lower()
+        act_pages = int(rec.get("pages", 0))
+        docs_pages_sum += act_pages
+        if act_sha == exp_sha:
+            matched_sha += 1
+        else:
+            sha_mismatches[doc_id] = {"expected": exp_sha, "actual": act_sha}
+        if act_pages != exp_pages:
+            page_mismatches[doc_id] = {"expected": exp_pages, "actual": act_pages}
+
+    unique_pages: set[tuple[str, int]] = set()
+    total_chunks = 0
+    if chunks_path.is_file():
+        with chunks_path.open(encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                total_chunks += 1
+                obj = json.loads(line)
+                did = obj.get("document_id")
+                pg = obj.get("pdf_page")
+                if isinstance(did, str) and isinstance(pg, int):
+                    unique_pages.add((did, pg))
+
+    manifest_total_pages = int(manifest.get("total_pages", 0))
+    is_official = (
+        len(docs) == len(OFFICIAL_MANUAL_SHA_AND_PAGES)
+        and matched_sha == len(OFFICIAL_MANUAL_SHA_AND_PAGES)
+        and not sha_mismatches
+        and not page_mismatches
+        and manifest_total_pages == OFFICIAL_CORPUS_TOTAL_PAGES
+        and docs_pages_sum == OFFICIAL_CORPUS_TOTAL_PAGES
+        and total_chunks > 100
+    )
+
+    return IndexVerificationResult(
+        index_dir=str(index_dir),
+        index_version=str(manifest.get("index_version", "")),
+        snapshot_id=str(manifest.get("snapshot_id", "")),
+        documents_count=len(docs),
+        matched_sha_count=matched_sha,
+        sha_mismatches=sha_mismatches,
+        page_count_mismatches=page_mismatches,
+        manifest_total_pages=manifest_total_pages,
+        documents_pages_sum=docs_pages_sum,
+        total_chunks=total_chunks,
+        indexed_unique_pages=len(unique_pages),
+        is_official_complete=is_official,
+    )
+
+
+def build_safe_mismatch_record(
+    exp: OfficialPairExpectation,
+    diag_response: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build a secret/quote-free mismatch record separating policy defects from index coverage gaps."""
+    actual_state = str(diag_response.get("state", ""))
+    sections = diag_response.get("sections")
+    gap_reason: str | None = None
+    checked_docs: list[str] = []
+    if isinstance(sections, Mapping):
+        gap = sections.get("evidence_gap")
+        if isinstance(gap, Mapping):
+            raw_reason = gap.get("reason_code")
+            gap_reason = str(raw_reason) if raw_reason is not None else None
+            raw_checked = gap.get("checked_documents")
+            if isinstance(raw_checked, list):
+                checked_docs = [str(d) for d in raw_checked]
+
+    if exp.category in ("normal", "bad_or_check_failed", "physically_impossible", "not_covered_in_manual"):
+        divergence_class = "control_policy_mismatch"
+    elif exp.expected_requires_ack and actual_state == "INSUFFICIENT_EVIDENCE":
+        divergence_class = "warning_or_low_conf_policy_defect"
+    elif not exp.expected_requires_ack and actual_state == "INSUFFICIENT_EVIDENCE":
+        divergence_class = "index_coverage_or_retrieval_gap"
+    else:
+        divergence_class = "other_state_mismatch"
+
+    return {
+        "vehicle_id": exp.vehicle_id,
+        "session_id": exp.session_id,
+        "engine_model": exp.engine_model,
+        "engine_group": exp.engine_group,
+        "anomaly_type": exp.anomaly_type,
+        "signal_quality": exp.signal_quality,
+        "anomaly_score": exp.anomaly_score,
+        "confidence": exp.confidence,
+        "category": exp.category,
+        "expected_state": exp.expected_state,
+        "actual_state": actual_state,
+        "evidence_gap_reason": (
+            gap_reason
+            or ("NO_APPLICABLE_PROCEDURE" if actual_state == "INSUFFICIENT_EVIDENCE" else None)
+        ),
+        "checked_documents": checked_docs,
+        "divergence_class": divergence_class,
+    }
 
 
 @dataclass

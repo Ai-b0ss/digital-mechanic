@@ -1,8 +1,9 @@
 """Standalone CLI runner for Issue #2 P0 contract & end-to-end HTTP acceptance.
 
-Launches official Mock ML and Mock TOiR from the local permitted archive (never stored in Git),
-wires the real FastAPI app over local loopback HTTP against a temporary SQLite DB,
-captures secret-redacted HTTP traces, and prints a PASS/FAIL/BLOCKED report.
+Supports explicit `fixture` vs `official` index modes via `--mode`, `--index-dir`, and
+`DM_OFFICIAL_INDEX_DIR`. Launches official Mock ML and Mock TOiR from the local permitted
+archive (never stored in Git), wires the real FastAPI app over local loopback HTTP against
+a temporary SQLite DB, records all quote-free mismatches, and emits redacted HTTP traces.
 """
 
 from __future__ import annotations
@@ -29,13 +30,17 @@ from config.settings import Settings  # noqa: E402
 from tests.acceptance.p0_harness import (  # noqa: E402
     EXACT_TOIR_REFERENCE_KEYS,
     EXACT_TOIR_WIRE_KEYS,
+    OFFICIAL_CORPUS_TOTAL_PAGES,
     HttpTraceRecorder,
     PhysicalMockMLWrapper,
     PhysicalMockTOiRWrapper,
+    build_safe_mismatch_record,
     discover_official_archive_path,
+    inspect_index_dir,
     load_official_mock_apps,
     load_official_mock_bundle,
     redact_secrets,
+    resolve_index_dir,
     run_local_uvicorn,
 )
 
@@ -48,17 +53,26 @@ def _git_sha() -> str:
         return "unknown"
 
 
-def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
+def run_acceptance(
+    *,
+    archive_path: Path | None = None,
+    index_dir: Path | None = None,
+    mode: str = "auto",
+) -> dict[str, Any]:
     """Execute live local HTTP P0 acceptance checks and return a structured report dict."""
-    resolved = archive_path or discover_official_archive_path()
+    resolved_archive = archive_path or discover_official_archive_path()
     report: dict[str, Any] = {
         "git_sha": _git_sha(),
-        "archive_found": resolved is not None and resolved.exists(),
+        "requested_mode": mode,
+        "effective_mode": mode,
+        "archive_found": resolved_archive is not None and resolved_archive.exists(),
+        "index_verification": {},
         "scenarios": [],
+        "optional_checks": [],
         "summary_195": {},
         "http_traces": [],
     }
-    if resolved is None or not resolved.exists():
+    if resolved_archive is None or not resolved_archive.exists():
         report["scenarios"].append(
             {
                 "id": "P0-ARCHIVE",
@@ -69,10 +83,56 @@ def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
         )
         return report
 
+    try:
+        resolved_index_dir, effective_mode = resolve_index_dir(index_dir, mode=mode)
+    except FileNotFoundError as exc:
+        report["scenarios"].append(
+            {
+                "id": "P0-INDEX",
+                "name": "Resolve official corpus index directory",
+                "status": "BLOCKED",
+                "detail": str(exc),
+            }
+        )
+        return report
+
+    report["effective_mode"] = effective_mode
+    idx_info = inspect_index_dir(resolved_index_dir)
+    report["index_verification"] = idx_info.to_dict()
+
+    if effective_mode == "official":
+        idx_ok = idx_info.is_official_complete
+        report["scenarios"].append(
+            {
+                "id": "P0-INDEX-OFFICIAL",
+                "name": f"Official corpus manifest check (6 SHA-256 & {OFFICIAL_CORPUS_TOTAL_PAGES} pages)",
+                "status": "PASS" if idx_ok else "FAIL",
+                "detail": (
+                    f"matched_sha={idx_info.matched_sha_count}/6, "
+                    f"manifest_pages={idx_info.manifest_total_pages}, "
+                    f"docs_pages_sum={idx_info.documents_pages_sum}, "
+                    f"total_chunks={idx_info.total_chunks}, "
+                    f"indexed_unique_pages={idx_info.indexed_unique_pages}"
+                ),
+            }
+        )
+    else:
+        report["scenarios"].append(
+            {
+                "id": "P0-INDEX-FIXTURE",
+                "name": "Fixture index mode (non-official partial coverage)",
+                "status": "FIXTURE_PARTIAL",
+                "detail": (
+                    f"index_version={idx_info.index_version}, matched_official_sha={idx_info.matched_sha_count}/6, "
+                    f"total_chunks={idx_info.total_chunks}; full official 195-pair PASS is NOT claimed in fixture mode."
+                ),
+            }
+        )
+
     recorder = HttpTraceRecorder()
 
     with (
-        load_official_mock_bundle(resolved) as bundle,
+        load_official_mock_bundle(resolved_archive) as bundle,
         tempfile.TemporaryDirectory(prefix="dm_p0_run_") as tmp_str,
     ):
         tmp_dir = Path(tmp_str)
@@ -90,7 +150,7 @@ def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
                 dm_toir_api_url=toir_url,
                 dm_vehicles_path=str(bundle.vehicles_path),
                 dm_fault_types_path=str(bundle.fault_types_path),
-                dm_index_dir=str(REPO_ROOT / "fixtures" / "index"),
+                dm_index_dir=str(resolved_index_dir),
                 dm_sqlite_path=str(tmp_dir / "p0_acceptance.sqlite3"),
                 dm_llm_provider="stub",
                 dm_rate_limit_per_min=5000,
@@ -101,27 +161,28 @@ def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
                 run_local_uvicorn(app, health_path="/api/v1/health") as app_url,
                 httpx.Client(base_url=app_url, timeout=20.0, trust_env=False) as client,
             ):
-                # 1. Health & B1-B3 capability probe
+                # 1. Health & optional B1-B3 HTTP capability probe (separate from mandatory P0)
                 health = recorder.request(client, "GET", "/api/v1/health", label="health").json()
                 caps = health.get("capabilities", {})
                 b1_b3_http_status = (
                     "PASS"
                     if (caps.get("history_enabled") and caps.get("b3_fleet_enabled"))
-                    else "BLOCKED"
+                    else "OPTIONAL_NOT_MOUNTED"
                 )
-                report["scenarios"].append(
+                report["optional_checks"].append(
                     {
                         "id": "B1-B3-HTTP",
-                        "name": "B1-B3 HTTP history/fleet endpoints mounted",
+                        "name": "Optional B1-B3 HTTP history/fleet endpoints mounted",
                         "status": b1_b3_http_status,
                         "detail": f"capabilities={caps}",
                     }
                 )
 
-                # 2. 195 official pairs via real local HTTP
+                # 2. All 195 official pairs via real local HTTP (save ALL safe mismatches, zero manual quotes)
                 matched_by_cat: Counter[str] = Counter()
                 mismatched_by_cat: Counter[str] = Counter()
-                mismatch_samples: list[dict[str, Any]] = []
+                mismatches_by_class: Counter[str] = Counter()
+                all_mismatches: list[dict[str, Any]] = []
                 for exp in bundle.expectations:
                     c_resp = client.post("/api/v1/chats").json()
                     cid, hdr = c_resp["chat_id"], {"X-Chat-Token": c_resp["chat_token"]}
@@ -135,38 +196,46 @@ def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
                         matched_by_cat[exp.category] += 1
                     else:
                         mismatched_by_cat[exp.category] += 1
-                        if len(mismatch_samples) < 10:
-                            mismatch_samples.append(
-                                {
-                                    "pair": f"{exp.vehicle_id}/{exp.session_id}",
-                                    "engine": exp.engine_model,
-                                    "fault": exp.anomaly_type,
-                                    "sq": exp.signal_quality,
-                                    "conf": exp.confidence,
-                                    "expected": exp.expected_state,
-                                    "actual": d_resp.get("state"),
-                                }
-                            )
+                        rec = build_safe_mismatch_record(exp, d_resp)
+                        mismatches_by_class[rec["divergence_class"]] += 1
+                        all_mismatches.append(rec)
 
                 total_matched = sum(matched_by_cat.values())
                 total_mismatched = sum(mismatched_by_cat.values())
                 report["summary_195"] = {
+                    "mode": effective_mode,
                     "total_pairs": len(bundle.expectations),
                     "matched": total_matched,
                     "mismatched": total_mismatched,
                     "matched_by_category": dict(matched_by_cat),
                     "mismatched_by_category": dict(mismatched_by_cat),
+                    "mismatches_by_divergence_class": dict(mismatches_by_class),
                     "physical_toir_posts_during_195": toir_spy.post_tickets_count,
-                    "mismatch_samples": mismatch_samples,
+                    "mismatches": all_mismatches,
                 }
+
+                has_policy_or_control_fail = (
+                    mismatches_by_class.get("control_policy_mismatch", 0) > 0
+                    or mismatches_by_class.get("warning_or_low_conf_policy_defect", 0) > 0
+                    or mismatches_by_class.get("other_state_mismatch", 0) > 0
+                    or toir_spy.post_tickets_count != 0
+                )
+                if effective_mode == "official":
+                    p0_195_status = "PASS" if (total_mismatched == 0 and idx_info.is_official_complete) else "FAIL"
+                elif has_policy_or_control_fail:
+                    p0_195_status = "FAIL"
+                else:
+                    # Never claim full official PASS in fixture mode.
+                    p0_195_status = "FIXTURE_PARTIAL"
+
                 report["scenarios"].append(
                     {
                         "id": "P0-195",
-                        "name": "All 195 official pairs via real HTTP + official Mock ML",
-                        "status": "PASS" if total_mismatched == 0 else "FAIL",
+                        "name": f"All 195 official pairs via real HTTP ({effective_mode} mode)",
+                        "status": p0_195_status,
                         "detail": (
-                            f"{total_matched}/195 matched, {total_mismatched}/195 diverged, "
-                            f"TOiR POSTs={toir_spy.post_tickets_count}"
+                            f"{total_matched}/195 matched, {total_mismatched}/195 diverged "
+                            f"(by_class={dict(mismatches_by_class)}), TOiR POSTs={toir_spy.post_tickets_count}"
                         ),
                     }
                 )
@@ -259,13 +328,13 @@ def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
                 )
                 report["toir_wire_sample"] = redact_secrets(wire)
 
-                # 4. B1-B3 internal HistoryReader verification
+                # 4. B1-B3 internal HistoryReader verification (optional criteria)
                 cat = FleetCatalog(bundle.vehicles_path, bundle.fault_types_path)
                 st = SQLiteStateStore(tmp_dir / "b1_b3_check.sqlite3")
                 hr = CatalogStoreHistoryReader(catalog=cat, state_store=st)
                 summary = hr.get_fleet_summary()
                 st.close_all()
-                report["scenarios"].append(
+                report["optional_checks"].append(
                     {
                         "id": "B1-B3-READER",
                         "name": "B1-B3 CatalogStoreHistoryReader (history, null preservation, 50-vehicle summary)",
@@ -281,22 +350,38 @@ def run_acceptance(archive_path: Path | None = None) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Issue #2 P0 contract & E2E HTTP acceptance.")
     parser.add_argument("--archive", type=Path, default=None, help="Path to official archive zip or mock dir.")
+    parser.add_argument(
+        "--index-dir",
+        type=Path,
+        default=None,
+        help="Manual index directory (overrides DM_OFFICIAL_INDEX_DIR / fixtures/index).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "fixture", "official"),
+        default="auto",
+        help="Index mode: 'fixture' (partial), 'official' (6 SHA-256 & 1743 pages), or 'auto'.",
+    )
     parser.add_argument("--output-json", type=Path, default=None, help="Optional path to write redacted JSON report.")
     args = parser.parse_args()
 
-    result = run_acceptance(args.archive)
+    result = run_acceptance(archive_path=args.archive, index_dir=args.index_dir, mode=args.mode)
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"Git SHA: {result['git_sha']}")
+    print(f"Git SHA: {result['git_sha']} | mode={result['effective_mode']}")
     for sc in result["scenarios"]:
         print(f"[{sc['status']}] {sc['id']}: {sc['name']} — {sc['detail']}")
+    for opt in result["optional_checks"]:
+        print(f"[OPTIONAL:{opt['status']}] {opt['id']}: {opt['name']} — {opt['detail']}")
     if result.get("summary_195"):
         s195 = result["summary_195"]
         print(
             f"195-pair breakdown: matched={s195['matched_by_category']} | "
-            f"mismatched={s195['mismatched_by_category']}"
+            f"mismatched={s195['mismatched_by_category']} | "
+            f"by_class={s195['mismatches_by_divergence_class']} | "
+            f"saved_mismatch_records={len(s195['mismatches'])}"
         )
     has_fail = any(sc["status"] == "FAIL" for sc in result["scenarios"])
     return 1 if has_fail else 0

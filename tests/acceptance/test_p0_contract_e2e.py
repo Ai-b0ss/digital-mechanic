@@ -22,19 +22,21 @@ from backend.state_store import SQLiteStateStore
 from config.settings import Settings
 from tests.acceptance.p0_harness import (
     CANONICAL_DOCUMENT_IDS_BY_GROUP,
+    DEFAULT_FIXTURE_INDEX_DIR,
     EXACT_TOIR_REFERENCE_KEYS,
     EXACT_TOIR_WIRE_KEYS,
+    OFFICIAL_CORPUS_TOTAL_PAGES,
     OfficialMockBundle,
     PhysicalMockMLWrapper,
     PhysicalMockTOiRWrapper,
+    build_safe_mismatch_record,
     discover_official_archive_path,
+    inspect_index_dir,
     load_official_mock_apps,
     load_official_mock_bundle,
+    resolve_index_dir,
     run_local_uvicorn,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE_INDEX_DIR = REPO_ROOT / "fixtures" / "index"
 
 
 def _require_official_archive() -> Path:
@@ -52,19 +54,21 @@ def _make_settings(
     bundle: OfficialMockBundle,
     ml_url: str,
     toir_url: str,
+    index_dir: Path | None = None,
     db_path: Path | None = None,
     draft_timeout_s: float = 15.0,
     toir_timeout_s: float = 10.0,
     ml_timeout_s: float = 10.0,
     rate_limit_per_min: int = 5000,
 ) -> Settings:
+    resolved_index_dir, _ = resolve_index_dir(index_dir, mode="auto")
     return Settings(
         _env_file=None,
         dm_ml_api_url=ml_url,
         dm_toir_api_url=toir_url,
         dm_vehicles_path=str(bundle.vehicles_path),
         dm_fault_types_path=str(bundle.fault_types_path),
-        dm_index_dir=str(FIXTURE_INDEX_DIR),
+        dm_index_dir=str(resolved_index_dir),
         dm_sqlite_path=str(db_path or (tmp_dir / "acceptance_state.sqlite3")),
         dm_llm_provider="stub",
         dm_http_timeout_seconds=ml_timeout_s,
@@ -164,8 +168,57 @@ def test_p0_01_official_mocks_direct_http_201_404_422_and_418() -> None:
             assert "fault_id" in legacy_toir.json().get("legacy_fields", [])
 
 
-def test_p0_02_official_195_pairs_harness_real_http(tmp_path: Path) -> None:
-    """Run all 195 official (vehicle_id, session_id) pairs over real local HTTP against official Mock ML."""
+def _run_195_pairs_audit(
+    *,
+    tmp_path: Path,
+    bundle: OfficialMockBundle,
+    index_dir: Path,
+) -> tuple[list[dict[str, Any]], int]:
+    """Execute all 195 official pairs over real local HTTP and return (all_safe_mismatches, toir_post_count)."""
+    ml_mod, toir_mod = load_official_mock_apps(bundle)
+    ml_spy = PhysicalMockMLWrapper(ml_mod.app)
+    toir_spy = PhysicalMockTOiRWrapper(toir_mod.app)
+
+    with (
+        run_local_uvicorn(ml_spy, health_path="/health") as ml_url,
+        run_local_uvicorn(toir_spy, health_path="/health") as toir_url,
+    ):
+        cfg = _make_settings(
+            tmp_dir=tmp_path,
+            bundle=bundle,
+            ml_url=ml_url,
+            toir_url=toir_url,
+            index_dir=index_dir,
+        )
+        app = create_app(settings=cfg)
+        with (
+            run_local_uvicorn(app, health_path="/api/v1/health") as app_url,
+            httpx.Client(base_url=app_url, timeout=20.0, trust_env=False) as client,
+        ):
+            mismatches: list[dict[str, Any]] = []
+            for exp in bundle.expectations:
+                chat_id, headers = _start_chat(client)
+                sel = client.post(
+                    f"/api/v1/chats/{chat_id}/select",
+                    json={"vehicle_id": exp.vehicle_id, "session_id": exp.session_id},
+                    headers=headers,
+                )
+                assert sel.status_code == 200, f"select failed for {exp.vehicle_id}/{exp.session_id}: {sel.text}"
+                diag = client.post(f"/api/v1/chats/{chat_id}/diagnose", headers=headers)
+                assert diag.status_code == 200, (
+                    f"diagnose failed for {exp.vehicle_id}/{exp.session_id}: {diag.text}"
+                )
+                diag_json = diag.json()
+                if diag_json.get("state") != exp.expected_state:
+                    mismatches.append(build_safe_mismatch_record(exp, diag_json))
+            return mismatches, toir_spy.post_tickets_count
+
+
+def test_p0_02a_195_pairs_fixture_mode_controls_and_mismatch_audit(tmp_path: Path) -> None:
+    """Fixture-mode 195-pair run: verifies controls & separates warning defects from fixture index gaps.
+
+    Explicitly does NOT claim full official 195-pair PASS on incomplete fixtures/index.
+    """
     archive = _require_official_archive()
     with load_official_mock_bundle(archive) as bundle:
         counts = Counter(e.category for e in bundle.expectations)
@@ -175,55 +228,60 @@ def test_p0_02_official_195_pairs_harness_real_http(tmp_path: Path) -> None:
         assert counts["physically_impossible"] == 7
         assert counts["supported_anomaly_direct"] + counts["supported_anomaly_ack"] == 62
 
-        ml_mod, toir_mod = load_official_mock_apps(bundle)
-        ml_spy = PhysicalMockMLWrapper(ml_mod.app)
-        toir_spy = PhysicalMockTOiRWrapper(toir_mod.app)
+        idx_info = inspect_index_dir(DEFAULT_FIXTURE_INDEX_DIR)
+        assert idx_info.is_official_complete is False
 
-        with (
-            run_local_uvicorn(ml_spy, health_path="/health") as ml_url,
-            run_local_uvicorn(toir_spy, health_path="/health") as toir_url,
-        ):
-            cfg = _make_settings(tmp_dir=tmp_path, bundle=bundle, ml_url=ml_url, toir_url=toir_url)
-            app = create_app(settings=cfg)
-            with (
-                run_local_uvicorn(app, health_path="/api/v1/health") as app_url,
-                httpx.Client(base_url=app_url, timeout=20.0, trust_env=False) as client,
-            ):
-                mismatches: list[dict[str, Any]] = []
-                for exp in bundle.expectations:
-                    chat_id, headers = _start_chat(client)
-                    sel = client.post(
-                        f"/api/v1/chats/{chat_id}/select",
-                        json={"vehicle_id": exp.vehicle_id, "session_id": exp.session_id},
-                        headers=headers,
-                    )
-                    assert sel.status_code == 200, f"select failed for {exp.vehicle_id}/{exp.session_id}: {sel.text}"
-                    diag = client.post(f"/api/v1/chats/{chat_id}/diagnose", headers=headers)
-                    assert diag.status_code == 200, (
-                        f"diagnose failed for {exp.vehicle_id}/{exp.session_id}: {diag.text}"
-                    )
-                    actual_state = diag.json()["state"]
-                    if actual_state != exp.expected_state:
-                        mismatches.append(
-                            {
-                                "vehicle_id": exp.vehicle_id,
-                                "session_id": exp.session_id,
-                                "engine_model": exp.engine_model,
-                                "anomaly_type": exp.anomaly_type,
-                                "signal_quality": exp.signal_quality,
-                                "confidence": exp.confidence,
-                                "expected_state": exp.expected_state,
-                                "actual_state": actual_state,
-                                "category": exp.category,
-                            }
-                        )
+        mismatches, toir_posts = _run_195_pairs_audit(
+            tmp_path=tmp_path,
+            bundle=bundle,
+            index_dir=DEFAULT_FIXTURE_INDEX_DIR,
+        )
+        assert toir_posts == 0
 
-                # Zero physical POST /tickets during diagnostic pass across all 195 pairs.
-                assert toir_spy.post_tickets_count == 0
-                assert not mismatches, (
-                    f"{len(mismatches)}/195 pairs diverged from expected state "
-                    f"(sample: {mismatches[:5]})"
-                )
+        by_class = Counter(m["divergence_class"] for m in mismatches)
+        control_mismatches = [m for m in mismatches if m["divergence_class"] == "control_policy_mismatch"]
+        warning_mismatches = [
+            m for m in mismatches if m["divergence_class"] == "warning_or_low_conf_policy_defect"
+        ]
+        assert not control_mismatches, f"Control policy mismatches: {control_mismatches}"
+        assert not warning_mismatches, (
+            f"Warning/low-confidence policy defect on {len(warning_mismatches)} pairs "
+            f"(index_gaps={by_class.get('index_coverage_or_retrieval_gap', 0)}): {warning_mismatches}"
+        )
+
+
+def test_p0_02b_195_pairs_official_corpus_full_acceptance(tmp_path: Path) -> None:
+    """Official-mode 195-pair run: requires DM_OFFICIAL_INDEX_DIR with 6 exact SHA-256 & 1743 pages."""
+    archive = _require_official_archive()
+    try:
+        official_index_dir, _ = resolve_index_dir(mode="official")
+    except FileNotFoundError as exc:
+        pytest.skip(f"BLOCKED (official corpus index not mounted): {exc}")
+
+    idx_info = inspect_index_dir(official_index_dir)
+    assert idx_info.documents_count == 6, f"Expected 6 official manuals, got {idx_info.documents_count}"
+    assert idx_info.matched_sha_count == 6 and not idx_info.sha_mismatches, (
+        f"Official manual SHA-256 mismatch: {idx_info.sha_mismatches}"
+    )
+    assert idx_info.manifest_total_pages == OFFICIAL_CORPUS_TOTAL_PAGES, (
+        f"Expected {OFFICIAL_CORPUS_TOTAL_PAGES} total pages, got {idx_info.manifest_total_pages}"
+    )
+    assert idx_info.documents_pages_sum == OFFICIAL_CORPUS_TOTAL_PAGES, (
+        f"Expected document page sum {OFFICIAL_CORPUS_TOTAL_PAGES}, got {idx_info.documents_pages_sum}"
+    )
+    assert idx_info.is_official_complete is True, f"Index is not official-complete: {idx_info.to_dict()}"
+
+    with load_official_mock_bundle(archive) as bundle:
+        mismatches, toir_posts = _run_195_pairs_audit(
+            tmp_path=tmp_path,
+            bundle=bundle,
+            index_dir=official_index_dir,
+        )
+        assert toir_posts == 0
+        assert not mismatches, (
+            f"{len(mismatches)}/195 official-corpus pairs diverged (all records, no manual quotes): "
+            f"{mismatches}"
+        )
 
 
 # =============================================================================
@@ -717,11 +775,14 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
             },
         )
 
-        # Controllable verifier wrapper + deterministic stub LLM for offline timeout/cancel/resume checks
+        # Controllable verifier wrapper + deterministic stub LLM with call counting
         from contracts.models import LLMResponse
         from rag.verifier import GroundingVerifier
 
         class _DeterministicOfflineLLM:
+            def __init__(self) -> None:
+                self.call_count = 0
+
             def complete_with_tools(
                 self,
                 messages: list[dict[str, Any]],
@@ -730,6 +791,7 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
                 *,
                 correlation_id: str,
             ) -> LLMResponse:
+                self.call_count += 1
                 return LLMResponse(
                     content=(
                         "По руководству ЯМЗ-236М2 необходимо проверить давление масла "
@@ -753,9 +815,15 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
             def __init__(self, inner: Any) -> None:
                 self._inner = inner
                 self.sleep_on_next_draft_s = 0.0
+                self.block_next_draft = False
                 self.started_event = threading.Event()
+                self.release_event = threading.Event()
 
             def verify_ticket_draft(self, *args: Any, **kwargs: Any) -> Any:
+                if self.block_next_draft:
+                    self.block_next_draft = False
+                    self.started_event.set()
+                    self.release_event.wait(timeout=5.0)
                 delay = self.sleep_on_next_draft_s
                 if delay > 0:
                     self.sleep_on_next_draft_s = 0.0
@@ -766,6 +834,7 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
             def __getattr__(self, name: str) -> Any:
                 return getattr(self._inner, name)
 
+        ctrl_llm = _DeterministicOfflineLLM()
         with (
             run_local_uvicorn(ml_spy, health_path="/health") as ml_url,
             run_local_uvicorn(toir_spy, health_path="/health") as toir_url,
@@ -778,12 +847,12 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
                 draft_timeout_s=0.3,
             )
             ctrl_verifier = _ControllableVerifier(GroundingVerifier())
-            app = create_app(settings=cfg, verifier=ctrl_verifier, llm_provider=_DeterministicOfflineLLM())
+            app = create_app(settings=cfg, verifier=ctrl_verifier, llm_provider=ctrl_llm)
             with (
                 run_local_uvicorn(app, health_path="/api/v1/health") as app_url,
                 httpx.Client(base_url=app_url, timeout=20.0, trust_env=False) as client,
             ):
-                # Part A: Draft timeout -> 504 DRAFT_TIMEOUT, diagnosis persists, dialogue & draft resume
+                # Part A: Draft timeout -> 504 DRAFT_TIMEOUT, diagnosis persists, positive resume succeeds
                 c_to, h_to = _start_chat(client)
                 assert client.post(
                     f"/api/v1/chats/{c_to}/select",
@@ -808,7 +877,7 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
                 assert snap_after_to["diagnosis"] is not None
                 assert snap_after_to["state"] == "DIAGNOSED_ANOMALY"
 
-                # Dialogue resume and draft retry after timeout must succeed
+                # Dialogue resume and draft retry after DRAFT_TIMEOUT must succeed
                 msg_after_to = client.post(
                     f"/api/v1/chats/{c_to}/messages",
                     json={"content": "Какие работы по давлению масла нужны?"},
@@ -818,7 +887,11 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
                 retry_after_to = client.post(f"/api/v1/chats/{c_to}/ticket-drafts", headers=h_to)
                 assert retry_after_to.status_code == 200 and retry_after_to.json()["can_submit"] is True
 
-                # Part B: Cancel after diagnosis / during draft -> diagnosis persists, dialogue & draft resume
+                # Part B: Real in-flight cancel during draft (per frozen STATE_MODEL.md):
+                #   1) CANCELLED preserves diagnosis;
+                #   2) direct /messages & /ticket-drafts return 409 with 0 new LLM/TOiR calls;
+                #   3) retry_diagnose (POST /diagnose) transitions CANCELLED -> FETCHING_DIAGNOSIS -> DIAGNOSED_ANOMALY;
+                #   4) continuation (/messages + /ticket-drafts) succeeds afterwards.
                 c_can, h_can = _start_chat(client)
                 assert client.post(
                     f"/api/v1/chats/{c_can}/select",
@@ -827,27 +900,72 @@ def test_p0_07_diagnosis_persistence_draft_timeout_cancel_and_resume(tmp_path: P
                 ).status_code == 200
                 assert client.post(f"/api/v1/chats/{c_can}/diagnose", headers=h_can).status_code == 200
 
+                ctrl_verifier.started_event.clear()
+                ctrl_verifier.release_event.clear()
+                ctrl_verifier.block_next_draft = True
+
+                inflight_result: dict[str, Any] = {}
+
+                def _run_inflight_draft() -> None:
+                    with httpx.Client(base_url=app_url, timeout=20.0, trust_env=False) as bg_client:
+                        resp = bg_client.post(f"/api/v1/chats/{c_can}/ticket-drafts", headers=h_can)
+                        inflight_result["status_code"] = resp.status_code
+                        inflight_result["body"] = resp.json()
+
+                bg_thread = threading.Thread(target=_run_inflight_draft, daemon=True)
+                bg_thread.start()
+                assert ctrl_verifier.started_event.wait(timeout=5.0), "In-flight draft never reached verifier"
+
                 cancel_resp = client.post(f"/api/v1/chats/{c_can}/cancel", headers=h_can)
-                assert cancel_resp.status_code == 200
+                ctrl_verifier.release_event.set()
+                bg_thread.join(timeout=10.0)
 
+                assert cancel_resp.status_code == 200, cancel_resp.text
                 snap_after_cancel = client.get(f"/api/v1/chats/{c_can}", headers=h_can).json()
+                assert snap_after_cancel["state"] == "CANCELLED"
                 assert snap_after_cancel["diagnosis"] is not None
+                assert snap_after_cancel["diagnosis"]["anomaly_type"] == "F02"
 
-                # Resuming dialogue after cancel must work without losing diagnosis context
-                resume_msg = client.post(
+                llm_before_blocked = ctrl_llm.call_count
+                toir_before_blocked = toir_spy.post_tickets_count
+
+                # Direct /messages in CANCELLED MUST be rejected with 409 and 0 new LLM/TOiR calls
+                blocked_msg = client.post(
                     f"/api/v1/chats/{c_can}/messages",
                     json={"content": "Продолжим диагностику по давлению масла."},
                     headers=h_can,
                 )
-                assert resume_msg.status_code == 200, (
-                    f"Dialogue resume after cancel failed: {resume_msg.status_code} {resume_msg.text}"
+                assert blocked_msg.status_code == 409, (
+                    f"Expected 409 on direct /messages in CANCELLED, got {blocked_msg.status_code} {blocked_msg.text}"
                 )
+                assert ctrl_llm.call_count == llm_before_blocked, (
+                    f"Direct /messages in CANCELLED must not invoke LLM "
+                    f"(before={llm_before_blocked}, after={ctrl_llm.call_count})"
+                )
+                assert toir_spy.post_tickets_count == toir_before_blocked
 
-                # Retrying draft preparation after cancel/resume should be possible
-                retry_draft = client.post(f"/api/v1/chats/{c_can}/ticket-drafts", headers=h_can)
-                assert retry_draft.status_code == 200, (
-                    f"Draft retry after cancel+resume failed: {retry_draft.status_code} {retry_draft.text}"
+                # Direct /ticket-drafts in CANCELLED MUST be rejected with 409 and 0 new LLM/TOiR calls
+                blocked_draft = client.post(f"/api/v1/chats/{c_can}/ticket-drafts", headers=h_can)
+                assert blocked_draft.status_code == 409, (
+                    f"Expected 409 on direct /ticket-drafts in CANCELLED, got {blocked_draft.status_code}"
                 )
+                assert ctrl_llm.call_count == llm_before_blocked
+                assert toir_spy.post_tickets_count == toir_before_blocked
+
+                # Authorized recovery from CANCELLED: retry_diagnose -> FETCHING_DIAGNOSIS -> DIAGNOSED_ANOMALY
+                rediag = client.post(f"/api/v1/chats/{c_can}/diagnose", headers=h_can)
+                assert rediag.status_code == 200, rediag.text
+                assert rediag.json()["state"] == "DIAGNOSED_ANOMALY"
+
+                # Continuation after retry_diagnose must succeed
+                resumed_msg = client.post(
+                    f"/api/v1/chats/{c_can}/messages",
+                    json={"content": "Какие работы по давлению масла указаны в руководстве?"},
+                    headers=h_can,
+                )
+                assert resumed_msg.status_code == 200, resumed_msg.text
+                resumed_draft = client.post(f"/api/v1/chats/{c_can}/ticket-drafts", headers=h_can)
+                assert resumed_draft.status_code == 200 and resumed_draft.json()["can_submit"] is True
 
 
 # =============================================================================
