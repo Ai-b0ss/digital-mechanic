@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from .redaction import TelemetrySanitizer
+
+_SAFE_REPORTING_METRIC_KEY_RE = re.compile(
+    r"^(?:"
+    r"(?:input|output|embedding|total)_tokens_per_check"
+    r"|embedding_tokens_per_search_query"
+    r"|index_embedding_tokens"
+    r"|token_scale_(?:low|base|high)"
+    r"|estimated_fallback_(?:input|output)_tokens"
+    r"|observed_tokens_complete"
+    r"|total_observed_tokens_exact"
+    r")$",
+    re.IGNORECASE,
+)
+_SAFE_TARIFF_ID_VALUE_RE = re.compile(r"^token_api_[a-z0-9_]+$")
 
 
 def render_human_report_markdown(
@@ -309,16 +324,40 @@ def write_fleet_csv(fleet_report: Mapping[str, Any], out_path: Path | str) -> Pa
 def write_json_artifact(data: Mapping[str, Any], out_path: Path | str) -> Path:
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if _contains_forbidden_top_keys(data):
-        sanitized: Any = TelemetrySanitizer.sanitize_metadata(data, max_str_len=2000)
-    else:
-        sanitized = data
+    sanitized = _sanitize_artifact_value(data)
     path.write_text(json.dumps(sanitized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 
-def _contains_forbidden_top_keys(data: Mapping[str, Any]) -> bool:
-    return any(
-        TelemetrySanitizer.is_secret_key(str(k)) or TelemetrySanitizer.is_forbidden_content_key(str(k))
-        for k in data
-    )
+def _sanitize_artifact_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return TelemetrySanitizer.redact_text(value)
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if TelemetrySanitizer.is_forbidden_content_key(key_str):
+                out[key_str] = (
+                    TelemetrySanitizer.REDACTED
+                    if TelemetrySanitizer.is_secret_key(key_str)
+                    else TelemetrySanitizer.STRIPPED_CONTENT
+                )
+            elif TelemetrySanitizer.is_secret_key(key_str):
+                if key_str.lower() == "tokens" and isinstance(item, Mapping):
+                    out[key_str] = _sanitize_artifact_value(item)
+                elif _SAFE_REPORTING_METRIC_KEY_RE.match(key_str) and (
+                    item is None or isinstance(item, (bool, int, float))
+                ):
+                    out[key_str] = item
+                else:
+                    out[key_str] = TelemetrySanitizer.REDACTED
+            elif key_str.lower() == "tariff_id" and isinstance(item, str) and _SAFE_TARIFF_ID_VALUE_RE.match(item):
+                out[key_str] = item
+            else:
+                out[key_str] = _sanitize_artifact_value(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_artifact_value(item) for item in value]
+    return value
