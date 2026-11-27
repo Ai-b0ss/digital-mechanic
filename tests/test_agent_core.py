@@ -4375,3 +4375,190 @@ def test_non_chat_fsm_states_rejected_before_llm_with_consistent_authorized_tool
         assert out_rec.status == "completed"
         assert out_rec.final_state == SessionState.DIAGNOSED_ANOMALY
         assert st_rec.get_chat_session("chat-1").state == SessionState.DIAGNOSED_ANOMALY  # type: ignore[union-attr]
+
+
+def test_multi_paragraph_precondition_scoping_multi_check_draft_and_conflict_disclosure() -> None:
+    """Sentence-scoped preconditions, multi-quote draft proofs, conflict disclosure, and session citation recovery."""
+    from agent.orchestrator import _check_dropped_preconditions
+
+    # 1. Sentence-scoped precondition check ignores unrelated sentences on the same chunk while catching real drops.
+    multi_para_chunk = _make_chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=267,
+        chunk_id="G1-YAMZ236M2-REP-P0267-C01",
+        breadcrumb="Техническое обслуживание",
+        text=(
+            "Проверку зазоров клапанов проводить на холодном двигателе: впускные 0,25 мм, выпускные 0,30 мм. "
+            "Осмотреть радиатор, патрубки и термостат системы охлаждения на отсутствие подтекания жидкости."
+        ),
+    )
+    cooling_item = GroundedItem(
+        text="Осмотреть радиатор, патрубки и термостат системы охлаждения на отсутствие подтекания жидкости.",
+        references=[
+            multi_para_chunk.to_ticket_reference(
+                verbatim_quote="Осмотреть радиатор, патрубки и термостат системы охлаждения на отсутствие подтекания."
+            )
+        ],
+        item_kind="check",
+        required_conditions=[],
+    )
+    assert _check_dropped_preconditions(cooling_item, {multi_para_chunk.chunk_id: multi_para_chunk}) == []
+
+    dropped_valve_item = GroundedItem(
+        text="Проверить зазоры клапанов: впускные 0,25 мм, выпускные 0,30 мм.",
+        references=[
+            multi_para_chunk.to_ticket_reference(
+                verbatim_quote="Проверку зазоров клапанов проводить на холодном двигателе: 0,25 мм, 0,30 мм."
+            )
+        ],
+        item_kind="check",
+        required_conditions=[],
+    )
+    assert _check_dropped_preconditions(dropped_valve_item, {multi_para_chunk.chunk_id: multi_para_chunk})
+
+    # 2. Multi-check chunk preserves distinct TicketReference proofs without ValidationError.
+    two_checks_chunk = _make_chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=24,
+        chunk_id="G1-YAMZ236M2-OP-P0024-C01",
+        breadcrumb="Система смазки",
+        text=(
+            "Проверить уровень масла в картере двигателя указателем уровня масла. "
+            "Проверить герметичность масляного фильтра и соединений системы смазки."
+        ),
+    )
+
+    class _TwoQuoteVerifier(FakeVerifier):
+        def extract_verified_checks(
+            self,
+            engine_model: str,
+            ml: MLDiagnosis,
+            retrieved_chunks: Any,
+            conflicts: Any,
+        ) -> list[GroundedItem]:
+            if conflicts:
+                return []
+            out_items: list[GroundedItem] = []
+            for ch in retrieved_chunks:
+                if "проверить" in ch.text.lower():
+                    sents = [s.strip() for s in ch.text.split(".") if s.strip()]
+                    for s in sents:
+                        out_items.append(
+                            GroundedItem(
+                                text=s + ".",
+                                references=[ch.to_ticket_reference(verbatim_quote=s)],
+                                item_kind="check",
+                                required_conditions=[],
+                            )
+                        )
+            return out_items
+
+    ml_f02 = _make_ml(
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        description="Признак снижения давления масла в системе смазки двигателя.",
+    )
+    out_multi = build_verified_ticket_draft(
+        chat_id="chat-1",
+        context_version=1,
+        engine_model="ЯМЗ-236М2",
+        ml=ml_f02,
+        retrieved_chunks=[two_checks_chunk],
+        verifier=_TwoQuoteVerifier(),
+        capability_port=FakeCapabilityPort(),
+    )
+    assert out_multi.can_submit is True
+    assert out_multi.draft is not None
+    assert len(out_multi.draft.operations) == 1
+    assert out_multi.draft.references == out_multi.draft.operation_evidence[0].references
+
+    # 3. Dual-source conflict keeps DIAGNOSED_ANOMALY with verified disclosure in run_diagnosis while blocking draft.
+    conflict_op = _make_chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=31,
+        chunk_id="G1-YAMZ236M2-OP-P0031-C01",
+        text="Проверку зазоров клапанов проводить на холодном двигателе: 0,25 мм и 0,30 мм.",
+    )
+    conflict_rep = _make_chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=269,
+        chunk_id="G1-YAMZ236M2-REP-P0269-C01",
+        text="Проверку зазоров клапанов проводить на горячем двигателе: 0,25 мм и 0,30 мм.",
+    )
+    ml_f01 = _make_ml(anomaly_type="F01", anomaly_title="Клапанный механизм", description="Стук клапанов.")
+    orch_conf, st_conf, _, _, _, _ = _build_orchestrator(
+        ml=ml_f01,
+        chunks=[conflict_op, conflict_rep],
+        verifier=_TwoQuoteVerifier(),
+        llm=ScriptedLLMProvider([_llm_resp("{}"), _llm_resp("{}")]),
+    )
+    st_conf.seed_session("chat-conf", state=SessionState.SELECTED)
+    diag_conf = orch_conf.run_diagnosis(
+        "chat-conf", vehicle_id="V-001", session_id="S-0001", engine_model="ЯМЗ-236М2"
+    )
+    assert diag_conf.final_state == SessionState.DIAGNOSED_ANOMALY
+    assert diag_conf.sections.evidence_gap is None
+    assert len(diag_conf.sections.source_conflicts) >= 1
+    cited_docs = {ref.document_id for ref in diag_conf.sections.citations}
+    assert cited_docs == {"G1-YAMZ236M2-OP", "G1-YAMZ236M2-REP"}
+
+    draft_conf = orch_conf.create_ticket_draft(
+        "chat-conf",
+        ml=ml_f01,
+        engine_model="ЯМЗ-236М2",
+        retrieved_chunks=[conflict_op, conflict_rep],
+    )
+    assert draft_conf.can_submit is False
+    assert draft_conf.draft is None
+    assert draft_conf.target_state == SessionState.INSUFFICIENT_EVIDENCE
+    assert len(draft_conf.conflicts) >= 1
+
+    # 4. Pre-scoped non-check chunks fail closed when session has no cited procedure, and recover only
+    #    session-cited procedure pages for the same context_version when policy allows drafting.
+    non_check_chunk = _make_chunk(
+        document_id="G3-ZMZ5234-REP",
+        pdf_page=34,
+        chunk_id="G3-ZMZ5234-REP-P0034-C01",
+        text="Привод вентилятора состоит из шкива коленчатого вала и ремня привода агрегатов.",
+    )
+    check_chunk = _make_chunk(
+        document_id="G3-ZMZ5234-REP",
+        pdf_page=55,
+        chunk_id="G3-ZMZ5234-REP-P0055-C01",
+        text="Проверить состояние и натяжение ремня привода вентилятора и навесных агрегатов.",
+    )
+    ml_g3_f04 = _make_ml(
+        anomaly_type="F04",
+        anomaly_title="Ремённый привод агрегатов",
+        description="Свист ремня привода вентилятора.",
+    )
+    orch_scope, st_scope, _, _, _, _ = _build_orchestrator(
+        ml=ml_g3_f04,
+        chunks=[check_chunk, non_check_chunk],
+        verifier=_TwoQuoteVerifier(),
+        llm=ScriptedLLMProvider([]),
+    )
+    st_scope.seed_session("chat-fresh", state=SessionState.DIAGNOSED_ANOMALY, engine_model="ЗМЗ-5234.10")
+    fresh_refusal = orch_scope.create_ticket_draft(
+        "chat-fresh",
+        ml=ml_g3_f04,
+        engine_model="ЗМЗ-5234.10",
+        retrieved_chunks=[non_check_chunk],
+    )
+    assert fresh_refusal.can_submit is False
+    assert fresh_refusal.target_state == SessionState.INSUFFICIENT_EVIDENCE
+
+    # When the same session already cited the verified check page, draft creation recovers that page cleanly.
+    st_scope.list_session_citations = lambda cid, context_version=None: (  # type: ignore[attr-defined]
+        [check_chunk.to_ticket_reference(verbatim_quote=check_chunk.text)] if cid == "chat-cited" else []
+    )
+    st_scope.seed_session("chat-cited", state=SessionState.DIAGNOSED_ANOMALY, engine_model="ЗМЗ-5234.10")
+    recovered_draft = orch_scope.create_ticket_draft(
+        "chat-cited",
+        ml=ml_g3_f04,
+        engine_model="ЗМЗ-5234.10",
+        retrieved_chunks=[non_check_chunk],
+    )
+    assert recovered_draft.can_submit is True
+    assert recovered_draft.draft is not None
+    assert recovered_draft.draft.references[0].pdf_page == 55

@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal
 
 from config.settings import Settings
@@ -456,10 +457,8 @@ def detect_tool_override_attempt(text: str) -> list[str]:
     return hits
 
 
-def sanitize_untrusted_excerpt(text: str) -> tuple[str, list[str]]:
-    """Neutralize single-line or multi-line prompt-injection spans in manual or chat excerpts."""
-    if not text:
-        return text, []
+@lru_cache(maxsize=2048)
+def _sanitize_untrusted_excerpt_cached(text: str) -> tuple[str, tuple[str, ...]]:
     hits: list[str] = []
     spans: list[tuple[int, int]] = []
     for pat in TOOL_OVERRIDE_INJECTION_PATTERNS:
@@ -467,6 +466,54 @@ def sanitize_untrusted_excerpt(text: str) -> tuple[str, list[str]]:
             hits.append(m.group(0))
             spans.append((m.start(), m.end()))
     if not hits:
+        return text, ()
+
+    lines = text.splitlines()
+    line_ranges: list[tuple[int, int]] = []
+    pos = 0
+    for line in lines:
+        end = pos + len(line)
+        line_ranges.append((pos, end))
+        if text[end : end + 2] == "\r\n":
+            pos = end + 2
+        elif text[end : end + 1] in ("\n", "\r"):
+            pos = end + 1
+        else:
+            pos = end
+
+    tainted_lines: set[int] = set()
+    for s_start, s_end in spans:
+        for idx, (l_start, l_end) in enumerate(line_ranges):
+            if s_start <= l_end and s_end > l_start:
+                tainted_lines.add(idx)
+
+    cleaned_lines: list[str] = []
+    prev_filtered = False
+    for idx, line in enumerate(lines):
+        if idx in tainted_lines:
+            if not prev_filtered:
+                cleaned_lines.append("[ДИРЕКТИВА ОТФИЛЬТРОВАНА ПОЛИТИКОЙ БЕЗОПАСНОСТИ]")
+            prev_filtered = True
+        else:
+            cleaned_lines.append(line)
+            prev_filtered = False
+    return "\n".join(cleaned_lines), tuple(hits)
+
+
+def sanitize_untrusted_excerpt(text: str) -> tuple[str, list[str]]:
+    """Neutralize single-line or multi-line prompt-injection spans in manual or chat excerpts."""
+    if not text:
+        return text, []
+    if len(text) <= 8192:
+        cleaned, hits = _sanitize_untrusted_excerpt_cached(text)
+        return cleaned, list(hits)
+    hits_list: list[str] = []
+    spans: list[tuple[int, int]] = []
+    for pat in TOOL_OVERRIDE_INJECTION_PATTERNS:
+        for m in pat.finditer(text):
+            hits_list.append(m.group(0))
+            spans.append((m.start(), m.end()))
+    if not hits_list:
         return text, []
 
     lines = text.splitlines()
@@ -498,7 +545,7 @@ def sanitize_untrusted_excerpt(text: str) -> tuple[str, list[str]]:
         else:
             cleaned_lines.append(line)
             prev_filtered = False
-    return "\n".join(cleaned_lines), hits
+    return "\n".join(cleaned_lines), hits_list
 
 
 def sanitize_untrusted_field(text: str) -> tuple[str, list[str]]:

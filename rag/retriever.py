@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -73,6 +74,177 @@ _QUERY_INTENT_NOISE_STEMS: frozenset[str] = frozenset(
         "норм",
     }
 )
+
+_FAULT_SUBSYSTEM_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "F01": ("клапан", "зазор", "коромысл", "толкател", "штанга", "распредвал", "грм", "гбц"),
+    "F02": ("масл", "смазк", "давлен", "насос", "редукцион", "фильтр", "поддон", "вкладыш"),
+    "F03": (
+        "перегрев",
+        "охлажд",
+        "жидкост",
+        "тосол",
+        "антифриз",
+        "термостат",
+        "радиатор",
+        "вентилятор",
+        "прокладк",
+        "гбц",
+    ),
+    "F04": ("ремен", "ремн", "шкив", "натяжител", "ролик", "привод", "натяжен"),
+    "F05": ("генератор", "подшипник", "шкив", "ремен", "зарядк", "напряжен"),
+    "F06": ("сцеплен", "маховик", "выжимн", "корзин", "диск"),
+    "F07": ("коробк", "передач", "кпп", "синхронизатор", "шестерн"),
+    "F08": ("дизел", "топливоподач", "топливн", "тнвд", "форсунк", "распылител", "плунжер"),
+    "F09": ("турбокомпрес", "турбин", "наддув", "интеркулер", "охладител", "крыльчатк"),
+    "F10": ("компрессор", "пневмотормоз", "тормоз", "гур", "гидроусилител", "рулев"),
+    "F11": ("рециркуляц", "egr", "егр", "срог", "отработавш", "клапан", "охладител"),
+    "F12": ("зажиган", "свеч", "катушк", "модул", "искр", "провод", "пропуск"),
+    "F13": ("бензин", "топливн", "рамп", "форсунк", "инжектор", "бензонасос", "карбюратор"),
+    "F14": ("цеп", "грм", "гидронатяжител", "натяжител", "башмак", "успокоител", "звездочк"),
+}
+
+_AMBIGUOUS_SUBSYSTEM_STEMS: frozenset[str] = frozenset(
+    {
+        "давлен",
+        "клапан",
+        "насос",
+        "фильтр",
+        "подшипник",
+        "привод",
+        "шкив",
+        "датчик",
+        "трубк",
+        "патрубк",
+        "прокладк",
+        "вал",
+        "диск",
+        "жидкост",
+        "охладител",
+        "натяжител",
+        "гбц",
+        "грм",
+    }
+)
+
+_UNIT_STOP_STEMS: frozenset[str] = _ENGINE_NOISE_STEMS | _QUERY_INTENT_NOISE_STEMS | frozenset(
+    {
+        "шум",
+        "стук",
+        "вибр",
+        "помех",
+        "сигнал",
+        "отклонен",
+        "дефект",
+        "работ",
+        "признак",
+        "узел",
+        "механизм",
+        "систем",
+        "запис",
+        "модел",
+        "аномал",
+        "высок",
+        "низк",
+        "повышен",
+        "требу",
+        "рекоменд",
+        "страниц",
+        "обслуживан",
+        "осмотр",
+        "при",
+        "посл",
+        "одн",
+    }
+)
+
+_TOC_BREADCRUMB_RE = re.compile(
+    r"(?:содержани\w*|оглавлени\w*|перечень\s+рисунк\w*|алфавитн\w+\s+указател\w*|table\s+of\s+contents)",
+    re.IGNORECASE,
+)
+_TOC_DOTTED_LINE_RE = re.compile(r"(?:\.{4,}|…{2,})\s*\d+\b")
+_TOC_NUMBERED_LINE_RE = re.compile(r"(?m)^\s*\d+(?:\.\d+)*\s+[^\n]{3,90}\s+\d{1,4}\s*$")
+_CHECK_SENTENCE_RE = re.compile(
+    r"(?:\b(?:провер(?:ить|ять|ьте|яйте)|проконтролир(?:овать|уйте)|контролир(?:овать|уйте)|"
+    r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|оцен(?:ить|ивать|ите|ивайте)|"
+    r"измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
+    r"убед(?:иться|итесь)|прослуш(?:ать|ивать|айте))\b|"
+    r"\b(?:проверк[уаи]|осмотр|контрол[ья]|замер\w*|измерени[ея]|дефектовк[уаи])\b.{0,80}"
+    r"\b(?:проводить|провести|выполнять|выполнить|производить|произвести|осуществлять|осуществить)\b|"
+    r"\b(?:проводить|провести|выполнять|выполнить|производить|произвести|осуществлять|осуществить)\s+"
+    r"(?:[а-яё]{2,}\s+){0,2}(?:проверк\w*|осмотр\w*|контрол\w*|замер\w*|измерени\w*|дефектовк\w*)\b)",
+    re.IGNORECASE,
+)
+_REPAIR_DISALLOW_RE = re.compile(
+    r"\b(?:заменить|заменять|поменять|ремонтировать|разобрать|разбирать|демонтировать|"
+    r"снять|снимать|отвернуть|выкрутить|отсоединить|вынуть|извлечь|расточить|шлифовать|"
+    r"притереть|заварить|установить|затянуть|затягивать|довернуть|отрегулировать|"
+    r"подрегулировать|долить|слить|промыть|очистить|продуть|закрепить|устранить)\b",
+    re.IGNORECASE,
+)
+_TRAILING_REPAIR_RE = re.compile(
+    r"(?:,\s*|\s+)и(?:\s*,\s*при\s+необходимости\s*,?)?\s+"
+    r"(?:отрегулировать|подрегулировать|заменить|установить|снять|промыть|затянуть|очистить|довернуть|устранить)\b.*$",
+    re.IGNORECASE,
+)
+_CAUSE_START_RE = re.compile(
+    r"^(?:загрязнение|износ|неисправн\w*|отсутств\w*|разжижение|повышенн\w*|пониженн\w*|"
+    r"нарушен\w*|ослаблен\w*|утечк\w*|подтекани\w*|заедани\w*|засорени\w*|перекос|"
+    r"чрезмерн\w*|недостаточн\w*|поломк\w*|разрушени\w*|обрыв|выход\s+из\s+строя|стук\s+подшипник)\b",
+    re.IGNORECASE,
+)
+_SENT_ABBREV_RE = re.compile(r"\b(рис|стр|табл|п|т\.е|т\.д|т\.п|см)\.", re.IGNORECASE)
+_MULTI_STAGE_RE = re.compile(
+    r"\b1\s*(?:[-–]\s*й\s+)?при[её]м\b.*\b2\s*(?:[-–]\s*й\s+)?при[её]м\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_toc_chunk_fast(chunk: EvidenceChunk) -> bool:
+    if _TOC_BREADCRUMB_RE.search(chunk.breadcrumb or ""):
+        return True
+    text = (chunk.text or "").strip()
+    if not text:
+        return True
+    dotted = len(_TOC_DOTTED_LINE_RE.findall(text))
+    if dotted >= 3:
+        return True
+    first_line = text.splitlines()[0].strip()
+    if _TOC_BREADCRUMB_RE.match(first_line) and (dotted >= 1 or len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 3):
+        return True
+    return len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 5 and "|" not in text
+
+
+def _extract_inspection_sentence_stems(chunk: EvidenceChunk) -> set[str]:
+    """Collect normalized stems from non-table executable inspection sentences in chunk."""
+    if _is_toc_chunk_fast(chunk) or _MULTI_STAGE_RE.search(chunk.text):
+        return set()
+    prose = "\n".join(ln for ln in chunk.text.splitlines() if "|" not in ln).strip()
+    if not prose:
+        return set()
+    protected = _SENT_ABBREV_RE.sub(r"\1<DOT>", prose)
+    parts = re.split(r"(?<!\d)[.!?](?!\d)\s+|\n+", protected)
+    stems: set[str] = set()
+    for raw in parts:
+        sent = re.sub(r"\s+", " ", raw.replace("<DOT>", ".")).strip()
+        if len(sent) < 16 or len(sent) > 420 or sent.endswith(":"):
+            continue
+        if not _CHECK_SENTENCE_RE.search(sent):
+            continue
+        if _CAUSE_START_RE.match(normalize_for_matching(sent)):
+            continue
+        work = sent
+        if _REPAIR_DISALLOW_RE.search(work):
+            trimmed = _TRAILING_REPAIR_RE.sub("", work).strip(" ,;.")
+            if (
+                trimmed != work
+                and _CHECK_SENTENCE_RE.search(trimmed)
+                and not _REPAIR_DISALLOW_RE.search(trimmed)
+            ):
+                work = trimmed
+            else:
+                continue
+        stems.update(tokenize_and_stem(work, strip_f_codes=True))
+    return stems
 
 
 def _build_concept_groups(query_text: str) -> list[set[str]]:
@@ -170,6 +342,8 @@ class BM25ManualRetriever(RetrieverPort):
         self._chunk_tf: dict[str, Counter[str]] = {}
         self._chunk_stems: dict[str, set[str]] = {}
         self._chunk_len: dict[str, int] = {}
+        self._chunk_is_toc: dict[str, bool] = {}
+        self._chunk_check_stems: dict[str, set[str]] = {}
         self._df_by_group: dict[EngineGroup, Counter[str]] = {
             "G1": Counter(),
             "G2": Counter(),
@@ -187,6 +361,8 @@ class BM25ManualRetriever(RetrieverPort):
             tf = Counter(stems)
             self._chunk_tf[chunk.chunk_id] = tf
             self._chunk_stems[chunk.chunk_id] = set(tf.keys())
+            self._chunk_is_toc[chunk.chunk_id] = _is_toc_chunk_fast(chunk)
+            self._chunk_check_stems[chunk.chunk_id] = _extract_inspection_sentence_stems(chunk)
             doc_len = max(1, len(stems))
             self._chunk_len[chunk.chunk_id] = doc_len
             grp = chunk.engine_group
@@ -296,6 +472,71 @@ class BM25ManualRetriever(RetrieverPort):
             for sc, _, chunk in scored[:limit]
         ]
 
+    def _score_pool_fault_aware(
+        self,
+        pool: Sequence[EvidenceChunk],
+        core_stems: Sequence[str],
+        synonym_stems: Sequence[str],
+        concept_groups: Sequence[set[str]],
+        fault_code: str,
+        engine_group: EngineGroup,
+        limit: int,
+    ) -> list[EvidenceChunk]:
+        """Score candidates for a diagnosed fault, prioritizing unit-relevant inspection procedures."""
+        fault = _FAULT_BY_CODE.get(fault_code)
+        if fault is None:
+            return self._score_pool(pool, core_stems, synonym_stems, concept_groups, engine_group, limit)
+
+        fault_q = f"{fault.title} {' '.join(_FAULT_SUBSYSTEM_KEYWORDS.get(fault_code, ()))}"
+        fault_core = [
+            st for st in tokenize_and_stem(fault_q, strip_f_codes=True) if st not in _ENGINE_NOISE_STEMS
+        ]
+        fault_syns = expand_synonyms(fault_q)
+        fault_unit_stems = {
+            st for st in (*fault_core, *fault_syns) if st not in _UNIT_STOP_STEMS and len(st) >= 3
+        }
+        specific_fault_stems = fault_unit_stems - _AMBIGUOUS_SUBSYSTEM_STEMS
+        query_topic_stems = {
+            st for st in core_stems if st not in _UNIT_STOP_STEMS and len(st) >= 3 and any(c.isalpha() for c in st)
+        }
+
+        scored: list[tuple[int, int, float, str, EvidenceChunk]] = []
+        for chunk in pool:
+            sc_orig = self._bm25_plus_score(chunk, core_stems, synonym_stems, engine_group)
+            orig_ok = self._passes_coverage(chunk, concept_groups, sc_orig)
+
+            doc_stems = self._chunk_stems.get(chunk.chunk_id, set())
+            unit_hits = len(doc_stems & fault_unit_stems)
+            specific_hits = len(doc_stems & specific_fault_stems)
+            sc_fault = (
+                self._bm25_plus_score(chunk, fault_core, fault_syns, engine_group)
+                if unit_hits >= 1 and not self._chunk_is_toc.get(chunk.chunk_id, False)
+                else 0.0
+            )
+            check_stems = self._chunk_check_stems.get(chunk.chunk_id, set())
+            check_unit_overlap = len(check_stems & fault_unit_stems) if check_stems else 0
+
+            fault_ok = (sc_fault > 0.0) and (
+                unit_hits >= 2 or (unit_hits >= 1 and check_unit_overlap >= 1 and specific_hits >= 1)
+            )
+            if not orig_ok and not fault_ok:
+                continue
+
+            combined_score = max(sc_orig if orig_ok else 0.0, 0.90 * (sc_fault if fault_ok else 0.0))
+            if orig_ok and fault_ok:
+                combined_score += 0.15 * min(sc_orig, sc_fault)
+
+            has_unit_check = 1 if check_unit_overlap >= 1 else 0
+            # Keep procedural checks that also overlap the incoming ML query terms at the top.
+            ml_overlap_tier = 1 if (not query_topic_stems or len(doc_stems & query_topic_stems) >= 2) else 0
+            scored.append((has_unit_check, ml_overlap_tier, combined_score, chunk.chunk_id, chunk))
+
+        scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        return [
+            chunk.model_copy(update={"score": round(sc, 4)})
+            for _, _, sc, _, chunk in scored[:limit]
+        ]
+
     def search(
         self,
         engine_model: str,
@@ -332,8 +573,9 @@ class BM25ManualRetriever(RetrieverPort):
         ]
         synonym_stems = expand_synonyms(stripped_query)
 
-        if not core_stems and fault_code:
-            fault = _FAULT_BY_CODE.get(fault_code.strip().upper())
+        normalized_fault = fault_code.strip().upper() if fault_code and fault_code.strip() else None
+        if not core_stems and normalized_fault:
+            fault = _FAULT_BY_CODE.get(normalized_fault)
             if fault is not None:
                 fallback_q = f"{fault.title} {fault.description}"
                 core_stems = [
@@ -356,14 +598,27 @@ class BM25ManualRetriever(RetrieverPort):
                 coverage_refusal_reason="EMPTY_QUERY_AFTER_NORMALIZATION",
             )
 
-        primary = self._score_pool(
-            eligible,
-            core_stems,
-            synonym_stems,
-            concept_groups,
-            engine_group,
-            limit=eff_top_k,
-        )
+        use_fault_aware = bool(normalized_fault and normalized_fault in _FAULT_BY_CODE)
+        if use_fault_aware:
+            assert normalized_fault is not None
+            primary = self._score_pool_fault_aware(
+                eligible,
+                core_stems,
+                synonym_stems,
+                concept_groups,
+                normalized_fault,
+                engine_group,
+                limit=eff_top_k,
+            )
+        else:
+            primary = self._score_pool(
+                eligible,
+                core_stems,
+                synonym_stems,
+                concept_groups,
+                engine_group,
+                limit=eff_top_k,
+            )
         if not primary:
             return RetrievalResult(
                 engine_model=canonical_engine,
@@ -384,14 +639,26 @@ class BM25ManualRetriever(RetrieverPort):
 
         if len(available_doc_ids) >= 2 and len(present_doc_ids) == 1:
             sibling_pool = [ch for ch in eligible if ch.document_id not in present_doc_ids]
-            sibling_hits = self._score_pool(
-                sibling_pool,
-                core_stems,
-                synonym_stems,
-                concept_groups,
-                engine_group,
-                limit=2,
-            )
+            if use_fault_aware:
+                assert normalized_fault is not None
+                sibling_hits = self._score_pool_fault_aware(
+                    sibling_pool,
+                    core_stems,
+                    synonym_stems,
+                    concept_groups,
+                    normalized_fault,
+                    engine_group,
+                    limit=2,
+                )
+            else:
+                sibling_hits = self._score_pool(
+                    sibling_pool,
+                    core_stems,
+                    synonym_stems,
+                    concept_groups,
+                    engine_group,
+                    limit=2,
+                )
             if sibling_hits:
                 sibling_diversity_applied = True
                 if eff_top_k == 1:
