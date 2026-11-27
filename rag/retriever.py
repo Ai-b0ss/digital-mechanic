@@ -60,6 +60,21 @@ _ENGINE_NOISE_STEMS: frozenset[str] = frozenset(
 )
 
 
+_QUERY_INTENT_NOISE_STEMS: frozenset[str] = frozenset(
+    {
+        "проверк",
+        "провер",
+        "контрол",
+        "диагностик",
+        "неисправн",
+        "состоян",
+        "регулировк",
+        "услов",
+        "норм",
+    }
+)
+
+
 def _build_concept_groups(query_text: str) -> list[set[str]]:
     """Group stripped query domain stems with their bidirectional synonym equivalents."""
     cleaned = strip_fault_codes(query_text)
@@ -70,7 +85,8 @@ def _build_concept_groups(query_text: str) -> list[set[str]]:
         if tok not in RU_STOPWORDS and len(tok) > 1
     ]
     stems = [stem_word(tok) for tok in raw_tokens]
-    domain_stems = [st for st in stems if st not in _ENGINE_NOISE_STEMS]
+    non_engine_stems = [st for st in stems if st not in _ENGINE_NOISE_STEMS]
+    domain_stems = [st for st in non_engine_stems if st not in _QUERY_INTENT_NOISE_STEMS] or non_engine_stems
     if not domain_stems:
         return []
 

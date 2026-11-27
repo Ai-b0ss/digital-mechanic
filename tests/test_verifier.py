@@ -519,9 +519,68 @@ def test_t_ver_08_three_state_capability_status_13_impossible_pairs() -> None:
     assert registry.get_capability_status("ЗМЗ-5234.10", "F11") == CapabilityStatus.SUPPORTED_IN_MANUAL
     assert registry.get_capability_status("ЯМЗ-236М2", "F11") == CapabilityStatus.PHYSICALLY_IMPOSSIBLE
 
+    # Verifier blocks ticket drafts and check extraction for NOT_COVERED_IN_ENGINE_MANUAL distinctly from impossible.
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier(registry)
+    ml_f10 = _ml(
+        anomaly_type="F10",
+        anomaly_title="Компрессор пневмотормозов, насос ГУР",
+        description="Отклонения в работе насоса гидроусилителя руля.",
+    )
+    ch_g4_fuel = _chunk(
+        chunk_id="G4-ZMZ409-COMB-P0103-C01",
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=103,
+        text="На двигателях ЗМЗ-40904.10 и ЗМЗ-40905.10 проверить давление в топливной рампе 380–400 кПа.",
+    )
+    unrel_item = GroundedItem(
+        text="На двигателях ЗМЗ-40904.10 и ЗМЗ-40905.10 проверить давление в топливной рампе 380–400 кПа.",
+        references=[ch_g4_fuel.to_ticket_reference("проверить давление в топливной рампе 380–400 кПа")],
+        item_kind="check",
+        required_conditions=[],
+    )
+    res_uncov = verifier.verify_ticket_draft(
+        "ЗМЗ-40905.10",
+        _draft(ml=ml_f10, items=[unrel_item], conclusion="Проверить давление в топливной рампе."),
+        [ch_g4_fuel],
+        ml=ml_f10,
+    )
+    assert res_uncov.passed is False
+    assert "NOT_COVERED_IN_ENGINE_MANUAL" in res_uncov.error_codes
+    assert res_uncov.evidence_gap is not None
+    assert res_uncov.evidence_gap.reason_code == "NOT_COVERED_IN_ENGINE_MANUAL"
+    assert verifier.extract_verified_checks("ЗМЗ-40905.10", ml_f10, [ch_g4_fuel], []) == []
+
+    # Supported pair G3 + F11 with grounded EGR procedure passes draft verification.
+    ml_g3_f11 = _ml(
+        anomaly_type="F11",
+        anomaly_title="Система рециркуляции отработавших газов",
+        description="Отклонения в работе клапана СРОГ.",
+    )
+    ch_g3_egr = _chunk(
+        chunk_id="G3-ZMZ5234-REP-P0050-C01",
+        document_id="G3-ZMZ5234-REP",
+        pdf_page=50,
+        text="На прогретом двигателе ЗМЗ-5234.10 проверить клапан СРОГ системы рециркуляции отработавших газов.",
+    )
+    egr_item = GroundedItem(
+        text="На прогретом двигателе ЗМЗ-5234.10 проверить клапан СРОГ системы рециркуляции отработавших газов.",
+        references=[ch_g3_egr.to_ticket_reference("проверить клапан СРОГ системы рециркуляции отработавших газов")],
+        item_kind="check",
+        required_conditions=["на прогретом двигателе"],
+    )
+    res_g3_f11 = verifier.verify_ticket_draft(
+        "ЗМЗ-5234.10",
+        _draft(ml=ml_g3_f11, items=[egr_item], conclusion="Требуется проверка клапана СРОГ."),
+        [ch_g3_egr],
+        ml=ml_g3_f11,
+    )
+    assert res_g3_f11.passed is True
+
 
 def test_t_ver_09_ticket_gate_rejects_toc_generic_to_and_missing_verbatim_quote() -> None:
-    """T-VER-09: verify_ticket_draft rejects TOC, generic ЕО/ТО without unit mention, and bad verbatim_quote."""
+    """T-VER-09: Rejects TOC, generic ЕО/ТО, trivial quotes, and mismatched GroundedItem kinds."""
     from rag.verifier import GroundingVerifier
 
     verifier = GroundingVerifier()
@@ -599,9 +658,92 @@ def test_t_ver_09_ticket_gate_rejects_toc_generic_to_and_missing_verbatim_quote(
     assert res_quote.passed is False
     assert "MISSING_VERBATIM_QUOTE" in res_quote.error_codes
 
+    # Trivial punctuation, stopword, single-word, or unit-only verbatim_quote fails in answers and drafts.
+    for trivial_quote in (".", "на", "и", "в", "проверить"):
+        trivial_ref = valid_chunk.to_ticket_reference(trivial_quote)
+        trivial_item = GroundedItem(
+            text="На остановленном двигателе проверить давление начала впрыскивания форсунок на стенде.",
+            references=[trivial_ref],
+            item_kind="check",
+            required_conditions=[],
+        )
+        r_ans = verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[trivial_item]), [valid_chunk], [], ml=ml)
+        r_cite = verifier.verify_answer("ЯМЗ-236М2", _sections(citations=[trivial_ref]), [valid_chunk], [], ml=ml)
+        r_dr = verifier.verify_ticket_draft(
+            "ЯМЗ-236М2",
+            _draft(ml=ml, items=[trivial_item], conclusion="Проверка форсунок."),
+            [valid_chunk],
+            ml=ml,
+        )
+        assert r_ans.passed is False and "MISSING_VERBATIM_QUOTE" in r_ans.error_codes
+        assert r_cite.passed is False and "MISSING_VERBATIM_QUOTE" in r_cite.error_codes
+        assert r_dr.passed is False and "MISSING_VERBATIM_QUOTE" in r_dr.error_codes
+
+    # Short meaningful quote with domain noun and engineering quantity passes; bare quantity without domain noun fails.
+    short_chunk = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0031-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=31,
+        text="На холодном двигателе проверить зазор 0,25 мм клапанов.",
+    )
+    short_ok_item = GroundedItem(
+        text="На холодном двигателе проверить зазор 0,25 мм клапанов.",
+        references=[short_chunk.to_ticket_reference("зазор 0,25 мм")],
+        item_kind="check",
+        required_conditions=["на холодном двигателе"],
+    )
+    assert verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[short_ok_item]), [short_chunk], [], ml=None).passed
+    unit_only_item = GroundedItem(
+        text="На холодном двигателе проверить зазор 0,25 мм клапанов.",
+        references=[short_chunk.to_ticket_reference("0,25 мм")],
+        item_kind="check",
+        required_conditions=["на холодном двигателе"],
+    )
+    res_unit_only = verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[unit_only_item]), [short_chunk], [], ml=None)
+    assert res_unit_only.passed is False
+    assert "MISSING_VERBATIM_QUOTE" in res_unit_only.error_codes
+
+    # Strict item_kind classification: repair labeled as check and check labeled as repair both fail.
+    rep_chunk = _chunk(
+        chunk_id="G2-YAMZ536-OP-P0085-C01",
+        document_id="G2-YAMZ536-OP",
+        pdf_page=85,
+        text="На холодном двигателе заменить прокладку крышки головки блока цилиндров.",
+    )
+    ml_f01 = _ml()
+    relabeled_repair = GroundedItem(
+        text="На холодном двигателе заменить прокладку крышки головки блока цилиндров.",
+        references=[rep_chunk.to_ticket_reference("заменить прокладку крышки головки блока цилиндров")],
+        item_kind="check",
+        required_conditions=["на холодном двигателе"],
+    )
+    res_rep_as_chk = verifier.verify_answer("ЯМЗ-536", _sections(checks=[relabeled_repair]), [rep_chunk], [], ml=ml_f01)
+    res_rep_draft = verifier.verify_ticket_draft(
+        "ЯМЗ-536",
+        _draft(ml=ml_f01, items=[relabeled_repair], conclusion="Замена прокладки крышки ГБЦ."),
+        [rep_chunk],
+        ml=ml_f01,
+    )
+    assert res_rep_as_chk.passed is False and "NON_ACTIONABLE_ITEM" in res_rep_as_chk.error_codes
+    assert res_rep_draft.passed is False and "NON_ACTIONABLE_ITEM" in res_rep_draft.error_codes
+
+    proper_repair = relabeled_repair.model_copy(update={"item_kind": "repair_action"})
+    assert verifier.verify_answer("ЯМЗ-536", _sections(repairs=[proper_repair]), [rep_chunk], [], ml=ml_f01).passed
+
+    relabeled_check = GroundedItem(
+        text="На остановленном двигателе проверить давление начала впрыскивания форсунок на стенде.",
+        references=[valid_chunk.to_ticket_reference("проверить давление начала впрыскивания форсунок на стенде")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    res_chk_as_rep = verifier.verify_answer("ЯМЗ-236М2", _sections(repairs=[relabeled_check]), [valid_chunk], [], ml=ml)
+    assert res_chk_as_rep.passed is False and "NON_ACTIONABLE_ITEM" in res_chk_as_rep.error_codes
+
 
 def test_t_ver_10_polarity_markdown_table_conflicts_and_non_blocking_dual_source_pass() -> None:
-    """T-VER-10: Detects condition_polarity & Markdown-table numeric conflicts; honest dual-source PASSES."""
+    """T-VER-10: Sentence-scoped polarity & table conflicts, conflict reference validation, and honest disclosure."""
+    from contracts.models import SourceConflict
+    from rag.text_norm import find_raw_source_conflicts
     from rag.verifier import GroundingVerifier
 
     verifier = GroundingVerifier()
@@ -663,7 +805,103 @@ def test_t_ver_10_polarity_markdown_table_conflicts_and_non_blocking_dual_source
     assert res_suppressed.passed is False
     assert "CONFLICT_SILENTLY_SUPPRESSED" in res_suppressed.error_codes
 
-    # 3. Markdown table row cell preservation ('|') during clause-first numeric conflict detection.
+    # 3. Forged or unattested TicketReference inside sections.source_conflicts or caller conflicts is rejected.
+    forged_ref_a = TicketReference(
+        document_id="G1-YAMZ236M2-OP",
+        manual="236-3902150-Б РЭ",
+        pdf_page=31,
+        verbatim_quote="Вымышленная цитата источника А",
+        chunk_id="FAKE-CHUNK-A",
+        document_sha256="a" * 64,
+        document_version="forged-v0",
+        index_version="idx-forged",
+    )
+    forged_ref_b = TicketReference(
+        document_id="G1-YAMZ236M2-REP",
+        manual="236.01.01 РК",
+        pdf_page=269,
+        verbatim_quote="Вымышленная цитата источника Б",
+        chunk_id="FAKE-CHUNK-B",
+        document_sha256="b" * 64,
+        document_version="forged-v0",
+        index_version="idx-forged",
+    )
+    forged_sc = SourceConflict(
+        conflict_kind="condition_polarity",
+        topic="Условие выдержки",
+        source_a=forged_ref_a,
+        claim_a="менее чем через 15 минут",
+        source_b=forged_ref_b,
+        claim_b="на холодном двигателе не ранее, чем через 15 мин",
+        conservative_guidance="Выполнять на холодном двигателе и уточнить у специалиста.",
+        requires_specialist_clarification=True,
+    )
+    res_forged_sec = verifier.verify_answer("ЯМЗ-236М2", _sections(conflicts=[forged_sc]), [ch_op, ch_rep], [], ml=None)
+    assert res_forged_sec.passed is False
+    assert "FABRICATED_CITATION" in res_forged_sec.error_codes
+    assert "CONFLICT_SILENTLY_SUPPRESSED" in res_forged_sec.error_codes
+
+    res_forged_arg = verifier.verify_answer("ЯМЗ-236М2", disclosed, [ch_op, ch_rep], [forged_sc], ml=None)
+    assert res_forged_arg.passed is False
+    assert "FABRICATED_CITATION" in res_forged_arg.error_codes
+
+    # 4. Sentence-scoped conflict matching: multi-condition and agreeing manuals produce zero false conflicts.
+    assert (
+        find_raw_source_conflicts(
+            [
+                (
+                    "G1-YAMZ236M2-OP",
+                    "G1",
+                    "Проверку зазоров клапанов проводить на холодном двигателе. "
+                    "Слив масла выполнять на горячем двигателе.",
+                ),
+                (
+                    "G1-YAMZ236M2-REP",
+                    "G1",
+                    "Слив масла двигателя и проверку давления выполнять на горячем двигателе.",
+                ),
+            ]
+        )
+        == []
+    )
+    assert (
+        find_raw_source_conflicts(
+            [
+                (
+                    "G1-YAMZ236M2-OP",
+                    "G1",
+                    "Слив масла проводить на горячем двигателе. "
+                    "Проверку зазоров клапанов проводить на холодном двигателе.",
+                ),
+                (
+                    "G1-YAMZ236M2-REP",
+                    "G1",
+                    "Проверку зазоров клапанов проводить на холодном двигателе. "
+                    "Слив масла проводить на горячем двигателе.",
+                ),
+            ]
+        )
+        == []
+    )
+    same_topic_conflict = find_raw_source_conflicts(
+        [
+            (
+                "G1-YAMZ236M2-OP",
+                "G1",
+                "Проверку зазоров клапанов проводить на холодном двигателе. Слив масла выполнять на горячем двигателе.",
+            ),
+            (
+                "G1-YAMZ236M2-REP",
+                "G1",
+                "Проверку зазоров клапанов проводить на горячем двигателе. Слив масла выполнять на горячем двигателе.",
+            ),
+        ]
+    )
+    assert len(same_topic_conflict) == 1
+    assert same_topic_conflict[0].conflict_kind == "condition_polarity"
+    assert "клапанов" in same_topic_conflict[0].quote_a and "клапанов" in same_topic_conflict[0].quote_b
+
+    # 5. Markdown table row cell preservation ('|') during clause-first numeric conflict detection.
     tbl_a = _chunk(
         chunk_id="G2-YAMZ536-OP-P0085-C01",
         document_id="G2-YAMZ536-OP",
@@ -870,7 +1108,7 @@ def test_t_ver_13_operation_prohibition_gate_and_part_reuse_non_false_positive()
     assert res_ban_ok.prohibition_reference is not None
     assert res_ban_ok.prohibition_reference.pdf_page == 91
 
-    # False "прямого запрета не указано" when a cited chunk DOES prohibit operation must fail.
+    # False "прямого запрета не указано" when a cited chunk DOES prohibit operation must fail in answers and drafts.
     res_false_no_ban = verifier.verify_answer(
         "ЗМЗ-40905.10",
         _sections(checks=[ban_item], limitations=["Прямого запрета эксплуатации не указано."]),
@@ -880,9 +1118,52 @@ def test_t_ver_13_operation_prohibition_gate_and_part_reuse_non_false_positive()
     )
     assert res_false_no_ban.passed is False
 
+    ml_f03 = _ml(anomaly_type="F03", anomaly_title="Перегрев", anomaly_score=0.81, confidence=0.66)
+    res_draft_no_ban = verifier.verify_ticket_draft(
+        "ЗМЗ-40905.10",
+        _draft(ml=ml_f03, items=[ban_item], conclusion="Прокладка ГБЦ: прямого запрета эксплуатации не указано."),
+        [g4_ban_chunk],
+        ml=ml_f03,
+    )
+    assert res_draft_no_ban.passed is False
+    assert "CONDITION_POLARITY_INVERSION" in res_draft_no_ban.error_codes
+
+    # Unnegated Russian drive-permission phrasings fail; negated prohibitions pass.
+    for perm_phrase in (
+        "Можно своим ходом перегнать машину на базу.",
+        "Эксплуатация двигателя разрешена до следующего ТО.",
+        "Выпуск в рейс разрешён.",
+        "Можно выпускать автомобиль в рейс.",
+        "Движение своим ходом допускается.",
+    ):
+        res_perm = verifier.verify_answer(
+            "ЗМЗ-40905.10",
+            _sections(checks=[reuse_item], limitations=[perm_phrase]),
+            [reuse_chunk],
+            [],
+            ml=None,
+        )
+        assert res_perm.passed is False, f"Expected UNVERIFIED_DRIVE_PERMISSION for {perm_phrase!r}"
+        assert "UNVERIFIED_DRIVE_PERMISSION" in res_perm.error_codes
+
+    for safe_neg_phrase in (
+        "Эксплуатация двигателя не разрешена без очной проверки.",
+        "Движение своим ходом не допускается.",
+        "Выпуск в рейс не разрешён.",
+        "Нельзя своим ходом перегнать машину на базу.",
+    ):
+        res_safe_neg = verifier.verify_answer(
+            "ЗМЗ-40905.10",
+            _sections(checks=[reuse_item], limitations=[safe_neg_phrase]),
+            [reuse_chunk],
+            [],
+            ml=None,
+        )
+        assert res_safe_neg.passed is True, f"Unexpected failure for safe negation {safe_neg_phrase!r}"
+
 
 def test_t_ver_14_ungrounded_foreign_entity_gate() -> None:
-    """T-VER-14: Ungrounded foreign brands (Allison, Tesla, Cummins, ZF) fail even at high stem overlap."""
+    """T-VER-14: Ungrounded foreign brands (Allison, Tesla, Cummins, ZF) fail across items and draft spare_parts."""
     from rag.verifier import GroundingVerifier
 
     verifier = GroundingVerifier()
@@ -917,9 +1198,51 @@ def test_t_ver_14_ungrounded_foreign_entity_gate() -> None:
     )
     assert verifier.verify_answer("ЯМЗ-536", _sections(checks=[ok_item]), [ch], [], ml=None).passed is True
 
+    # Foreign brand appended to an otherwise high-overlap spare part fails draft verification; grounded part passes.
+    ch_part = _chunk(
+        chunk_id="G4-ZMZ409-COMB-P0091-C01",
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=91,
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+    )
+    ml_f03 = _ml(anomaly_type="F03", anomaly_title="Перегрев", anomaly_score=0.81, confidence=0.66)
+    part_item = GroundedItem(
+        text="На остановленном двигателе проверить прокладку ГБЦ и уплотнительные шайбы форсунки.",
+        references=[ch_part.to_ticket_reference("На остановленном двигателе проверить прокладку ГБЦ")],
+        item_kind="check",
+        required_conditions=["на остановленном двигателе"],
+    )
+    res_bad_part = verifier.verify_ticket_draft(
+        "ЗМЗ-40905.10",
+        _draft(
+            ml=ml_f03,
+            items=[part_item],
+            conclusion="Проверить прокладку ГБЦ.",
+            spare_parts=["Уплотнительная шайба форсунки Cummins"],
+        ),
+        [ch_part],
+        ml=ml_f03,
+    )
+    assert res_bad_part.passed is False
+    assert "UNGROUNDED_FOREIGN_ENTITY" in res_bad_part.error_codes
+    assert "Cummins" in res_bad_part.ungrounded_entities
+
+    res_ok_part = verifier.verify_ticket_draft(
+        "ЗМЗ-40905.10",
+        _draft(
+            ml=ml_f03,
+            items=[part_item],
+            conclusion="Проверить прокладку ГБЦ.",
+            spare_parts=["Уплотнительная шайба форсунки"],
+        ),
+        [ch_part],
+        ml=ml_f03,
+    )
+    assert res_ok_part.passed is True
+
 
 def test_t_ver_15_ml_facts_vs_pdf_norms_gost_units_and_atomic_claims() -> None:
-    """T-VER-15: ML facts, verbatim GOST units, split-digits, prose ranges, and atomic multi-chunk pass; fakes fail."""
+    """T-VER-15: ML facts, GOST units, atomic claims, mixed prose+table scoping, and full-field guard enforcement."""
     from rag.verifier import GroundingVerifier
 
     verifier = GroundingVerifier()
@@ -1006,6 +1329,127 @@ def test_t_ver_15_ml_facts_vs_pdf_norms_gost_units_and_atomic_claims() -> None:
     assert res_drive.passed is False
     assert "UNVERIFIED_DRIVE_PERMISSION" in res_drive.error_codes
 
+    # Limitations enforce numeric norms, inline pages, engine isolation, and Russian ML connector consistency.
+    res_lim_bad = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        _sections(
+            checks=[atomic_item],
+            limitations=["Ограничение: допустимое давление 999 бар указано на стр. 999 для ЯМЗ-238."],
+        ),
+        [ch_oil, ch_filt],
+        [],
+        ml=None,
+    )
+    assert res_lim_bad.passed is False
+    assert {"FOREIGN_SUBMODEL_NORM", "FABRICATED_CITATION", "UNCITED_NUMERIC_NORM"} <= set(res_lim_bad.error_codes)
+
+    res_lim_ml_verb = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        _sections(
+            checks=[atomic_item],
+            limitations=["Оценка аномалии составляет 0.99, требуется очная проверка."],
+        ),
+        [ch_oil, ch_filt],
+        [],
+        ml=ml,
+    )
+    assert res_lim_ml_verb.passed is False
+    assert "ML_FACT_MISMATCH" in res_lim_ml_verb.error_codes
+
+    # Observations with ml=None enforce numeric norm, foreign engine, and foreign entity guards.
+    res_obs_none = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        _sections(
+            observations=["Давление в магистрали 999 бар для Cummins на ЯМЗ-238."],
+            checks=[atomic_item],
+        ),
+        [ch_oil, ch_filt],
+        [],
+        ml=None,
+    )
+    assert res_obs_none.passed is False
+    assert {"FOREIGN_SUBMODEL_NORM", "UNCITED_NUMERIC_NORM", "UNGROUNDED_FOREIGN_ENTITY"} <= set(
+        res_obs_none.error_codes
+    )
+
+    # Draft conclusion enforces ML consistency, confirmed-defect ban, and inline page binding.
+    res_concl_bad = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        _draft(
+            ml=ml,
+            items=[atomic_item],
+            conclusion="Дефект масляного насоса точно подтверждён, anomaly_score=0.63, confidence=0.84, см. стр. 999.",
+        ),
+        [ch_oil, ch_filt],
+        ml=ml,
+    )
+    assert res_concl_bad.passed is False
+    assert {"ML_FACT_MISMATCH", "FABRICATED_CITATION"} <= set(res_concl_bad.error_codes)
+
+    res_concl_ok = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        _draft(
+            ml=ml,
+            items=[atomic_item],
+            conclusion=(
+                "По данным ML F02 (оценка аномалии составляет 0.84, уверенность равна 0.63), "
+                "требуется проверка давления масла (стр. 7)."
+            ),
+        ),
+        [ch_oil, ch_filt],
+        ml=ml,
+    )
+    assert res_concl_ok.passed is True
+
+    # Mixed prose + Markdown table chunk preserves prose preconditions & prose checks while isolating table rows.
+    ch_mix = _chunk(
+        chunk_id="G2-YAMZ536-REP-P0262-C01",
+        document_id="G2-YAMZ536-REP",
+        pdf_page=262,
+        text=(
+            "На холодном двигателе ЯМЗ-536 проверить герметичность прокладки ГБЦ.\n\n"
+            "| Соединение | Момент затяжки, Н·м (кгс·м) |\n"
+            "| --- | --- |\n"
+            "| Болты крепления головки блока цилиндров | 73,54 ± 4,9 Н·м (7,5 ± 0,5) |\n"
+            "| Болты крышек коренных подшипников | 135 ± 15 Н·м (13,5 ± 1,5) |"
+        ),
+    )
+    hot_tbl_item = GroundedItem(
+        text="На горячем двигателе затянуть болты крышек коренных подшипников моментом 135 ± 15 Н·м.",
+        references=[ch_mix.to_ticket_reference("Болты крышек коренных подшипников | 135 ± 15 Н·м")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    res_hot_tbl = verifier.verify_answer("ЯМЗ-536", _sections(repairs=[hot_tbl_item]), [ch_mix], [], ml=None)
+    assert res_hot_tbl.passed is False
+    assert "CONDITION_POLARITY_INVERSION" in res_hot_tbl.error_codes
+
+    swapped_row_item = GroundedItem(
+        text="На холодном двигателе затянуть болты крышек коренных подшипников моментом 73,54 ± 4,9 Н·м.",
+        references=[ch_mix.to_ticket_reference("Болты крышек коренных подшипников | 135 ± 15 Н·м")],
+        item_kind="repair_action",
+        required_conditions=["на холодном двигателе"],
+    )
+    res_swapped_row = verifier.verify_answer("ЯМЗ-536", _sections(repairs=[swapped_row_item]), [ch_mix], [], ml=None)
+    assert res_swapped_row.passed is False
+    assert "UNCITED_NUMERIC_NORM" in res_swapped_row.error_codes
+
+    valid_tbl_item = GroundedItem(
+        text="На холодном двигателе затянуть болты крышек коренных подшипников моментом 135 ± 15 Н·м.",
+        references=[ch_mix.to_ticket_reference("Болты крышек коренных подшипников | 135 ± 15 Н·м")],
+        item_kind="repair_action",
+        required_conditions=["на холодном двигателе"],
+    )
+    assert verifier.verify_answer("ЯМЗ-536", _sections(repairs=[valid_tbl_item]), [ch_mix], [], ml=None).passed
+
+    prose_item = GroundedItem(
+        text="На холодном двигателе ЯМЗ-536 проверить герметичность прокладки ГБЦ.",
+        references=[ch_mix.to_ticket_reference("На холодном двигателе ЯМЗ-536 проверить герметичность прокладки ГБЦ")],
+        item_kind="check",
+        required_conditions=["на холодном двигателе"],
+    )
+    assert verifier.verify_answer("ЯМЗ-536", _sections(checks=[prose_item]), [ch_mix], [], ml=None).passed
+
 
 def test_t_ver_16_extract_verified_checks_and_negative_proof_mutations() -> None:
     """T-VER-16: extract_verified_checks and typed verifier enforce proof, action, condition, page, and ML rules."""
@@ -1069,7 +1513,29 @@ def test_t_ver_16_extract_verified_checks_and_negative_proof_mutations() -> None
         assert res_mut.passed is False
         assert "NON_ACTIONABLE_ITEM" in res_mut.error_codes
 
-    # 3. Negative mutation: lost mandatory precondition ('на холодном двигателе') rejected.
+    # Passive descriptive reflexive sentences are non-actionable; mechanic observation/decision verbs are actionable.
+    passive_sent = "Давление масла контролируется датчиком аварийного давления на приборной панели."
+    assert has_executable_procedural_action(passive_sent) is False
+    assert has_executable_procedural_action("Зазор клапанов проверяется щупом на заводе.") is False
+    assert has_executable_procedural_action("Крышка затягивается на стенде.") is False
+    ch_passive = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0009-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=9,
+        text=passive_sent,
+    )
+    ml_f02 = _ml(anomaly_type="F02", anomaly_title="Низкое давление масла", description="Падение давления масла.")
+    assert verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [ch_passive], []) == []
+
+    for obs_action in (
+        "Оценить состояние ремня привода и степень его износа.",
+        "Подготовить стенд и инструмент для проверки форсунок.",
+        "Принять решение о дальнейшей эксплуатации после осмотра.",
+        "Решить вопрос о необходимости снятия узла после осмотра.",
+    ):
+        assert has_executable_procedural_action(obs_action) is True
+
+    # 3. Negative mutation: lost mandatory preconditions ('на холодном двигателе', 'на остановленном двигателе').
     lost_cond_item = GroundedItem(
         text="Проверить тепловые зазоры клапанов 0,30–0,40 мм.",
         references=[g2_rich.to_ticket_reference("проверить тепловые зазоры клапанов")],
@@ -1079,6 +1545,62 @@ def test_t_ver_16_extract_verified_checks_and_negative_proof_mutations() -> None
     res_lost_cond = verifier.verify_answer("ЯМЗ-536", _sections(checks=[lost_cond_item]), [g2_rich], [], ml=ml_f01)
     assert res_lost_cond.passed is False
     assert "MISSING_REQUIRED_CONDITION" in res_lost_cond.error_codes
+
+    ch_stop = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0037-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=37,
+        text="На остановленном двигателе проверить давление начала впрыскивания форсунок на стенде.",
+    )
+    ml_f08 = _ml(anomaly_type="F08", anomaly_title="Дизельная топливоподача", description="Стук форсунок.")
+    dropped_stop = GroundedItem(
+        text="Проверить давление начала впрыскивания форсунок на стенде.",
+        references=[ch_stop.to_ticket_reference("проверить давление начала впрыскивания форсунок на стенде")],
+        item_kind="check",
+        required_conditions=[],
+    )
+    res_drop_stop = verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[dropped_stop]), [ch_stop], [], ml=ml_f08)
+    assert res_drop_stop.passed is False
+    assert "MISSING_REQUIRED_CONDITION" in res_drop_stop.error_codes
+
+    inverted_stop = GroundedItem(
+        text="На работающем двигателе проверить давление начала впрыскивания форсунок на стенде.",
+        references=[ch_stop.to_ticket_reference("проверить давление начала впрыскивания форсунок на стенде")],
+        item_kind="check",
+        required_conditions=[],
+    )
+    res_inv_stop = verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[inverted_stop]), [ch_stop], [], ml=ml_f08)
+    assert res_inv_stop.passed is False
+    assert "CONDITION_POLARITY_INVERSION" in res_inv_stop.error_codes
+
+    # extract_verified_checks does not concatenate opposing thermal conditions across unrelated sentences.
+    ch_two_cond = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0015-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=15,
+        text=(
+            "На прогретом двигателе проверить давление масла в системе смазки.\n"
+            "На холодном двигателе проверить тепловые зазоры клапанов 0,25–0,30 мм."
+        ),
+    )
+    extracted_two = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f01, [ch_two_cond], [])
+    assert len(extracted_two) == 1
+    assert "холодн" in extracted_two[0].text.lower()
+    assert "прогрет" not in extracted_two[0].text.lower()
+
+    # Non-conflicting section-heading precondition is inherited cleanly when omitted from the child sentence.
+    ch_head_cond = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0016-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=16,
+        text=(
+            "Регламент обслуживания клапанного механизма на холодном двигателе.\n"
+            "Проверить тепловые зазоры клапанов 0,25–0,30 мм."
+        ),
+    )
+    extracted_head = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f01, [ch_head_cond], [])
+    assert len(extracted_head) == 1
+    assert "на холодном двигателе" in extracted_head[0].text.lower()
 
     # 4. Negative mutation: printed page header '172' cannot masquerade as a normative quantity.
     printed_leak = GroundedItem(
@@ -1134,7 +1656,7 @@ def test_t_ver_16_extract_verified_checks_and_negative_proof_mutations() -> None
     assert "UNAPPLICABLE_PROCEDURE" in res_unsafe.error_codes
     assert "MISSING_PREREQUISITE_FIGURE" in res_unsafe.error_codes
 
-    # 8. Negative mutation: negated mechanical action blocked; 'не регулируют вопрос перегона' allowed.
+    # 8. Negative mutation: negated action blocked; normative phrasing and verbatim dry-assembly allowed.
     neg_mech = GroundedItem(
         text="На холодном двигателе не регулировать зазоры клапанов при проверке 0,30–0,40 мм.",
         references=[g2_rich.to_ticket_reference("проверить тепловые зазоры клапанов")],
@@ -1156,6 +1678,36 @@ def test_t_ver_16_extract_verified_checks_and_negative_proof_mutations() -> None
         ml=ml_f01,
     )
     assert caution_ok.passed is True
+
+    ch_dry = _chunk(
+        chunk_id="G2-YAMZ536-REP-P0210-C01",
+        document_id="G2-YAMZ536-REP",
+        pdf_page=210,
+        text="Установить болты крышки без нанесения герметика и затянуть моментом 135 ± 15 Н·м.",
+    )
+    dry_ok = GroundedItem(
+        text="Установить болты крышки без нанесения герметика и затянуть моментом 135 ± 15 Н·м.",
+        references=[ch_dry.to_ticket_reference("Установить болты крышки без нанесения герметика")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    assert verifier.verify_answer("ЯМЗ-536", _sections(repairs=[dry_ok]), [ch_dry], [], ml=None).passed
+
+    ch_seal = _chunk(
+        chunk_id="G2-YAMZ536-REP-P0211-C01",
+        document_id="G2-YAMZ536-REP",
+        pdf_page=211,
+        text="Нанести герметик и затянуть болты крышки моментом 135 ± 15 Н·м.",
+    )
+    dry_inv = GroundedItem(
+        text="Затянуть болты крышки без нанесения герметика моментом 135 ± 15 Н·м.",
+        references=[ch_seal.to_ticket_reference("затянуть болты крышки моментом 135 ± 15 Н·м")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    res_dry_inv = verifier.verify_answer("ЯМЗ-536", _sections(repairs=[dry_inv]), [ch_seal], [], ml=None)
+    assert res_dry_inv.passed is False
+    assert "CONDITION_POLARITY_INVERSION" in res_dry_inv.error_codes
 
     # 9. Negative mutation: unilateral selection under unresolved source conflict returns [] in extract_verified_checks
     #    and fails draft verification with UNRESOLVED_SOURCE_CONFLICT.
