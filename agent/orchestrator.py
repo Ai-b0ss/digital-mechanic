@@ -49,6 +49,7 @@ from agent.prompts import (
     render_external_ml_block,
 )
 from agent.tools import (
+    CHAT_ALLOWED_STATES,
     GetMLDiagnosisArgs,
     GetVehicleHistoryArgs,
     PinnedTurnContext,
@@ -1417,6 +1418,8 @@ class DiagnosticOrchestrator:
         cancel_event: threading.Event,
     ) -> None:
         if cancel_event.is_set():
+            if bool(getattr(cancel_event, "timed_out", False)):
+                raise ToolTimeoutError("Operation exceeded deadline.", timeout_s=0.0)
             raise OrchestratorCancelledError("Operation cancelled by caller.")
         current = self.state_store.get_chat_session(chat_id)
         if current is None or current.context_version != expected_context_version:
@@ -1456,6 +1459,64 @@ class DiagnosticOrchestrator:
         )
         return updated.state
 
+    def _transition_to_cancelled_if_cancellable(
+        self,
+        *,
+        chat_id: str,
+        expected_context_version: int,
+    ) -> SessionState:
+        """Transition persistent session to CANCELLED if still at expected_context_version and cancellable."""
+        current = self.state_store.get_chat_session(chat_id)
+        if current is None:
+            return SessionState.CANCELLED
+        if current.context_version != expected_context_version:
+            return current.state
+        if current.state in CANCELLABLE_STATES:
+            try:
+                return self._safe_transition(
+                    chat_id=chat_id,
+                    target_state=SessionState.CANCELLED,
+                    expected_context_version=expected_context_version,
+                )
+            except Exception:
+                refreshed = self.state_store.get_chat_session(chat_id)
+                if refreshed is not None and refreshed.state == SessionState.CANCELLED:
+                    return refreshed.state
+                raise
+        return current.state
+
+    def _persist_pinned_diagnosis_if_supported(
+        self,
+        *,
+        chat_id: str,
+        expected_context_version: int,
+        diagnosis: MLDiagnosis,
+        cancel_event: threading.Event | None = None,
+        only_if_missing: bool = False,
+    ) -> bool:
+        """Persist pinned MLDiagnosis when the configured StateStore exposes save_session_diagnosis."""
+        saver = getattr(self.state_store, "save_session_diagnosis", None)
+        if not callable(saver):
+            return False
+        if only_if_missing:
+            loader = getattr(self.state_store, "load_session_diagnosis", None)
+            if callable(loader) and loader(chat_id) is not None:
+                return False
+        try:
+            saver(chat_id, expected_context_version=expected_context_version, diagnosis=diagnosis)
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                if bool(getattr(cancel_event, "timed_out", False)):
+                    raise ToolTimeoutError("Operation exceeded deadline.", timeout_s=0.0) from exc
+                raise OrchestratorCancelledError("Operation cancelled by caller.") from exc
+            current = self.state_store.get_chat_session(chat_id)
+            if current is None or current.context_version != expected_context_version:
+                raise StaleContextError(
+                    f"Session '{chat_id}' context_version changed before diagnosis persistence."
+                ) from exc
+            raise
+        return True
+
     def _handle_cancellation(
         self,
         *,
@@ -1469,18 +1530,10 @@ class DiagnosticOrchestrator:
         evidence: list[EvidenceChunk],
         warnings: list[str],
     ) -> TurnOutcome:
-        current = self.state_store.get_chat_session(chat_id)
-        final_state = current.state if current is not None else SessionState.CANCELLED
-        if (
-            current is not None
-            and current.context_version == expected_context_version
-            and current.state in CANCELLABLE_STATES
-        ):
-            final_state = self._safe_transition(
-                chat_id=chat_id,
-                target_state=SessionState.CANCELLED,
-                expected_context_version=expected_context_version,
-            )
+        final_state = self._transition_to_cancelled_if_cancellable(
+            chat_id=chat_id,
+            expected_context_version=expected_context_version,
+        )
         summary = ledger.finalize(final_status="cancelled")
         sections = build_structured_sections(
             ml=ml,
@@ -2034,7 +2087,12 @@ class DiagnosticOrchestrator:
         if session.state not in _DRAFT_CREATION_ALLOWED_STATES:
             raise ValueError(f"Ticket draft creation is not allowed in session state '{session.state.value}'.")
         pinned_cv = session.context_version
-        turn_deadline = time.monotonic() + float(self.settings.dm_turn_timeout_seconds)
+        now_mono = time.monotonic()
+        turn_deadline = now_mono + float(self.settings.dm_turn_timeout_seconds)
+        draft_deadline = min(
+            turn_deadline,
+            now_mono + float(self.settings.dm_draft_tool_timeout_seconds),
+        )
         engine_group = resolve_engine_group(engine_model, self.capability_port)
         ledger = self._new_ledger(
             chat_id=chat_id,
@@ -2045,91 +2103,223 @@ class DiagnosticOrchestrator:
             engine_group=engine_group,
             context_version=pinned_cv,
         )
+        t_draft_ns = ledger.clock.monotonic_ns()
+        t_draft_start = time.monotonic()
 
-        self._assert_fresh_and_not_cancelled(chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel)
-        policy = assess_diagnosis_policy(ml, engine_model, settings=self.settings, capability_port=self.capability_port)
+        try:
+            self._assert_fresh_and_not_cancelled(
+                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+            )
+            policy = assess_diagnosis_policy(
+                ml, engine_model, settings=self.settings, capability_port=self.capability_port
+            )
 
-        chunks_to_use: list[EvidenceChunk] = list(retrieved_chunks or ())
-        conflicts: list[SourceConflict] = []
-        if not chunks_to_use and policy.allow_draft:
-            clean_desc, _ = sanitize_untrusted_field(ml.description or "")
-            query = f"{ml.anomaly_title or ''} {clean_desc}".strip() or (ml.anomaly_type or "диагностика")
-            chunks_to_use, conflicts = self._run_lexical_search(
+            chunks_to_use: list[EvidenceChunk] = list(retrieved_chunks or ())
+            conflicts: list[SourceConflict] = []
+            if not chunks_to_use and policy.allow_draft:
+                clean_desc, _ = sanitize_untrusted_field(ml.description or "")
+                query = f"{ml.anomaly_title or ''} {clean_desc}".strip() or (ml.anomaly_type or "диагностика")
+                chunks_to_use, conflicts = self._run_lexical_search(
+                    chat_id=chat_id,
+                    scenario_id=scenario_id,
+                    correlation_id=corr_id,
+                    engine_model=engine_model,
+                    query=query,
+                    fault_code=ml.anomaly_type,
+                    top_k=6,
+                    ledger=ledger,
+                    cancel_event=cancel,
+                    turn_deadline=draft_deadline,
+                )
+
+            self._assert_fresh_and_not_cancelled(
+                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+            )
+            t0 = time.monotonic()
+            draft_timeout = timeout_for_tool(
+                ToolName.PREPARE_TICKET_DRAFT,
+                self.settings,
+                turn_deadline=draft_deadline,
+            )
+            outcome = execute_tool_with_deadline(
+                lambda _lc: build_verified_ticket_draft(
+                    chat_id=chat_id,
+                    context_version=pinned_cv,
+                    engine_model=engine_model,
+                    ml=ml,
+                    retrieved_chunks=chunks_to_use,
+                    verifier=self.verifier,
+                    candidate_conclusion=candidate_conclusion,
+                    candidate_operations=candidate_operations,
+                    candidate_spare_parts=candidate_spare_parts,
+                    settings=self.settings,
+                    capability_port=self.capability_port,
+                    policy_assessment=policy,
+                    conflicts=conflicts,
+                ),
+                timeout_s=draft_timeout,
+                cancel_event=cancel,
+                tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
+            )
+            lat_ms = max(0, int((time.monotonic() - t0) * 1000))
+            ledger.record_tool_call(
+                stage="ticket_drafting",
+                tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
+                status="ok" if outcome.can_submit else "error",
+                started_mono_ns=t_draft_ns,
+                error_code=None if outcome.can_submit else "draft_rejected",
+                metadata={"can_submit": outcome.can_submit},
+            )
+            self._record_store_attempt(
                 chat_id=chat_id,
                 scenario_id=scenario_id,
                 correlation_id=corr_id,
-                engine_model=engine_model,
-                query=query,
-                fault_code=ml.anomaly_type,
-                top_k=6,
-                ledger=ledger,
-                cancel_event=cancel,
-                turn_deadline=turn_deadline,
+                step_kind="ticket_drafting",
+                provider="server_draft_builder",
+                model="deterministic_verifier",
+                embedding_tokens=0,
+                embedding_cost_usd=0.0,
+                usage_source="lexical_zero",
+                accounting_complete=True,
+                latency_ms=lat_ms,
+                succeeded=outcome.can_submit,
+                error_code=None if outcome.can_submit else "draft_rejected",
             )
 
-        self._assert_fresh_and_not_cancelled(chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel)
-        t0 = time.monotonic()
-        outcome = build_verified_ticket_draft(
-            chat_id=chat_id,
-            context_version=pinned_cv,
-            engine_model=engine_model,
-            ml=ml,
-            retrieved_chunks=chunks_to_use,
-            verifier=self.verifier,
-            candidate_conclusion=candidate_conclusion,
-            candidate_operations=candidate_operations,
-            candidate_spare_parts=candidate_spare_parts,
-            settings=self.settings,
-            capability_port=self.capability_port,
-            policy_assessment=policy,
-            conflicts=conflicts,
-        )
-        lat_ms = max(0, int((time.monotonic() - t0) * 1000))
-        self._record_store_attempt(
-            chat_id=chat_id,
-            scenario_id=scenario_id,
-            correlation_id=corr_id,
-            step_kind="ticket_drafting",
-            provider="server_draft_builder",
-            model="deterministic_verifier",
-            embedding_tokens=0,
-            embedding_cost_usd=0.0,
-            usage_source="lexical_zero",
-            accounting_complete=True,
-            latency_ms=lat_ms,
-            succeeded=outcome.can_submit,
-            error_code=None if outcome.can_submit else "draft_rejected",
-        )
-
-        self._assert_fresh_and_not_cancelled(chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel)
-        fresh_session = self.state_store.get_chat_session(chat_id)
-        if fresh_session is None or fresh_session.context_version != pinned_cv:
-            raise StaleContextError(f"Session '{chat_id}' context_version changed before draft persistence.")
-        if outcome.can_submit and outcome.draft is not None:
-            if not is_transition_allowed(fresh_session.state, outcome.target_state):
-                ledger.finalize(final_status="illegal_state")
-                raise ValueError(
-                    f"Illegal FSM transition for draft persistence: "
-                    f"{fresh_session.state.value} -> {outcome.target_state.value}"
+            self._assert_fresh_and_not_cancelled(
+                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+            )
+            fresh_session = self.state_store.get_chat_session(chat_id)
+            if fresh_session is None or fresh_session.context_version != pinned_cv:
+                raise StaleContextError(f"Session '{chat_id}' context_version changed before draft persistence.")
+            if outcome.can_submit and outcome.draft is not None:
+                if not is_transition_allowed(fresh_session.state, outcome.target_state):
+                    ledger.finalize(final_status="illegal_state")
+                    raise ValueError(
+                        f"Illegal FSM transition for draft persistence: "
+                        f"{fresh_session.state.value} -> {outcome.target_state.value}"
+                    )
+                self._persist_pinned_diagnosis_if_supported(
+                    chat_id=chat_id,
+                    expected_context_version=pinned_cv,
+                    diagnosis=ml,
+                    cancel_event=cancel,
+                    only_if_missing=True,
                 )
-            saved = self.state_store.save_draft(outcome.draft)
-            self._safe_transition(
-                chat_id=chat_id,
-                target_state=outcome.target_state,
-                expected_context_version=pinned_cv,
-                active_draft_id=saved.draft_id,
+                saved = self.state_store.save_draft(outcome.draft)
+                self._safe_transition(
+                    chat_id=chat_id,
+                    target_state=outcome.target_state,
+                    expected_context_version=pinned_cv,
+                    active_draft_id=saved.draft_id,
+                )
+            elif (
+                outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE
+                and is_transition_allowed(fresh_session.state, SessionState.INSUFFICIENT_EVIDENCE)
+            ):
+                self._safe_transition(
+                    chat_id=chat_id,
+                    target_state=SessionState.INSUFFICIENT_EVIDENCE,
+                    expected_context_version=pinned_cv,
+                )
+            ledger.finalize(final_status="ok" if outcome.can_submit else "insufficient_evidence")
+            return outcome
+        except (OrchestratorCancelledError, ToolCancelledError, LLMCancelledError) as exc:
+            lat_ms = max(0, int((time.monotonic() - t_draft_start) * 1000))
+            if bool(getattr(cancel, "timed_out", False)):
+                ledger.record_tool_call(
+                    stage="ticket_drafting",
+                    tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
+                    status="timeout",
+                    started_mono_ns=t_draft_ns,
+                    error_code="tool_timeout",
+                    enforce_budget=False,
+                )
+                self._record_store_attempt(
+                    chat_id=chat_id,
+                    scenario_id=scenario_id,
+                    correlation_id=corr_id,
+                    step_kind="ticket_drafting",
+                    provider="server_draft_builder",
+                    model="deterministic_verifier",
+                    usage_source="unknown_missing",
+                    accounting_complete=False,
+                    latency_ms=lat_ms,
+                    succeeded=False,
+                    error_code="tool_timeout",
+                )
+                ledger.finalize(final_status="timeout")
+                raise ToolTimeoutError(
+                    f"Draft creation timed out after {self.settings.dm_draft_tool_timeout_seconds:.2f}s.",
+                    timeout_s=float(self.settings.dm_draft_tool_timeout_seconds),
+                ) from exc
+            if not bool(getattr(cancel, "outer_managed", False)):
+                self._transition_to_cancelled_if_cancellable(
+                    chat_id=chat_id,
+                    expected_context_version=pinned_cv,
+                )
+            ledger.record_tool_call(
+                stage="ticket_drafting",
+                tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
+                status="cancelled",
+                started_mono_ns=t_draft_ns,
+                error_code="operation_cancelled",
+                enforce_budget=False,
             )
-        elif (
-            outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE
-            and is_transition_allowed(fresh_session.state, SessionState.INSUFFICIENT_EVIDENCE)
-        ):
-            self._safe_transition(
+            self._record_store_attempt(
                 chat_id=chat_id,
-                target_state=SessionState.INSUFFICIENT_EVIDENCE,
-                expected_context_version=pinned_cv,
+                scenario_id=scenario_id,
+                correlation_id=corr_id,
+                step_kind="ticket_drafting",
+                provider="server_draft_builder",
+                model="deterministic_verifier",
+                usage_source="unknown_missing",
+                accounting_complete=False,
+                latency_ms=lat_ms,
+                succeeded=False,
+                error_code="cancelled",
             )
-        ledger.finalize(final_status="ok" if outcome.can_submit else "insufficient_evidence")
-        return outcome
+            ledger.finalize(final_status="cancelled")
+            if isinstance(exc, OrchestratorCancelledError):
+                raise
+            raise OrchestratorCancelledError("Draft creation cancelled by caller.") from exc
+        except (ToolTimeoutError, LLMTimeoutError) as exc:
+            lat_ms = max(0, int((time.monotonic() - t_draft_start) * 1000))
+            err_code = getattr(exc, "error_code", "tool_timeout")
+            ledger.record_tool_call(
+                stage="ticket_drafting",
+                tool_name=ToolName.PREPARE_TICKET_DRAFT.value,
+                status="timeout",
+                started_mono_ns=t_draft_ns,
+                error_code=err_code,
+                enforce_budget=False,
+            )
+            self._record_store_attempt(
+                chat_id=chat_id,
+                scenario_id=scenario_id,
+                correlation_id=corr_id,
+                step_kind="ticket_drafting",
+                provider="server_draft_builder",
+                model="deterministic_verifier",
+                usage_source="unknown_missing",
+                accounting_complete=False,
+                latency_ms=lat_ms,
+                succeeded=False,
+                error_code=err_code,
+            )
+            ledger.finalize(final_status="timeout")
+            if isinstance(exc, ToolTimeoutError):
+                raise
+            raise ToolTimeoutError(
+                str(exc),
+                timeout_s=float(self.settings.dm_draft_tool_timeout_seconds),
+            ) from exc
+        except StaleContextError:
+            ledger.finalize(final_status="stale_context")
+            raise
+        except Exception:
+            ledger.finalize(final_status="error")
+            raise
 
     # ------------------------------------------------------------------
     # Direct Diagnosis Flow (POST /diagnose)
@@ -2275,6 +2465,12 @@ class DiagnosticOrchestrator:
 
             self._assert_fresh_and_not_cancelled(
                 chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+            )
+            self._persist_pinned_diagnosis_if_supported(
+                chat_id=chat_id,
+                expected_context_version=pinned_cv,
+                diagnosis=ml,
+                cancel_event=cancel,
             )
             t_pol = time.monotonic()
             policy = assess_diagnosis_policy(
@@ -2982,6 +3178,42 @@ class DiagnosticOrchestrator:
             context_version=pinned_cv,
         )
 
+        # Reject non-chat FSM states pre-LLM (consistent with ALLOWED_STATE_TRANSITIONS and authorized tools).
+        if session.state not in CHAT_ALLOWED_STATES:
+            if session.state == SessionState.CANCELLED:
+                msg_state = (
+                    "Предыдущая операция была отменена. "
+                    "Для продолжения повторите диагностику или выберите транспортное средство и сессию заново."
+                )
+            elif session.state == SessionState.SERVICE_ERROR:
+                msg_state = (
+                    "Предыдущая диагностика завершилась ошибкой сервиса. "
+                    "Для продолжения повторите диагностику или выберите транспортное средство и сессию заново."
+                )
+            else:
+                msg_state = "Отправка сообщений недоступна в текущем состоянии сессии."
+            sections = build_structured_sections(
+                ml=existing_ml,
+                engine_model=engine_model,
+                limitations=[msg_state],
+            )
+            return TurnOutcome(
+                status="blocked_policy",
+                chat_id=chat_id,
+                context_version=pinned_cv,
+                final_state=session.state,
+                content=msg_state,
+                sections=sections,
+                evidence=[],
+                ml=existing_ml,
+                warnings=[msg_state],
+                errors=["invalid_chat_state"],
+                trace=trace,
+                ledger_summary=ledger.finalize(final_status="blocked_policy"),
+                correlation_id=corr_id,
+                evidence_guard_triggered=True,
+            )
+
         # Prompt-injection and foreign-engine pre-check on incoming mechanic text.
         cleaned_msg, msg_inj_hits = sanitize_untrusted_field(user_message)
         warnings: list[str] = []
@@ -3315,6 +3547,15 @@ class DiagnosticOrchestrator:
                                 tool_name=enum_tool.value,
                             )
                             dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                            self._assert_fresh_and_not_cancelled(
+                                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+                            )
+                            self._persist_pinned_diagnosis_if_supported(
+                                chat_id=chat_id,
+                                expected_context_version=pinned_cv,
+                                diagnosis=ml_res,
+                                cancel_event=cancel,
+                            )
                             current_ml = ml_res
                             ml_fetched_in_turn = True
                             current_policy = assess_diagnosis_policy(
@@ -3695,6 +3936,13 @@ class DiagnosticOrchestrator:
                                         f"Illegal FSM transition for draft persistence: "
                                         f"{fresh_sess.state.value} -> {draft_outcome.target_state.value}"
                                     )
+                                self._persist_pinned_diagnosis_if_supported(
+                                    chat_id=chat_id,
+                                    expected_context_version=pinned_cv,
+                                    diagnosis=current_ml,
+                                    cancel_event=cancel,
+                                    only_if_missing=True,
+                                )
                                 saved_draft = self.state_store.save_draft(draft_outcome.draft)
                                 prepared_draft = saved_draft
                                 current_state = self._safe_transition(
@@ -3833,7 +4081,7 @@ class DiagnosticOrchestrator:
 
                     except StaleContextError:
                         raise
-                    except ToolCancelledError:
+                    except (OrchestratorCancelledError, ToolCancelledError, LLMCancelledError):
                         dur = max(0, int((time.monotonic() - t_tool) * 1000))
                         trace.tools_failed.append(enum_tool.value)
                         trace.steps.append(
@@ -3896,7 +4144,8 @@ class DiagnosticOrchestrator:
                                 chat_id=chat_id, expected_context_version=pinned_cv
                             )
                         if (
-                            not corrective_used
+                            current_state in CHAT_ALLOWED_STATES
+                            and not corrective_used
                             and round_idx < max_rounds
                             and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
                         ):
