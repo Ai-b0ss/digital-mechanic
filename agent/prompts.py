@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from contracts.models import EvidenceChunk, MLDiagnosis
+from economics.estimation import select_query_focused_window
 
 _BARE_NUMERIC_BREADCRUMB_RE = re.compile(r"^\d{1,4}$")
 
@@ -41,6 +42,7 @@ def format_evidence_blocks(
     *,
     sanitized_texts: Mapping[str, str] | None = None,
     per_chunk_caps: Mapping[str, int] | None = None,
+    query_hint: str = "",
 ) -> str:
     """Format verified EvidenceChunk entries for LLM context without leaking printed-page breadcrumbs."""
     blocks: list[str] = []
@@ -52,7 +54,7 @@ def format_evidence_blocks(
         if per_chunk_caps is not None and chunk.chunk_id in per_chunk_caps:
             cap = max(120, int(per_chunk_caps[chunk.chunk_id]))
             if len(text) > cap:
-                text = text[:cap].rstrip()
+                text, _ = select_query_focused_window(text, max_chars=cap, query_hint=query_hint)
         display_bc = sanitize_breadcrumb_label(chunk.breadcrumb)
         diagram_note = (
             f" | схемы: {', '.join(chunk.diagram_labels)}"

@@ -284,7 +284,12 @@ def authorized_tools_for_context(
     ml_already_fetched: bool = False,
 ) -> tuple[ToolName, ...]:
     """Compute the exact authorized subset of the 5 non-committing tools for the current state."""
-    if pinned.session_state in {SessionState.IDLE, SessionState.CLOSED, SessionState.SUBMITTING}:
+    if pinned.session_state in {
+        SessionState.IDLE,
+        SessionState.CLOSED,
+        SessionState.SUBMITTING,
+        SessionState.FETCHING_DIAGNOSIS,
+    }:
         return ()
 
     tools: list[ToolName] = []
