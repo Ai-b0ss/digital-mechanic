@@ -170,7 +170,9 @@ _G1_FOREIGN_SUBMODEL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_LATIN_ENTITY_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9\-]{2,}|ZF|MAN|DAF|CAT|MTU)(?![A-Za-z0-9])")
+_LATIN_ENTITY_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9\-]+[A-Za-z0-9]|ZF|MAN|DAF|CAT|MTU)(?![A-Za-z0-9])"
+)
 _KNOWN_ALLOWED_LATIN_TOKENS: frozenset[str] = frozenset(
     {
         "egr",
@@ -568,18 +570,128 @@ _SPECIALIST_CLARIFICATION_RE = re.compile(
 
 _ML_NUMERIC_FIELD_RE = re.compile(
     r"(?P<label>\banomaly_score\b|\bconfidence\b|\bscore\b|"
-    r"\b(?:оценк[аиуе]|балл\w*|уровень|показатель|индекс)\s+аномали[ияейю]|"
+    r"\b(?:оценк(?:а|и|у|е|ой)|балл\w*|уровень|показатель|индекс)\s+аномали[ияейю](?:\s+(?:модели|ml|классификации))?|"
     r"\b(?:(?:низк\w*|высок\w*|снижен\w*)\s+)?(?:уверенност(?:ью|ь|и)|достоверност(?:ью|ь|и))(?:\s+(?:модели|ml|классификации))?)"
     r"\s*(?:(?:[:=]|[-–—]|\()\s*|\s+(?:(?:составляет|равн[аоы]?|равен|около)\s+)?)"
     r"(?P<value>\d+(?:[.,]\d+)?)(?P<percent>\s*%)?",
     re.IGNORECASE,
 )
 
+_DEFECT_NOUN_PAT = (
+    r"(?:"
+    r"дефект(?:а|у|ом|е|ы|ов|ам|ами|ах)?|"
+    r"неисправност(?:ь|и|ью|ей|ям|ями|ях)|"
+    r"поломк(?:а|и|у|е|ой|ою|ам|ами|ах)"
+    r")"
+)
+_DEFECT_CLAUSE_WORD_PAT = r'[«»"(]?[а-яёa-z0-9][а-яёa-z0-9\-/%]*(?:\.\d+)*[»")]?'
+_DEFECT_BLOCK_WORD_PAT = (
+    r"(?:не|нет|ни|нельзя|невозможно|недостаточно|отсутств\w*|"
+    r"может|могут|мог\w*|долж(?:ен|на|но|ны)|буд(?:ет|ут)|быть|ли)"
+)
+_DEFECT_CONFIRMED_PRED_PAT = (
+    r"(?:"
+    r"подтвержд[её]н(?:а|о|ы)?|"
+    r"подтвержд[её]нн(?:ый|ая|ое|ые|ого|ой|ому|ым|ом|ую|ых|ыми)|"
+    r"подтвержда(?:ет|ют|ется|ются)|"
+    r"(?:точно|однозначно|достоверно|гарантированно|окончательно)\s+(?:установлен[аоы]?|доказан[аоы]?)"
+    r")"
+)
+_DEFECT_VERB_FIRST_NEG_LB = (
+    r"(?<!не\s)(?<!нет\s)(?<!без\s)(?<!недостаточно\s)"
+    r"(?<!не\sбыл\s)(?<!не\sбыла\s)(?<!не\sбыло\s)(?<!не\sбыли\s)"
+    r"(?<!быть\s)(?<!будет\s)(?<!будут\s)"
+    r"(?<!отсутствует\s)(?<!отсутствуют\s)"
+)
 _CONFIRMED_DEFECT_FROM_ML_RE = re.compile(
-    r"\b(?:дефект\s+(?:точно\s+)?подтвержд[её]н|неисправност\w*\s+(?:точно\s+)?подтвержден\w*|"
-    r"двигател\w*\s+точно\s+неисправен)\b",
+    rf"(?:"
+    rf"\b{_DEFECT_NOUN_PAT}"
+    rf"(?:\s+(?!{_DEFECT_BLOCK_WORD_PAT}\b){_DEFECT_CLAUSE_WORD_PAT}){{0,7}}"
+    rf"\s+{_DEFECT_CONFIRMED_PRED_PAT}\b(?!\s+(?:ли\b|не\s+был[аои]?\b))"
+    rf"|"
+    rf"{_DEFECT_VERB_FIRST_NEG_LB}\b{_DEFECT_CONFIRMED_PRED_PAT}(?!\s+(?:ли\b|не\s+был[аои]?\b))"
+    rf"(?:\s+(?!{_DEFECT_BLOCK_WORD_PAT}\b){_DEFECT_CLAUSE_WORD_PAT}){{0,3}}"
+    rf"\s+{_DEFECT_NOUN_PAT}\b"
+    rf"|"
+    rf"(?<!не\s)\b(?:двигател\w*|узел|узл\w*|агрегат\w*|механизм\w*|форсунк\w*|насос\w*|прокладк\w*)"
+    rf"(?:\s+(?!{_DEFECT_BLOCK_WORD_PAT}\b){_DEFECT_CLAUSE_WORD_PAT}){{0,4}}"
+    rf"\s+(?<!не\s)(?:точно|однозначно|достоверно|гарантированно|безусловно|окончательно)"
+    rf"\s+неисправ(?:ен|на|но|ны)\b"
+    rf")",
     re.IGNORECASE,
 )
+
+_DEFECT_ABBREV_DOT_RE = re.compile(r"\b(стр|рис|табл|см|п|гл|разд|т\.д|т\.п|т\.е|прим)\.", re.IGNORECASE)
+_DEFECT_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:"
+    r"\n+|"
+    r"(?<!\d)[.!?]+(?=\s|$)|"
+    r"[;:]+|"
+    r"\s+[—–]\s+|"
+    r",\s+(?=(?:но|однако|а|то|при\s+этом|зато|прич[её]м|хотя|поэтому|следовательно|"
+    r"так\s+как|поскольку|потому\s+что|чтобы|если|когда|и)\b)"
+    r")",
+    re.IGNORECASE,
+)
+_DEFECT_ATTRIBUTION_PAREN_RE = re.compile(
+    r",\s*(?:по\s+данным\s+(?:ml|модели|акустики|диагностики)|"
+    r"согласно\s+(?:ml|модели|данным\s+ml)|"
+    r"как\s+показал[аои]?\s+(?:модель|ml|акустика))\s*,",
+    re.IGNORECASE,
+)
+_DEFECT_MATRIX_NEG_RE = re.compile(
+    r"(?:"
+    r"\b(?:нельзя|невозможно)\s+(?:утверждать|считать|говорить|заключать|полагать|признать|признавать)|"
+    r"\bнет\s+(?:оснований(?:\s+\w+)?|подтверждения|доказательств)(?:\s+того)?|"
+    r"\bне\s+(?:означает|доказывает|подтверждает|свидетельствует(?:\s+о\s+том)?|"
+    r"говорит(?:\s+о\s+том)?|является\s+доказательством(?:\s+того)?)"
+    r")\s*,\s*что\s*$",
+    re.IGNORECASE,
+)
+_DEFECT_LOCAL_PREFIX_EXEMPT_RE = re.compile(
+    r"(?:"
+    r"\b(?:нельзя|невозможно)\s+(?:считать|утверждать|признать|признавать|говорить)\b|"
+    r"\bне\s+(?:был[аои]?\s+)?(?:точно|однозначно|достоверно|полностью|окончательно|"
+    r"гарантированно|фактически|является|считается|признан[аоы]?|"
+    r"может\s+быть|могут\s+быть|долж(?:ен|на|но|ны)\s+быть)\s*$|"
+    r"\b(?:может|могут|долж(?:ен|на|но|ны))\s+быть\s+(?:точно\s+|однозначно\s+|окончательно\s+)?$|"
+    r"\bесли\b[^,;]*\b(?:при|после|в\s+ходе|по\s+результатам)\s+"
+    r"(?:осмотр\w*|проверк\w*|дефектовк\w*|испытан\w*|разборк\w*|измерен\w*|замер\w*)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_DEFECT_CONDITIONAL_INSPECTION_SUFFIX_RE = re.compile(
+    r"^\s*(?:при|после|в\s+ходе|по\s+результатам)\s+"
+    r"(?:осмотр\w*|проверк\w*|дефектовк\w*|испытан\w*|разборк\w*|измерен\w*|замер\w*)",
+    re.IGNORECASE,
+)
+
+
+def _has_confirmed_defect_claim(text: str) -> bool:
+    """Detect unnegated confirmed-defect claims per clause while preserving negation and conditional uncertainty."""
+    if not text or not text.strip():
+        return False
+    protected = _DEFECT_ABBREV_DOT_RE.sub(r"\1<DOT>", text)
+    for raw_clause in _DEFECT_CLAUSE_SPLIT_RE.split(protected):
+        clause = raw_clause.replace("<DOT>", ".").strip()
+        if not clause:
+            continue
+        cleaned = _DEFECT_ATTRIBUTION_PAREN_RE.sub(" ", clause)
+        for match in _CONFIRMED_DEFECT_FROM_ML_RE.finditer(cleaned):
+            prefix = cleaned[: match.start()]
+            if _DEFECT_MATRIX_NEG_RE.search(prefix):
+                continue
+            local_prefix = re.split(r"[,(]", prefix)[-1]
+            if _DEFECT_LOCAL_PREFIX_EXEMPT_RE.search(local_prefix):
+                continue
+            if re.search(r"\bесли\b", local_prefix, re.IGNORECASE) and _DEFECT_CONDITIONAL_INSPECTION_SUFFIX_RE.search(
+                cleaned[match.end() :]
+            ):
+                continue
+            return True
+    return False
 
 _GENERIC_UNIT_STOP_STEMS: frozenset[str] = frozenset(
     {
@@ -1587,11 +1699,10 @@ def _validate_ml_text_claims(
     warnings: list[str] = []
 
     if ml is None:
-        has_ml_ref = bool(
-            _ML_NUMERIC_FIELD_RE.search(text)
-            or FAULT_CODE_RE.search(text)
-            or _CONFIRMED_DEFECT_FROM_ML_RE.search(text)
-        )
+        if _has_confirmed_defect_claim(text):
+            error_codes.append("ML_FACT_MISMATCH")
+            warnings.append("Подтверждение дефекта недопустимо без инструментальной проверки.")
+        has_ml_ref = bool(_ML_NUMERIC_FIELD_RE.search(text) or FAULT_CODE_RE.search(text))
         if strict_none_keywords and not has_ml_ref:
             has_ml_ref = bool(
                 re.search(r"\b(?:anomaly_score|confidence|аномали\w*|уверенност\w*)\b", text, re.IGNORECASE)
@@ -1601,7 +1712,7 @@ def _validate_ml_text_claims(
             warnings.append("Сведения ML недопустимы при отсутствии зафиксированного MLDiagnosis (ml=None).")
         return error_codes, warnings
 
-    if _CONFIRMED_DEFECT_FROM_ML_RE.search(text):
+    if _has_confirmed_defect_claim(text):
         error_codes.append("ML_FACT_MISMATCH")
         warnings.append("ML-сигнал не подтверждает дефект без инструментальной проверки.")
 
@@ -1840,6 +1951,10 @@ class GroundingVerifier(VerifierPort):
             if not _UNNEGATED_DRIVE_PERMISSION_RE.search(normalize_for_matching(chunk.text)):
                 codes.append("UNVERIFIED_DRIVE_PERMISSION")
                 warnings.append("Неподтверждённое разрешение движения/эксплуатации.")
+
+        text_ml_codes, text_ml_warns = _validate_ml_text_claims(text, ml, strict_none_keywords=False)
+        codes.extend(text_ml_codes)
+        warnings.extend(text_ml_warns)
 
         # Foreign entity gate (Latin brands/assemblies absent from cited chunk).
         foreign_entities = _find_ungrounded_foreign_entities(text, [chunk], ml=ml)
@@ -2226,6 +2341,14 @@ class GroundingVerifier(VerifierPort):
             codes.append("NON_ACTIONABLE_ITEM")
             warnings.append(f"Недопустимый тип элемента {item.item_kind!r}, ожидалось {sorted(expected_kinds)}.")
 
+        item_ml_codes, item_ml_warns = _validate_ml_text_claims(item.text, ml, strict_none_keywords=False)
+        codes.extend(item_ml_codes)
+        warnings.extend(item_ml_warns)
+        for cond in item.required_conditions:
+            cond_ml_codes, cond_ml_warns = _validate_ml_text_claims(cond, ml, strict_none_keywords=False)
+            codes.extend(cond_ml_codes)
+            warnings.extend(cond_ml_warns)
+
         require_action = item.item_kind in {"check", "repair_action"}
         if valid_chunks:
             verdict = self.verify_atomic_claim(
@@ -2523,6 +2646,9 @@ class GroundingVerifier(VerifierPort):
             for sc_txt in (sc.topic, sc.claim_a, sc.claim_b, sc.conservative_guidance):
                 if _UNNEGATED_DRIVE_PERMISSION_RE.search(normalize_for_matching(sc_txt)):
                     error_codes.append("UNVERIFIED_DRIVE_PERMISSION")
+                sc_ml_codes, sc_ml_warns = _validate_ml_text_claims(sc_txt, ml, strict_none_keywords=False)
+                error_codes.extend(sc_ml_codes)
+                warnings.extend(sc_ml_warns)
 
         validated_caller_conflicts: list[SourceConflict] = []
         for sc in conflicts:
@@ -2617,6 +2743,10 @@ class GroundingVerifier(VerifierPort):
             if not is_prohibited and _OPERATION_BAN_EXPLICIT_RE.search(hyp):
                 error_codes.append("UNVERIFIED_OPERATION_PROHIBITION")
 
+            hyp_ml_codes, hyp_ml_warns = _validate_ml_text_claims(hyp, ml, strict_none_keywords=False)
+            error_codes.extend(hyp_ml_codes)
+            warnings.extend(hyp_ml_warns)
+
             hyp_foreign = _find_ungrounded_foreign_entities(hyp, prohibition_scope, ml=ml)
             if hyp_foreign:
                 error_codes.append("UNGROUNDED_FOREIGN_ENTITY")
@@ -2639,15 +2769,41 @@ class GroundingVerifier(VerifierPort):
                     error_codes.append("UNCITED_NUMERIC_NORM")
                     warnings.append(f"Неподтверждённые числа в гипотезе: {bare_hyp_nums}.")
 
-        # 6. Check global operation prohibition / drive permission / false no-ban claims across all text.
+        # 6. Check global operation prohibition / drive permission / false no-ban / confirmed-defect claims.
         all_answer_texts = [
             *sections.observations,
             *sections.engineering_hypotheses,
             *(item.text for item in sections.manual_checks),
+            *(cond for item in sections.manual_checks for cond in item.required_conditions),
             *(item.text for item in sections.manual_repair_actions),
+            *(cond for item in sections.manual_repair_actions for cond in item.required_conditions),
             *sections.limitations,
+            *(
+                txt
+                for sc in sections.source_conflicts
+                for txt in (sc.topic, sc.claim_a, sc.claim_b, sc.conservative_guidance)
+            ),
         ]
+        if sections.evidence_gap is not None:
+            gap_text = sections.evidence_gap.recommendation_text
+            all_answer_texts.append(gap_text)
+            if ml is not None:
+                gap_ml_codes, gap_ml_warns = _validate_ml_text_claims(gap_text, ml, strict_none_keywords=False)
+                error_codes.extend(gap_ml_codes)
+                warnings.extend(gap_ml_warns)
+            else:
+                if _ML_NUMERIC_FIELD_RE.search(gap_text):
+                    error_codes.append("ML_FACT_MISMATCH")
+                    warnings.append("Числовые метрики ML недопустимы при отсутствии MLDiagnosis (ml=None).")
+                gap_codes = {m.group(0).upper() for m in FAULT_CODE_RE.finditer(gap_text)}
+                allowed_gap_code = (sections.evidence_gap.fault_code or "").strip().upper()
+                if gap_codes and any(fc != allowed_gap_code for fc in gap_codes):
+                    error_codes.append("ML_FACT_MISMATCH")
+                    warnings.append("Код неисправности в описании пробела не соответствует evidence_gap.fault_code.")
         for txt in all_answer_texts:
+            if _has_confirmed_defect_claim(txt):
+                error_codes.append("ML_FACT_MISMATCH")
+                warnings.append("ML-сигнал не подтверждает дефект без инструментальной проверки.")
             if not is_prohibited and _OPERATION_BAN_EXPLICIT_RE.search(txt):
                 error_codes.append("UNVERIFIED_OPERATION_PROHIBITION")
                 warnings.append("Заявлен запрет эксплуатации/выпуска в рейс без прямого запрета в руководстве.")
@@ -2824,6 +2980,28 @@ class GroundingVerifier(VerifierPort):
                 if ent not in ungrounded_entities:
                     ungrounded_entities.append(ent)
 
+        for op_txt in draft.operations:
+            if _has_confirmed_defect_claim(op_txt):
+                error_codes.append("ML_FACT_MISMATCH")
+                warnings.append("ML-сигнал не подтверждает дефект без инструментальной проверки.")
+
+        for rat_txt in (
+            draft.urgency_rationale.score_adjustment_note,
+            draft.urgency_rationale.operational_meaning,
+        ):
+            rat_ml_codes, rat_ml_warns = _validate_ml_text_claims(rat_txt, ml, strict_none_keywords=False)
+            error_codes.extend(rat_ml_codes)
+            warnings.extend(rat_ml_warns)
+
+        if draft.evidence_gap is not None:
+            dgap_ml_codes, dgap_ml_warns = _validate_ml_text_claims(
+                draft.evidence_gap.recommendation_text,
+                ml,
+                strict_none_keywords=False,
+            )
+            error_codes.extend(dgap_ml_codes)
+            warnings.extend(dgap_ml_warns)
+
         # Validate top-level references too.
         for ref in draft.references:
             ch, r_codes, r_warns = self._validate_reference(ref, chunk_map, canonical, group)
@@ -2931,6 +3109,9 @@ class GroundingVerifier(VerifierPort):
         # 8. Verify spare_parts (empty list allowed; listed parts/SKUs must be grounded in cited chunks).
         cited_text_joined = "\n".join(ch.text for ch in cited_chunks)
         for part in draft.spare_parts:
+            part_ml_codes, part_ml_warns = _validate_ml_text_claims(part, ml, strict_none_keywords=False)
+            error_codes.extend(part_ml_codes)
+            warnings.extend(part_ml_warns)
             p_sub, p_cross = _detect_engine_violations(part, canonical, group)
             if p_sub:
                 error_codes.append("FOREIGN_SUBMODEL_NORM")
