@@ -711,12 +711,17 @@ def _rebind_grounded_item(
     )
 
 
+def _normalize_conflict_topic(topic: str) -> str:
+    """Normalize conflict topic for deterministic deduplication."""
+    return re.sub(r"\s+", " ", (topic or "").strip().lower().replace("ё", "е"))
+
+
 def _merge_conflicts(
     conflicts_a: Sequence[SourceConflict],
     conflicts_b: Sequence[SourceConflict],
 ) -> list[SourceConflict]:
     merged: list[SourceConflict] = []
-    seen: set[tuple[str, str, int, str, int]] = set()
+    seen: set[tuple[str, str, str, int, str, int]] = set()
     for c in (*conflicts_a, *conflicts_b):
         pair = sorted(
             [
@@ -726,6 +731,7 @@ def _merge_conflicts(
         )
         key = (
             c.conflict_kind,
+            _normalize_conflict_topic(c.topic),
             pair[0][0],
             pair[0][1],
             pair[1][0],
@@ -1259,8 +1265,14 @@ def _retain_dual_doc_conflict_chunks(
 def _build_conflict_disclosure_text(conflicts: Sequence[SourceConflict]) -> str:
     parts: list[str] = []
     for c in conflicts:
+        same_document = c.source_a.document_id == c.source_b.document_id
+        header = (
+            f"Расхождение внутри руководства ({c.topic}): "
+            if same_document
+            else f"Расхождение между руководствами одного двигателя ({c.topic}): "
+        )
         parts.append(
-            f"Расхождение между руководствами одного двигателя ({c.topic}): "
+            f"{header}"
             f"{c.source_a.manual}, стр. {c.source_a.pdf_page} — «{c.claim_a}»; "
             f"{c.source_b.manual}, стр. {c.source_b.pdf_page} — «{c.claim_b}». "
             f"{c.conservative_guidance}"
