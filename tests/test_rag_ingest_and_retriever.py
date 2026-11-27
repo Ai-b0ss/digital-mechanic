@@ -1,0 +1,531 @@
+"""Synthetic PDF ingest, table extraction, snapshot staging, and BM25+ retriever tests."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from contracts.models import OFFICIAL_MANUALS, IndexManifest, ManualRecord
+from contracts.ports import RetrieverPort
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+FIXTURE_INDEX_DIR = REPO_ROOT / "fixtures" / "index"
+HOLDOUT_EVAL_PATH = REPO_ROOT / "tests" / "rag_eval" / "holdout_eval_set.json"
+
+
+def _make_synthetic_manual(doc_id: str, group: str, models: tuple[str, ...], filename: str, pages: int) -> ManualRecord:
+    official = next(m for m in OFFICIAL_MANUALS if m.document_id == doc_id)
+    return ManualRecord(
+        document_id=doc_id,
+        engine_group=group,  # type: ignore[arg-type]
+        engine_models=models,
+        filename=filename,
+        manual_citation=official.manual_citation,
+        pages=pages,
+        sha256=hashlib.sha256(f"test-pdf:{doc_id}:{filename}".encode()).hexdigest(),
+    )
+
+
+def test_t_rag_01_oem_text_normalization_artifacts_ranges_glyphs_and_footnotes() -> None:
+    """T-RAG-01: normalize_oem_text strips PDF control artifacts, normalizes ranges/glyphs, detaches footnotes."""
+    from rag.text_norm import normalize_oem_text
+
+    raw = (
+        "Зазор клапа\ufffe\nнов состав\x02ляет 0,25...0,30 мм и 0,40…0,50 мм.\n"
+        "Мяг\u00adкий перенос, диаметр \uf0c610 мм, угол 180\u00ba \uf0b1 5\uf0b0.\n"
+        "Давление масла 4,0...7,0 кгс/см 2. Головка цилиндров1) требует проверки."
+    )
+    cleaned = normalize_oem_text(raw)
+
+    assert "\ufffe" not in cleaned
+    assert "\x02" not in cleaned
+    assert "\u00ad" not in cleaned
+    assert "клапанов составляет 0,25–0,30 мм и 0,40–0,50 мм." in cleaned
+    assert "Мягкий перенос" in cleaned
+    assert "∅10 мм" in cleaned
+    assert "180° ± 5°" in cleaned
+    assert "4,0–7,0 кгс/см²" in cleaned
+    assert "цилиндров [прим. 1]" in cleaned
+
+
+def test_t_rag_02_pure_stdlib_synthetic_pdf_and_rotate_90_table_extraction(tmp_path: Path) -> None:
+    """T-RAG-02: Pure-stdlib synthetic /Rotate 90 PDF extracts upright text and table without inversion."""
+    # Verify fixtures/synthetic_pdf.py uses strictly Python stdlib (zero pypdf/reportlab/pillow).
+    synth_src = (REPO_ROOT / "fixtures" / "synthetic_pdf.py").read_text(encoding="utf-8")
+    tree = ast.parse(synth_src)
+    stdlib_names = set(sys.stdlib_module_names)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                assert root in stdlib_names, f"Non-stdlib import in synthetic_pdf.py: {root}"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            assert root in stdlib_names, f"Non-stdlib import in synthetic_pdf.py: {root}"
+
+    from fixtures.synthetic_pdf import build_rotated_table_pdf
+    from rag.pdf_ingest import extract_pdf_document
+
+    pdf_path = build_rotated_table_pdf(
+        tmp_path / "rotated_table.pdf",
+        rows=[
+            ["Соединение", "Момент затяжки", "Условие"],
+            ["Болты ГБЦ", "135 ± 15 Н·м", "Холодный"],
+            ["Крышки коренных", "240 ± 20 Н·м", "Три приема"],
+        ],
+        rotation_deg=90,
+    )
+    manual = _make_synthetic_manual("G1-YAMZ236M2-OP", "G1", ("ЯМЗ-236М2",), pdf_path.name, 1)
+    pages = extract_pdf_document(manual, pdf_path)
+
+    assert len(pages) == 1
+    page = pages[0]
+    assert page.rotation_deg == 90
+    assert page.extraction_mode == "native"
+    assert page.tables, "Rotated table must be extracted"
+    tbl = page.tables[0]
+    headers_joined = " ".join(tbl["headers"])
+    rows_joined = " ".join(" ".join(r) for r in tbl["rows"])
+    assert "Соединение" in headers_joined
+    assert "Момент затяжки" in headers_joined
+    assert "Болты ГБЦ" in rows_joined
+    assert "135 ± 15 Н·м" in rows_joined
+    assert "Крышки коренных" in rows_joined
+    assert "| Соединение |" in page.text
+
+
+def test_t_rag_03_tiled_scan_single_full_page_render_logo_filter_and_diagram_labels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T-RAG-03: Tiled scan triggers one full-page 250-300 DPI render; small logo skips OCR; detects Рис. N."""
+    from fixtures.synthetic_pdf import build_tiled_scan_pdf
+    from rag import pdf_ingest
+    from rag.pdf_ingest import CallableOcrBackend, OcrPageOutput, extract_pdf_document
+
+    pdf_path = build_tiled_scan_pdf(tmp_path / "tiled_scan.pdf", tile_count=20)
+    render_calls: list[tuple[int, int]] = []
+    real_render = pdf_ingest.render_full_page_image
+
+    def _counting_render(path: Path, pdf_page: int, *, dpi: int = 300):
+        render_calls.append((pdf_page, dpi))
+        return real_render(path, pdf_page, dpi=dpi)
+
+    monkeypatch.setattr(pdf_ingest, "render_full_page_image", _counting_render)
+
+    ocr_pages_seen: list[tuple[int, str]] = []
+
+    def _fake_ocr(pil_img: object, pdf_page: int, rotation_deg: int) -> OcrPageOutput:
+        ocr_pages_seen.append((pdf_page, getattr(pil_img, "mode", "")))
+        return OcrPageOutput(
+            text="Проверка давления масла на холодном двигателе: норма 4,5 кгс/см². Рис. 7.",
+            confidence=0.92,
+            min_numeric_confidence=0.89,
+        )
+
+    manual = _make_synthetic_manual("G1-YAMZ236M2-REP", "G1", ("ЯМЗ-236М2",), pdf_path.name, 2)
+    pages = extract_pdf_document(manual, pdf_path, ocr_backend=CallableOcrBackend(_fake_ocr), dpi=300)
+
+    assert len(pages) == 2
+    # Page 1 (20 tiled scan strips): rendered ONCE full-page at 300 DPI, grayscale preprocessed.
+    assert render_calls == [(1, 300)]
+    assert ocr_pages_seen == [(1, "L")]
+    assert pages[0].extraction_mode == "ocr"
+    assert pages[0].numeric_norms_eligible is True
+    assert pages[0].has_visual_diagram is True
+    assert pages[0].diagram_labels == ("Рис. 7",)
+
+    # Page 2 (small logo <= 220x80 + clean native text): OCR skipped, diagram label extracted natively.
+    assert pages[1].extraction_mode == "native"
+    assert pages[1].numeric_norms_eligible is True
+    assert pages[1].has_visual_diagram is True
+    assert pages[1].diagram_labels == ("Рис. 12",)
+    assert not list(tmp_path.rglob("*.webp"))
+
+
+def test_t_rag_04_dense_cad_primitives_bypass_lattice_via_tier2_clustering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T-RAG-04: Dense vector page (>600 lines+rects) bypasses pdfplumber lattice and uses Tier-2 clustering."""
+    import pdfplumber.page
+
+    from fixtures.synthetic_pdf import build_dense_cad_table_pdf
+    from rag.pdf_ingest import extract_pdf_document
+
+    pdf_path = build_dense_cad_table_pdf(
+        tmp_path / "dense_cad.pdf",
+        rows=[
+            ["Соединение", "Момент", "Этап"],
+            ["Болты маховика", "180 Н·м", "1 прием"],
+            ["Болты шатунов", "110 Н·м", "2 прием"],
+        ],
+        vector_primitives=650,
+    )
+
+    lattice_called = False
+    orig_extract_tables = pdfplumber.page.Page.extract_tables
+
+    def _forbid_lattice(self, *args, **kwargs):
+        nonlocal lattice_called
+        lattice_called = True
+        return orig_extract_tables(self, *args, **kwargs)
+
+    monkeypatch.setattr(pdfplumber.page.Page, "extract_tables", _forbid_lattice)
+
+    manual = _make_synthetic_manual("G2-YAMZ536-REP", "G2", ("ЯМЗ-536",), pdf_path.name, 1)
+    pages = extract_pdf_document(manual, pdf_path)
+
+    assert lattice_called is False, "Lattice solver must be bypassed when lines+rects > 600"
+    assert len(pages) == 1
+    assert pages[0].tables, "Tier-2 coordinate clustering must recover table rows"
+    assert pages[0].tables[0]["method"] == "tier2_clustering"
+    assert "Болты маховика" in pages[0].tables[0]["markdown"]
+    assert "180 Н·м" in pages[0].tables[0]["markdown"]
+
+
+def test_t_rag_05_atomic_snapshot_staging_content_hash_and_current_flip(tmp_path: Path) -> None:
+    """T-RAG-05: Atomic staging validates chunks_content_sha256, flips CURRENT.json, leaves no diagrams.jsonl."""
+    from fixtures.synthetic_pdf import build_text_pdf
+    from rag.index_store import (
+        IndexIntegrityError,
+        IndexStore,
+        compute_chunks_content_sha256,
+        stage_and_publish_snapshot,
+    )
+    from rag.pdf_ingest import ingest_manuals_to_snapshot
+
+    pdf_dir = tmp_path / "pdfs"
+    index_dir = tmp_path / "idx"
+    p1 = build_text_pdf(
+        pdf_dir / "syn_g1.pdf",
+        [["На холодном двигателе ЯМЗ-236М2 проверить тепловой зазор клапанов 0,25–0,30 мм."]],
+    )
+    manual = _make_synthetic_manual("G1-YAMZ236M2-OP", "G1", ("ЯМЗ-236М2",), p1.name, 1)
+
+    manifest_v1 = ingest_manuals_to_snapshot([manual], pdf_dir, index_dir, snapshot_id="build_v1")
+    assert (index_dir / "CURRENT.json").exists()
+    assert not list(index_dir.rglob("diagrams.jsonl"))
+    assert not list(index_dir.rglob("*.webp"))
+
+    loaded = IndexStore.load(index_dir, verify_integrity=True)
+    assert loaded.manifest.index_version == manifest_v1.index_version
+    assert loaded.manifest.chunks_content_sha256 == manifest_v1.chunks_content_sha256
+    assert len(loaded.chunks) >= 1
+
+    # Verify chunks_content_sha256 changes if pdf_page or ocr_min_numeric_confidence changes.
+    base_rec = {
+        "chunk_id": "c-1",
+        "pdf_page": 1,
+        "text": "Норма 0,30 мм",
+        "citation_eligible": True,
+        "provenance_verified": True,
+        "extraction_method": "ocr",
+        "ocr_min_numeric_confidence": 0.85,
+    }
+    h_base = compute_chunks_content_sha256([base_rec])
+    assert compute_chunks_content_sha256([{**base_rec, "pdf_page": 2}]) != h_base
+    assert compute_chunks_content_sha256([{**base_rec, "ocr_min_numeric_confidence": 0.60}]) != h_base
+
+    # Failed staging (bad manifest hash) MUST preserve existing CURRENT.json untouched.
+    bad_manifest = IndexManifest(
+        index_version="idx-corrupt",
+        snapshot_id="build_bad",
+        extractor_version="test",
+        ocr_backend="noop",
+        created_at="2026-11-27T00:00:00Z",
+        documents=[manual],
+        total_pages=1,
+        total_chunks=1,
+        citable_chunks=1,
+        chunks_content_sha256="0" * 64,
+    )
+    with pytest.raises(IndexIntegrityError):
+        stage_and_publish_snapshot(
+            index_dir,
+            snapshot_id="build_bad",
+            manifest=bad_manifest,
+            chunk_records=[loaded.chunks[0].model_dump(mode="json")],
+        )
+    current = json.loads((index_dir / "CURRENT.json").read_text(encoding="utf-8"))
+    assert current["snapshot_id"] == "build_v1"
+    assert not (index_dir / "snapshots" / "build_bad").exists()
+
+
+def test_t_rag_06_engine_locked_bm25_across_all_four_groups() -> None:
+    """T-RAG-06: Engine-locked BM25+ returns strictly same-engine documents across G1..G4."""
+    from rag.retriever import BM25ManualRetriever
+
+    retriever = BM25ManualRetriever.from_index_dir(FIXTURE_INDEX_DIR)
+    assert isinstance(retriever, RetrieverPort)
+    assert retriever.get_index_manifest().snapshot_id == "fixture_v1"
+
+    cases = [
+        ("ЯМЗ-236М2", "G1", "давление масла в системе смазки"),
+        ("ЯМЗ-536", "G2", "зазоры впускных и выпускных клапанов"),
+        ("ЗМЗ-5234.10", "G3", "проверка свечей зажигания"),
+        ("ЗМЗ-40905.10", "G4", "давление в топливной рампе"),
+    ]
+    for engine_model, expected_group, query in cases:
+        res = retriever.search(engine_model, query, top_k=4)
+        assert res.engine_group == expected_group
+        assert res.chunks, f"Expected hits for {engine_model}"
+        assert all(ch.engine_group == expected_group for ch in res.chunks)
+        assert res.coverage_refusal_reason is None
+
+    # Verify get_page_text reconstructs IndexedPage from fixture snapshot.
+    page = retriever.get_page_text("G2-YAMZ536-REP", 262)
+    assert page is not None
+    assert page.pdf_page == 262
+    assert page.has_visual_diagram is True
+    assert "Рис. 45" in page.diagram_labels
+
+
+def test_t_rag_07_oem_synonym_expansion_egr_and_abbreviations() -> None:
+    """T-RAG-07: Bidirectional OEM synonyms resolve EGR<->СРОГ/рециркуляция, ТНВД, ГБЦ, КПП, ГУР, ГРМ, ДМРВ."""
+    from rag.retriever import BM25ManualRetriever
+    from rag.text_norm import expand_synonyms, stem_word
+
+    assert stem_word("срог") in expand_synonyms("клапан EGR")
+    assert stem_word("рециркуляция") in expand_synonyms("клапан ЕГР")
+    assert "egr" in expand_synonyms("клапан СРОГ рециркуляция")
+    assert stem_word("топливный") in expand_synonyms("проверка ТНВД")
+    assert stem_word("головка") in expand_synonyms("болты ГБЦ")
+    assert stem_word("коробка") in expand_synonyms("масло КПП")
+    assert stem_word("гидроусилитель") in expand_synonyms("насос ГУР")
+    assert stem_word("газораспределительный") in expand_synonyms("цепь ГРМ")
+    assert stem_word("датчик") in expand_synonyms("проверить ДМРВ")
+
+    retriever = BM25ManualRetriever.from_index_dir(FIXTURE_INDEX_DIR)
+    res_g2 = retriever.search("ЯМЗ-536", "проверка клапана EGR", top_k=4)
+    assert any(ch.pdf_page == 42 and ch.document_id == "G2-YAMZ536-OP" for ch in res_g2.chunks)
+
+    res_g3 = retriever.search("ЗМЗ-5234.10", "неисправность EGR", top_k=4)
+    assert any(ch.pdf_page == 50 and ch.document_id == "G3-ZMZ5234-REP" for ch in res_g3.chunks)
+
+    res_g4 = retriever.search("ЗМЗ-40905.10", "проверка ДМРВ", top_k=4)
+    assert any(ch.pdf_page == 77 and ch.document_id == "G4-ZMZ409-COMB" for ch in res_g4.chunks)
+
+
+def test_t_rag_08_fault_code_stripped_before_layer2_coverage_refusal() -> None:
+    """T-RAG-08: Mock F01..F14 codes are stripped prior to Layer-2 lexical coverage scoring."""
+    from rag.retriever import BM25ManualRetriever
+    from rag.text_norm import strip_fault_codes
+
+    assert strip_fault_codes("F01 F08 проверка зазора клапанов") == "проверка зазора клапанов"
+
+    retriever = BM25ManualRetriever.from_index_dir(FIXTURE_INDEX_DIR)
+    res = retriever.search("ЯМЗ-236М2", "F08 давление начала впрыскивания форсунок", fault_code="F08", top_k=4)
+    assert res.coverage_refusal_reason is None
+    assert any(ch.document_id == "G1-YAMZ236M2-OP" and ch.pdf_page == 37 for ch in res.chunks)
+
+    # Code-only query falls back cleanly using fault taxonomy metadata without F-code penalty.
+    res_code_only = retriever.search("ЯМЗ-536", "F01", fault_code="F01", top_k=4)
+    assert res_code_only.coverage_refusal_reason is None
+    assert any(ch.pdf_page == 85 for ch in res_code_only.chunks)
+
+
+def test_t_rag_09_snowballstemmer_russian_inflections() -> None:
+    """T-RAG-09: BSD-3 snowballstemmer normalizes Russian technical inflections consistently."""
+    from rag.text_norm import stem_word
+
+    assert stem_word("клапанов") == stem_word("клапаны") == stem_word("клапана")
+    assert stem_word("форсунок") == stem_word("форсунки") == stem_word("форсунка")
+    assert stem_word("давление") == stem_word("давления") == stem_word("давлению")
+    assert stem_word("затяжки") == stem_word("затянуть") == stem_word("подтянуть")
+
+
+def test_t_rag_10_low_ocr_numeric_confidence_guard_preserves_native_pages(tmp_path: Path) -> None:
+    """T-RAG-10: ocr_min_numeric_confidence < 0.75 sets numeric_norms_eligible=False without demoting native."""
+    from fixtures.synthetic_pdf import SyntheticImageSpec, SyntheticPageSpec, write_synthetic_pdf
+    from rag.pdf_ingest import CallableOcrBackend, OcrPageOutput, extract_pdf_document
+
+    # Page 1: native text page; Page 2: full-page scan with low OCR digit confidence (0.62 < 0.75).
+    p_native = SyntheticPageSpec(
+        text_items=((50.0, 760.0, "На холодном двигателе проверить зазор клапанов 0,25–0,30 мм на стенде.", 11.0),)
+    )
+    p_scan = SyntheticPageSpec(
+        images=(
+            SyntheticImageSpec(
+                name="Scan0",
+                width=500,
+                height=700,
+                x=20.0,
+                y=40.0,
+                draw_width=550.0,
+                draw_height=760.0,
+                gray_level=220,
+            ),
+        )
+    )
+    pdf_path = write_synthetic_pdf(tmp_path / "mixed_native_and_ocr.pdf", [p_native, p_scan])
+    manual = _make_synthetic_manual("G1-YAMZ236M2-REP", "G1", ("ЯМЗ-236М2",), pdf_path.name, 2)
+
+    def _low_num_ocr(_img: object, _page: int, _rot: int) -> OcrPageOutput:
+        return OcrPageOutput(
+            text="Момент затяжки болтов крепления крышек 135 Н·м.",
+            confidence=0.84,
+            min_numeric_confidence=0.62,
+        )
+
+    pages = extract_pdf_document(manual, pdf_path, ocr_backend=CallableOcrBackend(_low_num_ocr), dpi=260)
+    assert len(pages) == 2
+    assert pages[0].extraction_mode == "native"
+    assert pages[0].numeric_norms_eligible is True
+    assert pages[1].extraction_mode == "ocr"
+    assert pages[1].ocr_min_numeric_confidence == pytest.approx(0.62)
+    assert pages[1].numeric_norms_eligible is False
+
+
+def test_t_rag_11_holdout_eval_set_metadata_only_hygiene_audit() -> None:
+    """T-RAG-11: holdout_eval_set.json is balanced 5/5/5/5 G1-G4 and contains metadata only (zero excerpts)."""
+    payload = json.loads(HOLDOUT_EVAL_PATH.read_text(encoding="utf-8"))
+    cases = payload["cases"]
+    assert len(cases) == 20
+
+    by_group: dict[str, int] = {"G1": 0, "G2": 0, "G3": 0, "G4": 0}
+    official_by_id = {m.document_id: m for m in OFFICIAL_MANUALS}
+    forbidden_keys = {"text", "excerpt", "verbatim_quote", "paragraph", "chunk_text", "manual_text"}
+
+    for case in cases:
+        assert forbidden_keys.isdisjoint(case.keys()), f"Forbidden excerpt key in {case['eval_id']}"
+        assert len(case["query"]) <= 160
+        grp = case["engine_group"]
+        by_group[grp] += 1
+        doc = official_by_id[case["expected_document_id"]]
+        assert doc.engine_group == grp
+        assert 1 <= int(case["expected_pdf_page"]) <= doc.pages
+        assert isinstance(case["unit_keywords"], list) and case["unit_keywords"]
+
+    assert by_group == {"G1": 5, "G2": 5, "G3": 5, "G4": 5}
+
+
+def test_t_rag_12_out_of_corpus_query_triggers_clean_refusal() -> None:
+    """T-RAG-12: Out-of-corpus query (transmission fluid capacity on ЗМЗ-5234.10) triggers clean refusal."""
+    from rag.retriever import BM25ManualRetriever
+
+    retriever = BM25ManualRetriever.from_index_dir(FIXTURE_INDEX_DIR)
+    res = retriever.search(
+        "ЗМЗ-5234.10",
+        "объем трансмиссионного масла коробки передач ЗМЗ-5234.10",
+        top_k=6,
+    )
+    assert res.chunks == []
+    assert res.conflicts == []
+    assert res.coverage_refusal_reason == "LOW_LEXICAL_COVERAGE"
+
+
+@pytest.mark.external_pdf
+def test_t_rag_13_real_six_pdf_ingest(tmp_path: Path) -> None:
+    """T-RAG-13: End-to-end ingestion check over the full official 6-PDF corpus (1,743 pages)."""
+    manuals_env = os.environ.get("DM_MANUALS_DIR", "").strip()
+    if not manuals_env or not Path(manuals_env).is_dir() or not shutil.which("tesseract"):
+        pytest.skip("Requires mounted official 6-PDF corpus (DM_MANUALS_DIR) and tesseract binary")
+
+    from rag.pdf_ingest import ingest_official_corpus, resolve_ocr_backend
+
+    manifest = ingest_official_corpus(
+        Path(manuals_env),
+        tmp_path / "official_index",
+        snapshot_id="official_verify",
+        ocr_backend=resolve_ocr_backend("tesseract"),
+    )
+    assert manifest.total_pages == 1743
+    assert manifest.total_chunks > 0
+
+
+@pytest.mark.external_pdf
+def test_t_rag_14_real_tesseract_ocr_and_holdout_accuracy(tmp_path: Path) -> None:
+    """T-RAG-14: Real 300 DPI Tesseract OCR and holdout page accuracy check on the official corpus."""
+    manuals_env = os.environ.get("DM_MANUALS_DIR", "").strip()
+    if not manuals_env or not Path(manuals_env).is_dir() or not shutil.which("tesseract"):
+        pytest.skip("Requires mounted official 6-PDF corpus (DM_MANUALS_DIR) and tesseract binary")
+
+    from rag.pdf_ingest import extract_pdf_document, resolve_ocr_backend
+
+    rep_manual = next(m for m in OFFICIAL_MANUALS if m.document_id == "G1-YAMZ236M2-REP")
+    pages = extract_pdf_document(
+        rep_manual,
+        Path(manuals_env) / rep_manual.filename,
+        ocr_backend=resolve_ocr_backend("tesseract"),
+        dpi=300,
+    )
+    assert len(pages) == rep_manual.pages
+    for page_num in (49, 50, 62, 65, 69):
+        text = pages[page_num - 1].text
+        assert text.strip(), f"Empty OCR output on page {page_num}"
+        assert "H-M" not in text and "Mla" not in text
+
+
+def test_t_rag_15_two_pdf_sibling_diversity_slot_retrieves_both_g1_manuals() -> None:
+    """T-RAG-15: ЯМЗ-236М2 valve-timing query retrieves BOTH OP p.31 and REP pp.269, 276 with conflict."""
+    from rag.index_store import IndexStore, compute_chunks_content_sha256
+    from rag.retriever import BM25ManualRetriever
+
+    # 1. Verify on committed synthetic fixture index.
+    retriever = BM25ManualRetriever.from_index_dir(FIXTURE_INDEX_DIR)
+    res = retriever.search(
+        "ЯМЗ-236М2",
+        "через сколько минут после остановки двигателя проверять зазоры клапанов",
+        top_k=6,
+    )
+    doc_pages = {(ch.document_id, ch.pdf_page) for ch in res.chunks}
+    assert ("G1-YAMZ236M2-OP", 31) in doc_pages
+    assert ("G1-YAMZ236M2-REP", 269) in doc_pages
+    assert ("G1-YAMZ236M2-REP", 276) in doc_pages
+    assert any(c.conflict_kind == "condition_polarity" for c in res.conflicts)
+
+    # 2. Explicitly exercise sibling diversity slot when primary top_k hits come exclusively from one PDF.
+    store = IndexStore.load(FIXTURE_INDEX_DIR)
+    op_31 = store.get_chunk("G1-YAMZ236M2-OP-P0031-C01")
+    rep_269 = store.get_chunk("G1-YAMZ236M2-REP-P0269-C01")
+    rep_276 = store.get_chunk("G1-YAMZ236M2-REP-P0276-C01")
+    assert op_31 is not None and rep_269 is not None and rep_276 is not None
+
+    # Create 3 high-density OP chunks so primary top_k=3 is 100% OP, forcing sibling lookup into REP.
+    boosted_chunks = [
+        op_31,
+        op_31.model_copy(
+            update={
+                "chunk_id": "G1-YAMZ236M2-OP-P0031-C02",
+                "text": (
+                    "Регулировка клапанов ЯМЗ-236М2: зазор клапанов 0,25–0,30 мм "
+                    "менее чем через 15 минут после остановки."
+                ),
+            }
+        ),
+        op_31.model_copy(
+            update={
+                "chunk_id": "G1-YAMZ236M2-OP-P0031-C03",
+                "text": (
+                    "Регулировка клапанов ЯМЗ-236М2: проверка зазоров клапанов "
+                    "менее чем через 15 минут после остановки двигателя."
+                ),
+            }
+        ),
+        rep_269,
+        rep_276,
+    ]
+    custom_manifest = store.manifest.model_copy(
+        update={
+            "total_chunks": len(boosted_chunks),
+            "citable_chunks": len(boosted_chunks),
+            "chunks_content_sha256": compute_chunks_content_sha256(boosted_chunks),
+        }
+    )
+    custom_retriever = BM25ManualRetriever(IndexStore(custom_manifest, boosted_chunks))
+    div_res = custom_retriever.search(
+        "ЯМЗ-236М2",
+        "регулировка клапанов менее чем через 15 минут после остановки",
+        top_k=3,
+    )
+    assert div_res.sibling_diversity_applied is True
+    assert {"G1-YAMZ236M2-OP", "G1-YAMZ236M2-REP"} == {ch.document_id for ch in div_res.chunks}
+    assert any(c.conflict_kind == "condition_polarity" for c in div_res.conflicts)

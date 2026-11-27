@@ -1,0 +1,6 @@
+{
+  "snapshot_id": "fixture_v1",
+  "index_version": "fixture-v1-20261127",
+  "manifest_path": "snapshots/fixture_v1/manifest.json",
+  "chunks_path": "snapshots/fixture_v1/chunks.jsonl"
+}
