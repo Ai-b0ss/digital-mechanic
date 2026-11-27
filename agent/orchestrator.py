@@ -1647,11 +1647,13 @@ class DiagnosticOrchestrator:
         tools: Sequence[Mapping[str, Any]] | None = None,
         headroom_tokens: int = 192,
         max_prompt_tokens: int | None = None,
+        conflicts: Sequence[SourceConflict] | None = None,
     ) -> list[dict[str, Any]]:
         """Pack only evidence chunk bodies using query-focused windows before rendering the prompt template.
 
         Note: Never mutates or drops source chunks passed to the deterministic verifier; only caps the
-        text budget rendered into the LLM prompt so CPU prefill stays bounded.
+        text budget rendered into the LLM prompt so CPU prefill stays bounded, while explicitly
+        anchoring both sides of any detected SourceConflict inside the rendered text.
         """
         if not chunks:
             return render_messages("")
@@ -1660,6 +1662,32 @@ class DiagnosticOrchestrator:
         target_input = ctx_window - max_out - max(0, headroom_tokens)
         if max_prompt_tokens is not None and max_prompt_tokens > 0:
             target_input = min(target_input, int(max_prompt_tokens))
+
+        # Map (document_id, pdf_page) -> conflict claims that MUST remain visible in rendered text.
+        conflict_claims_by_page: dict[tuple[str, int], list[str]] = {}
+        for cf in conflicts or ():
+            for ref, claim in ((cf.source_a, cf.claim_a), (cf.source_b, cf.claim_b)):
+                if claim and claim.strip():
+                    conflict_claims_by_page.setdefault((ref.document_id, ref.pdf_page), []).append(claim.strip())
+
+        def _trim_chunk_preserving_conflicts(c: EvidenceChunk, raw_txt: str, cap: int) -> str:
+            claims = conflict_claims_by_page.get((c.document_id, c.pdf_page), [])
+            eff_hint = " ".join([query_hint, *claims]).strip() if claims else query_hint
+            if len(raw_txt) <= cap:
+                return raw_txt
+            trimmed_txt, _ = select_query_focused_window(raw_txt, max_chars=cap, query_hint=eff_hint)
+            missing_claims = [cl for cl in claims if cl in raw_txt and cl not in trimmed_txt]
+            if not missing_claims:
+                return trimmed_txt
+            # Anchor window directly around the first missing conflict claim so both sides stay verbatim.
+            anchor = missing_claims[0]
+            pos = raw_txt.find(anchor)
+            if pos >= 0:
+                half = max(0, (cap - len(anchor)) // 2)
+                start = max(0, pos - half)
+                end = min(len(raw_txt), max(pos + len(anchor), start + cap))
+                return raw_txt[start:end].strip()
+            return trimmed_txt
 
         full_ev = format_evidence_blocks(chunks, sanitized_texts=sanitized_map)
         full_msgs = render_messages(full_ev)
@@ -1683,8 +1711,25 @@ class DiagnosticOrchestrator:
             context_window_limit=ctx_window,
             calibrator=self.calibrator,
         )
-        if base_est.context_overflow_risk or base_est.estimated_input_tokens >= target_input:
+        if base_est.context_overflow_risk:
             return full_msgs
+        if base_est.estimated_input_tokens >= target_input:
+            # Even when base prompt + large tool schemas already exceed max_prompt_tokens,
+            # still compress evidence chunks to focused windows instead of returning full_msgs untrimmed.
+            min_cap = 180
+            caps = {c.chunk_id: min_cap for c in chunks}
+            trimmed_map: dict[str, str] = {}
+            for c in chunks:
+                raw_txt = sanitized_map.get(c.chunk_id, c.text)
+                trimmed_map[c.chunk_id] = _trim_chunk_preserving_conflicts(c, raw_txt, min_cap)
+            return render_messages(
+                format_evidence_blocks(
+                    chunks,
+                    sanitized_texts=trimmed_map,
+                    per_chunk_caps=caps,
+                    query_hint=query_hint,
+                )
+            )
 
         avail_ev_tokens = max(64, target_input - base_est.estimated_input_tokens)
         active_chunks = list(chunks)
@@ -1703,11 +1748,7 @@ class DiagnosticOrchestrator:
             for c in active_chunks:
                 raw_txt = sanitized_map.get(c.chunk_id, c.text)
                 cap = caps[c.chunk_id]
-                if len(raw_txt) > cap:
-                    trimmed_txt, _ = select_query_focused_window(raw_txt, max_chars=cap, query_hint=query_hint)
-                    trimmed_map[c.chunk_id] = trimmed_txt
-                else:
-                    trimmed_map[c.chunk_id] = raw_txt
+                trimmed_map[c.chunk_id] = _trim_chunk_preserving_conflicts(c, raw_txt, cap)
             ev_blocks = format_evidence_blocks(
                 active_chunks,
                 sanitized_texts=trimmed_map,
@@ -2763,6 +2804,7 @@ class DiagnosticOrchestrator:
                 query_hint=query,
                 render_messages=_render_diag_messages,
                 max_prompt_tokens=2200,
+                conflicts=all_conflicts,
             )
 
             sections, content, ver_passed, guard_triggered = self._generate_and_verify_diagnostic_sections(
@@ -3591,7 +3633,8 @@ class DiagnosticOrchestrator:
                     query_hint=cleaned_msg,
                     render_messages=_render_tool_loop_messages,
                     tools=tool_schemas,
-                    max_prompt_tokens=2000 if tool_schemas else 2200,
+                    max_prompt_tokens=3400 if tool_schemas else 2200,
+                    conflicts=active_conflicts,
                 )
 
                 llm_resp = self._call_llm(

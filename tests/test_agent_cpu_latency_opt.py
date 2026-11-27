@@ -357,3 +357,222 @@ def test_surgical_repair_prompt_includes_actionable_verb_and_condition_hints(tmp
     finally:
         store.close_all()
         _ = (time.monotonic(), RetrievalResult)
+
+
+def test_pack_evidence_caps_evidence_even_with_large_tool_schemas(tmp_path: Path) -> None:
+    """Verify max_prompt_tokens still trims evidence when base + tool_schemas already exceed target."""
+    from agent.prompts import TOOL_LOOP_DECISION_PROMPT
+    from agent.tools import ToolName, build_openai_tool_schemas
+
+    ml = MLDiagnosis(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0001",
+        status="anomaly",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        anomaly_score=0.78,
+        confidence=0.86,
+        signal_quality="good",
+        description="Признак снижения давления масла.",
+        model_version="test-v1",
+    )
+    llm = _CaptureLLM([("{}", 100.0)])
+    orch, store, _ = _build_orchestrator(tmp_path, ml=ml, llm=llm)
+    try:
+        schemas = build_openai_tool_schemas(authorized_tools=tuple(ToolName))
+        big_chunks = [
+            EvidenceChunk(
+                chunk_id=f"G1-TS-{i}",
+                document_id="G1-YAMZ236M2-OP",
+                manual="236-3902150-Б РЭ",
+                document_sha256="a" * 64,
+                document_version="v1",
+                engine_group="G1",
+                pdf_page=10 + i,
+                breadcrumb="Система смазки",
+                text=(
+                    f"На прогретом двигателе ЯМЗ-236М2 проверить давление масла ({i}). "
+                    + ("Описание конструктивных узлов системы смазки двигателя. " * 40)
+                ),
+                score=0.9 - i * 0.05,
+                numeric_norms_eligible=True,
+                index_version="fixture-v1-20261127",
+            )
+            for i in range(6)
+        ]
+        san_map = {c.chunk_id: c.text for c in big_chunks}
+
+        def _render_tools(ev: str) -> list[dict[str, Any]]:
+            return [
+                {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
+                {
+                    "role": "user",
+                    "content": TOOL_LOOP_DECISION_PROMPT.render_user(
+                        chat_id="c1",
+                        session_state="DIAGNOSED_ANOMALY",
+                        context_version=2,
+                        vehicle_id="SYN-001",
+                        engine_model="ЯМЗ-236М2",
+                        engine_group="G1",
+                        session_id="SYN-S-0001",
+                        round_index=1,
+                        max_rounds=4,
+                        tool_catalog="all",
+                        history_block="нет",
+                        user_message="Какое давление масла?",
+                        observations_block=ev or "нет",
+                        available_chunk_ids=", ".join(c.chunk_id for c in big_chunks),
+                    ),
+                },
+            ]
+
+        uncapped = orch._pack_evidence_for_prompt(
+            chunks=big_chunks,
+            sanitized_map=san_map,
+            query_hint="давление масла",
+            render_messages=_render_tools,
+            tools=schemas,
+            max_prompt_tokens=None,
+        )
+        capped = orch._pack_evidence_for_prompt(
+            chunks=big_chunks,
+            sanitized_map=san_map,
+            query_hint="давление масла",
+            render_messages=_render_tools,
+            tools=schemas,
+            max_prompt_tokens=2000,
+        )
+        uncapped_chars = sum(len(m["content"]) for m in uncapped)
+        capped_chars = sum(len(m["content"]) for m in capped)
+        assert capped_chars < uncapped_chars * 0.55, (
+            f"Expected evidence compression even when base+tool_schemas > cap "
+            f"(capped={capped_chars}, uncapped={uncapped_chars})"
+        )
+        for c in big_chunks:
+            assert c.chunk_id in capped[1]["content"]
+    finally:
+        store.close_all()
+
+
+def test_pack_evidence_preserves_both_conflict_sides_in_rendered_text(tmp_path: Path) -> None:
+    """Verify BOTH sides' conflicting claims (not only chunk IDs) remain in rendered prompt text."""
+    ml = MLDiagnosis(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0001",
+        status="anomaly",
+        anomaly_type="F01",
+        anomaly_title="Клапанный механизм",
+        anomaly_score=0.78,
+        confidence=0.86,
+        signal_quality="good",
+        description="Стук клапанов ГРМ.",
+        model_version="test-v1",
+    )
+    llm = _CaptureLLM([("{}", 100.0)])
+    orch, store, _ = _build_orchestrator(tmp_path, ml=ml, llm=llm)
+    try:
+        filler = "Общие сведения по техническому обслуживанию узлов двигателя ЯМЗ-236М2. " * 30
+        chunks = [
+            EvidenceChunk(
+                chunk_id="G1-CONFLICT-OP",
+                document_id="G1-YAMZ236M2-OP",
+                manual="236-3902150-Б РЭ",
+                document_sha256="a" * 64,
+                document_version="v1",
+                engine_group="G1",
+                pdf_page=31,
+                breadcrumb="Клапанный механизм",
+                text=(
+                    f"{filler} Проверку и регулировку тепловых зазоров клапанов ЯМЗ-236М2 "
+                    "проводить менее чем через 15 минут после остановки двигателя."
+                ),
+                score=0.95,
+                numeric_norms_eligible=True,
+                index_version="fixture-v1-20261127",
+            ),
+            EvidenceChunk(
+                chunk_id="G1-CONFLICT-REP",
+                document_id="G1-YAMZ236M2-REP",
+                manual="236.01.01 РК",
+                document_sha256="b" * 64,
+                document_version="v1",
+                engine_group="G1",
+                pdf_page=269,
+                breadcrumb="Клапанный механизм",
+                text=(
+                    f"{filler} Проверку тепловых зазоров клапанов ЯМЗ-236М2 проводить "
+                    "на холодном двигателе не ранее, чем через 15 мин после остановки двигателя."
+                ),
+                score=0.94,
+                numeric_norms_eligible=True,
+                index_version="fixture-v1-20261127",
+            ),
+            *[
+                EvidenceChunk(
+                    chunk_id=f"G1-EXTRA-{i}",
+                    document_id="G1-YAMZ236M2-OP",
+                    manual="236-3902150-Б РЭ",
+                    document_sha256="a" * 64,
+                    document_version="v1",
+                    engine_group="G1",
+                    pdf_page=50 + i,
+                    breadcrumb="Прочее",
+                    text=filler * 2,
+                    score=0.5,
+                    numeric_norms_eligible=True,
+                    index_version="fixture-v1-20261127",
+                )
+                for i in range(4)
+            ],
+        ]
+        san_map = {c.chunk_id: c.text for c in chunks}
+
+        def _render(ev: str) -> list[dict[str, Any]]:
+            return [
+                {"role": "system", "content": DIAGNOSTIC_EXPLANATION_PROMPT.system_prompt},
+                {"role": "user", "content": ev},
+            ]
+
+        from contracts.models import SourceConflict, TicketReference
+
+        conflict = SourceConflict(
+            conflict_kind="condition_polarity",
+            topic="Время выдержки перед проверкой зазоров клапанов",
+            source_a=TicketReference(
+                document_id="G1-YAMZ236M2-OP",
+                manual="236-3902150-Б РЭ",
+                pdf_page=31,
+                verbatim_quote="проводить менее чем через 15 минут после остановки двигателя.",
+                chunk_id="G1-CONFLICT-OP",
+                document_sha256="a" * 64,
+                document_version="v1",
+                index_version="fixture-v1-20261127",
+            ),
+            claim_a="менее чем через 15 минут",
+            source_b=TicketReference(
+                document_id="G1-YAMZ236M2-REP",
+                manual="236.01.01 РК",
+                pdf_page=269,
+                verbatim_quote="на холодном двигателе не ранее, чем через 15 мин после остановки двигателя.",
+                chunk_id="G1-CONFLICT-REP",
+                document_sha256="b" * 64,
+                document_version="v1",
+                index_version="fixture-v1-20261127",
+            ),
+            claim_b="не ранее, чем через 15 мин",
+            conservative_guidance="Ориентироваться на проверку на холодном двигателе.",
+        )
+
+        packed = orch._pack_evidence_for_prompt(
+            chunks=chunks,
+            sanitized_map=san_map,
+            query_hint="тепловые зазоры клапанов через 15 минут после остановки",
+            render_messages=_render,
+            max_prompt_tokens=2200,
+            conflicts=[conflict],
+        )
+        rendered_text = packed[1]["content"]
+        assert "менее чем через 15 минут" in rendered_text
+        assert "не ранее, чем через 15 мин" in rendered_text
+    finally:
+        store.close_all()
