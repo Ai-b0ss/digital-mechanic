@@ -328,6 +328,18 @@ def _is_non_meaningful_or_page_number_only(text: str) -> bool:
     return True
 
 
+def is_citation_ineligible_text(
+    text: str,
+    *,
+    min_clean_chars: int = LOW_TEXT_HARD_THRESHOLD,
+) -> bool:
+    """Return True when page text is empty, page-number-only, or short OCR/stub noise below min_clean_chars."""
+    if _is_non_meaningful_or_page_number_only(text):
+        return True
+    clean_chars = len(re.sub(r"\s+", "", text))
+    return clean_chars < min_clean_chars
+
+
 def should_trigger_ocr(native_text: str, non_logo_raster_coverage: float) -> bool:
     """Decide whether a page requires full-page OCR based on clean text length and non-logo coverage."""
     clean_chars = len(re.sub(r"\s+", "", native_text))
@@ -415,7 +427,7 @@ def extract_pdf_document(
                 and not ocr_succeeded
                 and (non_logo_count > 0 or should_trigger_ocr(final_text, raster_coverage))
             )
-            if _is_non_meaningful_or_page_number_only(final_text) or unresolved_ocr:
+            if is_citation_ineligible_text(final_text) or unresolved_ocr:
                 numeric_norms_eligible = False
 
             diagram_labels = extract_diagram_labels(final_text)
@@ -498,7 +510,7 @@ def chunk_indexed_page(
         else:
             merged.append((txt, False))
 
-    page_citation_eligible = not _is_non_meaningful_or_page_number_only(page.text) and not (
+    page_citation_eligible = not is_citation_ineligible_text(page.text) and not (
         page.extraction_mode == "native" and not page.numeric_norms_eligible
     )
 
@@ -640,3 +652,103 @@ def ingest_official_corpus(
         dpi=dpi,
         validate_hashes_and_pages=True,
     )
+
+
+def rebuild_snapshot_citation_gates(
+    source_index_dir: Path,
+    out_index_dir: Path,
+    *,
+    snapshot_id: str | None = None,
+    min_clean_chars: int = LOW_TEXT_HARD_THRESHOLD,
+    min_ocr_numeric_confidence: float = MIN_OCR_NUMERIC_CONFIDENCE,
+) -> IndexManifest:
+    """Reproducibly rebuild citation/numeric eligibility metadata into a new snapshot without re-running OCR.
+
+    The source snapshot directory is read strictly read-only and never modified; out_index_dir must be distinct.
+    """
+    from rag.index_store import IndexStore
+
+    src_dir = Path(source_index_dir).resolve()
+    dst_dir = Path(out_index_dir).resolve()
+    if src_dir == dst_dir:
+        raise ValueError("out_index_dir must be distinct from source_index_dir to preserve source immutability")
+
+    store = IndexStore.load(src_dir, verify_integrity=True)
+    src_manifest = store.manifest
+    src_chunks_path = src_dir / "snapshots" / src_manifest.snapshot_id / "chunks.jsonl"
+    raw_records: list[dict[str, Any]] = [
+        json.loads(line)
+        for line in src_chunks_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    # Group page texts so page-level clean character threshold matches chunk_indexed_page().
+    page_texts: dict[tuple[str, int], list[str]] = {}
+    for rec in raw_records:
+        key = (str(rec["document_id"]), int(rec["pdf_page"]))
+        page_texts.setdefault(key, []).append(str(rec.get("text", "")))
+    joined_page_text = {k: "\n\n".join(parts) for k, parts in page_texts.items()}
+
+    preliminary_records: list[dict[str, Any]] = []
+    for rec in raw_records:
+        key = (str(rec["document_id"]), int(rec["pdf_page"]))
+        pg_text = joined_page_text[key]
+        chunk_text = str(rec.get("text", ""))
+        mode = str(rec.get("extraction_method", "native"))
+        num_conf = rec.get("ocr_min_numeric_confidence")
+
+        prev_cit = bool(rec.get("citation_eligible", True))
+        prev_num = bool(rec.get("numeric_norms_eligible", True))
+
+        page_ineligible = is_citation_ineligible_text(pg_text, min_clean_chars=min_clean_chars)
+        new_cit = prev_cit and (not page_ineligible) and (not _is_non_meaningful_or_page_number_only(chunk_text))
+
+        low_ocr_num = (
+            mode in ("ocr", "mixed")
+            and (num_conf is None or float(num_conf) < min_ocr_numeric_confidence)
+        )
+        new_num = prev_num and new_cit and (not low_ocr_num)
+
+        updated = dict(rec)
+        updated["citation_eligible"] = new_cit
+        updated["numeric_norms_eligible"] = new_num
+        updated["index_version"] = "pending"
+        preliminary_records.append(updated)
+
+    created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    eff_snapshot_id = snapshot_id or f"{src_manifest.snapshot_id}_gated"
+    content_sha = compute_chunks_content_sha256(preliminary_records)
+    fingerprint_payload = {
+        "extractor_version": src_manifest.extractor_version,
+        "ocr_backend": src_manifest.ocr_backend,
+        "chunks_content_sha256": content_sha,
+        "documents": [doc.model_dump(mode="json") for doc in src_manifest.documents],
+    }
+    index_fp = hashlib.sha256(
+        json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    index_version = f"idx-{index_fp[:16]}"
+
+    final_records = [{**rec, "index_version": index_version} for rec in preliminary_records]
+    citable_chunks = sum(
+        1 for r in final_records if r.get("citation_eligible", True) and r.get("provenance_verified", True)
+    )
+    new_manifest = IndexManifest(
+        index_version=index_version,
+        snapshot_id=eff_snapshot_id,
+        extractor_version=src_manifest.extractor_version,
+        ocr_backend=src_manifest.ocr_backend,
+        created_at=created_at,
+        documents=list(src_manifest.documents),
+        total_pages=src_manifest.total_pages,
+        total_chunks=len(final_records),
+        citable_chunks=citable_chunks,
+        chunks_content_sha256=content_sha,
+    )
+    stage_and_publish_snapshot(
+        dst_dir,
+        snapshot_id=eff_snapshot_id,
+        manifest=new_manifest,
+        chunk_records=final_records,
+    )
+    return new_manifest
