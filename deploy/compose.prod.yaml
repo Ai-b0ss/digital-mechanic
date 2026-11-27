@@ -1,0 +1,77 @@
+services:
+  digital-mechanic:
+    restart: unless-stopped
+    ports: !reset []
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      digital-mechanic:
+        condition: service_healthy
+    environment:
+      DM_DOMAIN: "${DM_DOMAIN:-localhost}"
+      DM_BASIC_AUTH_USER: "${DM_BASIC_AUTH_USER:-}"
+      DM_BASIC_AUTH_HASH: "${DM_BASIC_AUTH_HASH:-}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+
+  backup:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime
+    image: digital-mechanic:runtime
+    restart: unless-stopped
+    init: true
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      digital-mechanic:
+        condition: service_healthy
+    environment:
+      DM_SQLITE_PATH: /data/state/digital_mechanic.sqlite3
+      DM_BACKUP_DIR: /data/backups
+      DM_BACKUP_INTERVAL_SECONDS: "${DM_BACKUP_INTERVAL_SECONDS:-21600}"
+      DM_BACKUP_RETENTION_DAYS: "${DM_BACKUP_RETENTION_DAYS:-14}"
+      DM_BACKUP_MAX_COUNT: "${DM_BACKUP_MAX_COUNT:-48}"
+    volumes:
+      - "${DM_STATE_HOST_DIR:-../data/state}:/data/state"
+      - "${DM_BACKUPS_HOST_DIR:-../data/backups}:/data/backups"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    healthcheck:
+      disable: true
+    command: ["/bin/bash", "/app/deploy/backup-cron.sh", "loop"]
+
+volumes:
+  caddy_data:
+  caddy_config:
