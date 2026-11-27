@@ -8,6 +8,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Protocol
 
 import snowballstemmer
 
@@ -226,7 +227,11 @@ _GENERIC_MODEL_STEMS: frozenset[str] = frozenset(
 )
 
 
-def _get_stemmers() -> tuple[object, object]:
+class _Stemmer(Protocol):
+    def stemWord(self, word: str) -> str: ...
+
+
+def _get_stemmers() -> tuple[_Stemmer, _Stemmer]:
     """Return thread-local Snowball stemmer instances to guarantee thread safety."""
     pair = getattr(_THREAD_LOCAL, "stemmers", None)
     if pair is None:

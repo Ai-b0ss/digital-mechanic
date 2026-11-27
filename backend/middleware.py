@@ -237,6 +237,7 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         client_ip = request.client.host if request.client is not None else "unknown"
 
+        response: Response
         if path not in self._exempt_paths:
             allowed, retry_after = self._limiter.allow(client_ip)
             if not allowed:

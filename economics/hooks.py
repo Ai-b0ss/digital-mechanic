@@ -20,7 +20,7 @@ from .types import (
     ToolStatus,
     WireMode,
 )
-from .usage import parse_provider_usage
+from .usage import ContractUsageSource, parse_provider_usage
 
 
 @dataclass(frozen=True)
@@ -168,6 +168,7 @@ def attempt_event_to_record_dict(
 
     Preserves None for all token and cost fields whenever usage is unknown.
     """
+    usage_source: ContractUsageSource
     if att.usage_status in ("unknown_missing", "unknown_invalid"):
         usage_source = att.usage_status
         prompt_tokens = None

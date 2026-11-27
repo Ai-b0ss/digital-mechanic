@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 from pydantic import ValidationError
 
@@ -884,7 +885,7 @@ class SQLiteStateStore(StateStorePort):
                     message.created_at,
                 ),
             )
-            assigned_id = int(cursor.lastrowid)
+            assigned_id = int(cast(int, cursor.lastrowid))
 
         return message.model_copy(
             update={"message_id": assigned_id, "cited_pages": merged_pages}
@@ -1473,14 +1474,14 @@ class SQLiteStateStore(StateStorePort):
                     "SELECT submission_id, status FROM ticket_submissions WHERE idempotency_key = ?",
                     (clean_idem,),
                 ).fetchone()
-                existing_status = (
+                duplicate_status = (
                     SubmissionStatus(str(idem_row["status"])) if idem_row is not None else None
                 )
                 existing_id = str(idem_row["submission_id"]) if idem_row is not None else None
                 raise SubmissionConflictError(
                     f"Duplicate idempotency_key {clean_idem!r}",
                     code="DUPLICATE_IDEMPOTENCY_KEY",
-                    existing_status=existing_status,
+                    existing_status=duplicate_status,
                     existing_submission_id=existing_id,
                 ) from exc
 

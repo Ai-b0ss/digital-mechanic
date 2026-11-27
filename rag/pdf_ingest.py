@@ -61,7 +61,8 @@ class OcrPageOutput:
 class OcrBackend(Protocol):
     """Pluggable full-page OCR engine interface."""
 
-    name: str
+    @property
+    def name(self) -> str: ...
 
     def extract_image_text(
         self,
@@ -268,9 +269,9 @@ def _inspect_pypdf_page_metadata(page_obj: Any) -> tuple[int, int, float]:
         if hasattr(resources, "get_object"):
             resources = resources.get_object()
         xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
-        if hasattr(xobjects, "get_object"):
+        if xobjects is not None and hasattr(xobjects, "get_object"):
             xobjects = xobjects.get_object()
-        if hasattr(xobjects, "items"):
+        if xobjects is not None and hasattr(xobjects, "items"):
             for raw_name, obj_ref in xobjects.items():
                 obj = obj_ref.get_object() if hasattr(obj_ref, "get_object") else obj_ref
                 if not hasattr(obj, "get") or obj.get("/Subtype") != "/Image":
