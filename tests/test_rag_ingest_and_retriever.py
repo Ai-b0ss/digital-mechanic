@@ -1173,7 +1173,10 @@ def test_numeric_conflict_detection_separates_unrelated_units_and_shared_ranges_
 
 
 def test_retriever_conflict_detection_respects_same_manual_pages_submodels_and_ocr_gate() -> None:
-    """Retriever detects same-manual multi-page conflicts while enforcing submodel filters and OCR numeric eligibility."""
+    (
+        'Retriever detects same-manual multi-page conflicts while enforcing submodel filters '
+        'and OCR numeric eligibility.'
+    )
     from contracts.models import OFFICIAL_MANUALS, EvidenceChunk
     from rag.retriever import _build_source_conflicts_from_chunks
 

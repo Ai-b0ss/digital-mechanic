@@ -2845,7 +2845,10 @@ def test_generalized_source_conflict_detection_positive_and_negative_invariants(
     assert res_ok.passed is True, res_ok.error_codes
 
     suppressed_mb = _sections(
-        citations=[ch_rep_p41.to_ticket_reference("Осевой зазор упорного подшипника коленчатого вала должен быть 0,101–0,345 мм")],
+        citations=[ch_rep_p41.to_ticket_reference(
+            'Осевой зазор упорного подшипника '
+            'коленчатого вала должен быть 0,101–0,345 мм'
+        )],
     )
     res_supp = verifier.verify_answer("ЯМЗ-236М2", suppressed_mb, [ch_rep_p41, ch_rep_p248], [], ml=None)
     assert res_supp.passed is False
@@ -2969,7 +2972,10 @@ def test_generalized_source_conflict_detection_positive_and_negative_invariants(
         # Nominal adjustment vs post-rotation check allowance
         (
             "Тепловые зазоры клапанов регулировать в пределах 0,25–0,30 мм.",
-            "После проворачивания коленчатого вала допускается изменение тепловых зазоров клапанов в пределах 0,20–0,40 мм.",
+            (
+                'После проворачивания коленчатого вала допускается изменение тепловых зазоров '
+                'клапанов в пределах 0,20–0,40 мм.'
+            ),
         ),
         # Cylinder head vs cylinder head cover tightening stages
         (
@@ -2979,7 +2985,10 @@ def test_generalized_source_conflict_detection_positive_and_negative_invariants(
         # Base vs special variant / belt branch
         (
             "Ремень водяного насоса при нажатии на короткой ветви прогибается на 7–12 мм.",
-            "На ряде комплектаций применен водяной насос новой конструкции; ремень водяного насоса на длинной ветви прогибается на 10–15 мм.",
+            (
+                'На ряде комплектаций применен водяной насос новой конструкции; ремень '
+                'водяного насоса на длинной ветви прогибается на 10–15 мм.'
+            ),
         ),
         # Wrench tool size vs mechanical clearance
         (

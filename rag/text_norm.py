@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-import math
 
 import snowballstemmer
 
@@ -1551,7 +1551,11 @@ def _split_prose_subclauses(sentence: str) -> list[tuple[str, str]]:
             # If the sub-clause names a different fastener ("стяжных болтов"), inherit only the action ("затяжка"),
             # not the first clause's fastener nouns.
             if re.search(r"\b(?:стяжн\w*|болт\w*|гайк\w*|шпильк\w*|клапан\w*)", part, re.IGNORECASE):
-                action_m = re.search(r"\b(?:затяж\w*|затян\w*|зазор\w*|регулир\w*|провер\w*)", base_prefix, re.IGNORECASE)
+                action_m = re.search(
+                    r"\b(?:затяж\w*|затян\w*|зазор\w*|регулир\w*|провер\w*)",
+                    base_prefix,
+                    re.IGNORECASE,
+                )
                 inh = action_m.group(0) if action_m else ""
             else:
                 inh = base_prefix

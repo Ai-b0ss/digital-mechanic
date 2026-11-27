@@ -28,8 +28,6 @@ from contracts.ports import EngineCapabilityPort, VerifierPort
 from rag.manual_registry import DEFAULT_MANUAL_REGISTRY, normalize_engine_model, resolve_engine_group
 from rag.text_norm import (
     FAULT_CODE_RE,
-    G4_40904_RE,
-    G4_40905_RE,
     G4_FOREIGN_409051_RE,
     G4_JOINT_PAIR_RE,
     PART_SKU_RE,
