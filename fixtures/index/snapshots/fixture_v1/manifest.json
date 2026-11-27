@@ -1,0 +1,80 @@
+{
+  "index_version": "fixture-v1-20261127",
+  "snapshot_id": "fixture_v1",
+  "extractor_version": "synthetic-fixture-v1.0",
+  "ocr_backend": "none",
+  "created_at": "2026-11-27T00:00:00Z",
+  "documents": [
+    {
+      "document_id": "G1-YAMZ236M2-OP",
+      "engine_group": "G1",
+      "engine_models": [
+        "ЯМЗ-236М2"
+      ],
+      "filename": "fixture_g1_yamz236m2_op.pdf",
+      "manual_citation": "236-3902150-Б РЭ",
+      "pages": 172,
+      "sha256": "dde30291b7f21056150b1e02b795cf37ccabb94b445f3712c71bd3ea1cb9b3af"
+    },
+    {
+      "document_id": "G1-YAMZ236M2-REP",
+      "engine_group": "G1",
+      "engine_models": [
+        "ЯМЗ-236М2"
+      ],
+      "filename": "fixture_g1_yamz236m2_rep.pdf",
+      "manual_citation": "236.01.01 РК",
+      "pages": 287,
+      "sha256": "4d727455db5d695a07bf0a21cba7d5754ef4fa0bcfd07026766d242c4a286354"
+    },
+    {
+      "document_id": "G2-YAMZ536-OP",
+      "engine_group": "G2",
+      "engine_models": [
+        "ЯМЗ-536"
+      ],
+      "filename": "fixture_g2_yamz536_op.pdf",
+      "manual_citation": "536.3902150 РЭ",
+      "pages": 285,
+      "sha256": "457439a212fdeea275e32914a1c5b91fbf51db7c2c715719aa41b9c2f815c860"
+    },
+    {
+      "document_id": "G2-YAMZ536-REP",
+      "engine_group": "G2",
+      "engine_models": [
+        "ЯМЗ-536"
+      ],
+      "filename": "fixture_g2_yamz536_rep.pdf",
+      "manual_citation": "536.01.02 РК",
+      "pages": 603,
+      "sha256": "baac90beb81c49581adad497522dcc19d52b395cca9314171a6d4f647fda69f2"
+    },
+    {
+      "document_id": "G3-ZMZ5234-REP",
+      "engine_group": "G3",
+      "engine_models": [
+        "ЗМЗ-5234.10"
+      ],
+      "filename": "fixture_g3_zmz5234_rep.pdf",
+      "manual_citation": "Двигатели ЗМЗ-5234.10 со сцеплением. Руководство по ремонту",
+      "pages": 158,
+      "sha256": "2f58b666aeadb51632d98f9b3fa74882cd86f2662946a120f0945c9355deeefc"
+    },
+    {
+      "document_id": "G4-ZMZ409-COMB",
+      "engine_group": "G4",
+      "engine_models": [
+        "ЗМЗ-40904.10",
+        "ЗМЗ-40905.10"
+      ],
+      "filename": "fixture_g4_zmz409_comb.pdf",
+      "manual_citation": "ЗМЗ-40904.10 и ЗМЗ-40905.10: Руководство по эксплуатации, техническому обслуживанию и ремонту",
+      "pages": 238,
+      "sha256": "1fb5339ca097a93e7143a6186f592aaf176d2113291944e8caf5c1eb2c510ab5"
+    }
+  ],
+  "total_pages": 1743,
+  "total_chunks": 19,
+  "citable_chunks": 19,
+  "chunks_content_sha256": "2b1dfa2dea88845d70c25eb6cf70c00c455bc4913b28a7c34994e5e123cd0798"
+}

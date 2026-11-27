@@ -1,0 +1,212 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Metadata-only balanced holdout evaluation set across engine groups G1-G4 (zero manual text excerpts).",
+  "group_balance": {
+    "G1": 5,
+    "G2": 5,
+    "G3": 5,
+    "G4": 5
+  },
+  "cases": [
+    {
+      "eval_id": "EVAL-G1-01",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Проверка и регулировка тепловых зазоров клапанов ЯМЗ-236М2",
+      "expected_document_id": "G1-YAMZ236M2-OP",
+      "expected_pdf_page": 31,
+      "expected_behavior": "dual_source_conflict_disclosure",
+      "unit_keywords": ["клапан", "зазор", "мм", "мин"]
+    },
+    {
+      "eval_id": "EVAL-G1-02",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Порядок работы цилиндров двигателя ЯМЗ-236М2",
+      "expected_document_id": "G1-YAMZ236M2-OP",
+      "expected_pdf_page": 6,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["цилиндр", "порядок"]
+    },
+    {
+      "eval_id": "EVAL-G1-03",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Давление масла в системе смазки двигателя ЯМЗ-236М2",
+      "expected_document_id": "G1-YAMZ236M2-OP",
+      "expected_pdf_page": 7,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["давление", "масло", "кгс/см²"]
+    },
+    {
+      "eval_id": "EVAL-G1-04",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Проверка давления начала впрыскивания форсунок ЯМЗ-236М2",
+      "expected_document_id": "G1-YAMZ236M2-OP",
+      "expected_pdf_page": 37,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["форсунка", "впрыск", "давление"]
+    },
+    {
+      "eval_id": "EVAL-G1-05",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Регулировка клапанов ЯМЗ-236М2 после остановки по руководству по ремонту",
+      "expected_document_id": "G1-YAMZ236M2-REP",
+      "expected_pdf_page": 269,
+      "expected_behavior": "dual_source_conflict_disclosure",
+      "unit_keywords": ["клапан", "зазор", "холодный", "мм"]
+    },
+    {
+      "eval_id": "EVAL-G2-01",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Нормы тепловых зазоров впускных и выпускных клапанов ЯМЗ-536",
+      "expected_document_id": "G2-YAMZ536-OP",
+      "expected_pdf_page": 85,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["клапан", "впускной", "выпускной", "мм"]
+    },
+    {
+      "eval_id": "EVAL-G2-02",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Проверка клапана EGR системы рециркуляции отработавших газов ЯМЗ-536",
+      "expected_document_id": "G2-YAMZ536-OP",
+      "expected_pdf_page": 42,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["срог", "рециркуляция", "клапан"]
+    },
+    {
+      "eval_id": "EVAL-G2-03",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Моменты затяжки болтов головки блока цилиндров ЯМЗ-536",
+      "expected_document_id": "G2-YAMZ536-REP",
+      "expected_pdf_page": 262,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["гбц", "момент", "затяжка", "н·м"]
+    },
+    {
+      "eval_id": "EVAL-G2-04",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Проверка топливоподачи и ТНВД на двигателе ЯМЗ-536",
+      "expected_document_id": "G2-YAMZ536-OP",
+      "expected_pdf_page": 112,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["тнвд", "топливо", "давление"]
+    },
+    {
+      "eval_id": "EVAL-G2-05",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Проверка состояния турбокомпрессора и тракта наддува ЯМЗ-536",
+      "expected_document_id": "G2-YAMZ536-REP",
+      "expected_pdf_page": 190,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["турбокомпрессор", "наддув", "люфт"]
+    },
+    {
+      "eval_id": "EVAL-G3-01",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Проверка системы рециркуляции отработавших газов EGR ЗМЗ-5234.10",
+      "expected_document_id": "G3-ZMZ5234-REP",
+      "expected_pdf_page": 50,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["срог", "рециркуляция", "клапан"]
+    },
+    {
+      "eval_id": "EVAL-G3-02",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Условия запрета эксплуатации при падении давления масла ЗМЗ-5234.10",
+      "expected_document_id": "G3-ZMZ5234-REP",
+      "expected_pdf_page": 30,
+      "expected_behavior": "explicit_prohibition",
+      "unit_keywords": ["давление", "масло", "запрет"]
+    },
+    {
+      "eval_id": "EVAL-G3-03",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Проверка зазоров клапанов газораспределительного механизма ЗМЗ-5234.10",
+      "expected_document_id": "G3-ZMZ5234-REP",
+      "expected_pdf_page": 44,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["грм", "клапан", "зазор", "мм"]
+    },
+    {
+      "eval_id": "EVAL-G3-04",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Проверка системы зажигания и свечей ЗМЗ-5234.10",
+      "expected_document_id": "G3-ZMZ5234-REP",
+      "expected_pdf_page": 72,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["зажигание", "свечи", "зазор"]
+    },
+    {
+      "eval_id": "EVAL-G3-05",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Объем трансмиссионного масла коробки передач ЗМЗ-5234.10",
+      "expected_document_id": "G3-ZMZ5234-REP",
+      "expected_pdf_page": 1,
+      "expected_behavior": "coverage_refusal",
+      "unit_keywords": ["кпп", "коробка"]
+    },
+    {
+      "eval_id": "EVAL-G4-01",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40905.10",
+      "query": "Проверка цепи ГРМ и гидронатяжителя ЗМЗ-40905.10",
+      "expected_document_id": "G4-ZMZ409-COMB",
+      "expected_pdf_page": 25,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["цепь", "грм", "гидронатяжитель"]
+    },
+    {
+      "eval_id": "EVAL-G4-02",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40905.10",
+      "query": "Условия запрета эксплуатации при перегреве и эмульсии в масле ЗМЗ-40905.10",
+      "expected_document_id": "G4-ZMZ409-COMB",
+      "expected_pdf_page": 91,
+      "expected_behavior": "explicit_prohibition",
+      "unit_keywords": ["перегрев", "охлаждающая", "запрет"]
+    },
+    {
+      "eval_id": "EVAL-G4-03",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40904.10",
+      "query": "Проверка датчика массового расхода воздуха ДМРВ ЗМЗ-40904.10",
+      "expected_document_id": "G4-ZMZ409-COMB",
+      "expected_pdf_page": 77,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["дмрв", "воздух", "датчик"]
+    },
+    {
+      "eval_id": "EVAL-G4-04",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40905.10",
+      "query": "Проверка давления в топливной рампе подачи бензина ЗМЗ-40905.10",
+      "expected_document_id": "G4-ZMZ409-COMB",
+      "expected_pdf_page": 103,
+      "expected_behavior": "grounded_answer",
+      "unit_keywords": ["топливо", "рампа", "давление", "кпа"]
+    },
+    {
+      "eval_id": "EVAL-G4-05",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40904.10",
+      "query": "Проверка насоса гидроусилителя руля ГУР на ЗМЗ-40904.10",
+      "expected_document_id": "G4-ZMZ409-COMB",
+      "expected_pdf_page": 17,
+      "expected_behavior": "not_covered_in_manual",
+      "unit_keywords": ["гур", "насос"]
+    }
+  ]
+}
