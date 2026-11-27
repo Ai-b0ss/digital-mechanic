@@ -282,7 +282,7 @@ def test_instruction_vs_hypothesis_and_six_negative_probes_synthetic() -> None:
         doc_index=0,
         chunk_id="SYN-G1-A",
         pdf_page=31,
-        text="Проверять зазоры клапанов не менее чем через 15 минут после остановки двигателя.",
+        text="Проверять зазоры клапанов допускается менее чем через 15 минут после остановки двигателя.",
     )
     ch_b = _make_synthetic_chunk(
         doc_index=1,
@@ -290,13 +290,17 @@ def test_instruction_vs_hypothesis_and_six_negative_probes_synthetic() -> None:
         pdf_page=269,
         text="Проверять зазоры клапанов не ранее, чем через 15 мин после остановки двигателя.",
     )
+    claim_a_literal = "менее чем через 15 минут"
+    claim_b_literal = "не ранее, чем через 15 мин"
+    assert claim_a_literal in ch_a.text
+    assert claim_b_literal in ch_b.text
     syn_conflict = SourceConflict(
         conflict_kind="condition_polarity",
         topic="Условие выдержки и теплового состояния двигателя",
         source_a=ch_a.to_ticket_reference(verbatim_quote=ch_a.text),
-        claim_a="менее чем через 15 минут",
+        claim_a=claim_a_literal,
         source_b=ch_b.to_ticket_reference(verbatim_quote=ch_b.text),
-        claim_b="не ранее, чем через 15 мин",
+        claim_b=claim_b_literal,
         conservative_guidance="Проверять на холодном двигателе и уточнить регламент.",
         requires_specialist_clarification=True,
     )
@@ -333,25 +337,37 @@ def test_official_ocr_v2_customer_scenarios_when_index_provided() -> None:
     retriever = BM25ManualRetriever(store)
     verifier = GroundingVerifier()
 
-    # 1. Oil pressure pages (400-700 vs 400-730 kPa) exist and are citable in G1 manuals
+    # 1. Oil pressure pages (400-700 vs 400-730 kPa) exist with verified citable chunks in G1 manuals
     for doc_id, pno in (
         ("G1-YAMZ236M2-OP", 7),
         ("G1-YAMZ236M2-OP", 19),
         ("G1-YAMZ236M2-REP", 12),
         ("G1-YAMZ236M2-REP", 267),
     ):
-        pg = store.get_page(doc_id, pno)
-        assert pg is not None and len(pg.text.strip()) >= 25, f"Missing/short oil pressure page {doc_id}:p{pno}"
+        page_chunks = [c for c in store.chunks if c.document_id == doc_id and c.pdf_page == pno]
+        assert page_chunks, f"Missing chunks for oil pressure page {doc_id}:p{pno}"
+        assert any(c.citation_eligible and c.provenance_verified for c in page_chunks), (
+            f"Expected citable & provenance-verified chunk on {doc_id}:p{pno}"
+        )
 
-    # 2. YAMZ-236 main bearing caps: both p.41 and p.248 retrieved in top-3 with zero foreign leaks
+    # 2. YAMZ-236 main bearing caps: exact (G1-YAMZ236M2-REP, 41) and (G1-YAMZ236M2-REP, 248) in top-3
+    #    with citation_eligible=True, provenance_verified=True, and zero foreign leaks
     mb_res = retriever.search(
         engine_model="ЯМЗ-236М2",
         query="Момент затяжки болтов крышек коренных подшипников ЯМЗ-236М2",
         top_k=5,
     )
     assert all(c.engine_group == "G1" for c in mb_res.chunks)
-    mb_pages = {c.pdf_page for c in mb_res.chunks[:3]}
-    assert 41 in mb_pages and 248 in mb_pages, f"Expected p.41 and p.248 in top-3, got {sorted(mb_pages)}"
+    top3_pairs = {(c.document_id, c.pdf_page) for c in mb_res.chunks[:3]}
+    assert ("G1-YAMZ236M2-REP", 41) in top3_pairs, f"Missing (G1-YAMZ236M2-REP, 41) in {sorted(top3_pairs)}"
+    assert ("G1-YAMZ236M2-REP", 248) in top3_pairs, f"Missing (G1-YAMZ236M2-REP, 248) in {sorted(top3_pairs)}"
+    for target_page in (41, 248):
+        matched = [
+            c
+            for c in mb_res.chunks[:3]
+            if c.document_id == "G1-YAMZ236M2-REP" and c.pdf_page == target_page
+        ]
+        assert matched and all(c.citation_eligible and c.provenance_verified for c in matched)
 
     # 3. Wrong page mutation on real G2-YAMZ536-OP p.173 -> FABRICATED_CITATION
     g2_res = retriever.search(
@@ -389,3 +405,70 @@ def test_official_ocr_v2_customer_scenarios_when_index_provided() -> None:
     )
     assert not v_wrong_page.passed
     assert "FABRICATED_CITATION" in v_wrong_page.error_codes
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Confirmed open detector defect (Issue #3): detect_source_conflicts does not yet detect "
+        "YAMZ-236 oil pressure numeric conflict 400-700 kPa (OP p.7/19, REP p.267) vs 400-730 kPa (REP p.12)."
+    ),
+)
+def test_official_ocr_v2_oil_pressure_400_700_vs_400_730_conflict_detection() -> None:
+    """Reproducible conflict-detection check for YAMZ-236 oil pressure 400-700 vs 400-730 kPa."""
+    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
+
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(Path(raw_dir), verify_integrity=True)
+    verifier = GroundingVerifier()
+    oil_targets = {
+        ("G1-YAMZ236M2-OP", 7),
+        ("G1-YAMZ236M2-OP", 19),
+        ("G1-YAMZ236M2-REP", 12),
+        ("G1-YAMZ236M2-REP", 267),
+    }
+    oil_chunks = [
+        c
+        for c in store.chunks
+        if (c.document_id, c.pdf_page) in oil_targets and c.citation_eligible and c.provenance_verified
+    ]
+    assert len({(c.document_id, c.pdf_page) for c in oil_chunks}) == 4
+    conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", oil_chunks)
+    assert any(cf.conflict_kind == "numeric" for cf in conflicts), (
+        "Expected numeric SourceConflict between 400-700 kPa and 400-730 kPa"
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Confirmed open detector defect (Issue #3): detect_source_conflicts does not yet detect "
+        "intra-document discrepancy in G1-YAMZ236M2-REP p.41 vs p.248 (2 vs >=3 passes, axial clearance)."
+    ),
+)
+def test_official_ocr_v2_yamz236_main_bearing_caps_p41_vs_p248_conflict_detection() -> None:
+    """Reproducible conflict-detection check for G1-YAMZ236M2-REP p.41 vs p.248 main bearing caps."""
+    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
+
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(Path(raw_dir), verify_integrity=True)
+    verifier = GroundingVerifier()
+    mb_chunks = [
+        c
+        for c in store.chunks
+        if c.document_id == "G1-YAMZ236M2-REP"
+        and c.pdf_page in (41, 248)
+        and c.citation_eligible
+        and c.provenance_verified
+    ]
+    assert {c.pdf_page for c in mb_chunks} == {41, 248}
+    conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", mb_chunks)
+    assert len(conflicts) >= 1, "Expected SourceConflict between G1-YAMZ236M2-REP p.41 and p.248"
