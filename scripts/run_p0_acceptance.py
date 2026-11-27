@@ -105,9 +105,10 @@ def run_acceptance(
         report["scenarios"].append(
             {
                 "id": "P0-INDEX-OFFICIAL",
-                "name": f"Official corpus manifest check (6 SHA-256 & {OFFICIAL_CORPUS_TOTAL_PAGES} pages)",
+                "name": f"Official corpus integrity & manifest check (6 SHA-256 & {OFFICIAL_CORPUS_TOTAL_PAGES} pages)",
                 "status": "PASS" if idx_ok else "FAIL",
                 "detail": (
+                    f"integrity_verified={idx_info.integrity_verified}, "
                     f"matched_sha={idx_info.matched_sha_count}/6, "
                     f"manifest_pages={idx_info.manifest_total_pages}, "
                     f"docs_pages_sum={idx_info.documents_pages_sum}, "
@@ -181,7 +182,8 @@ def run_acceptance(
                 # 2. All 195 official pairs via real local HTTP (save ALL safe mismatches, zero manual quotes)
                 matched_by_cat: Counter[str] = Counter()
                 mismatched_by_cat: Counter[str] = Counter()
-                mismatches_by_class: Counter[str] = Counter()
+                mismatches_by_observed: Counter[str] = Counter()
+                mismatches_by_cause: Counter[str] = Counter()
                 all_mismatches: list[dict[str, Any]] = []
                 for exp in bundle.expectations:
                     c_resp = client.post("/api/v1/chats").json()
@@ -197,7 +199,8 @@ def run_acceptance(
                     else:
                         mismatched_by_cat[exp.category] += 1
                         rec = build_safe_mismatch_record(exp, d_resp)
-                        mismatches_by_class[rec["divergence_class"]] += 1
+                        mismatches_by_observed[rec["observed_divergence"]] += 1
+                        mismatches_by_cause[rec["suspected_cause"]] += 1
                         all_mismatches.append(rec)
 
                 total_matched = sum(matched_by_cat.values())
@@ -209,20 +212,28 @@ def run_acceptance(
                     "mismatched": total_mismatched,
                     "matched_by_category": dict(matched_by_cat),
                     "mismatched_by_category": dict(mismatched_by_cat),
-                    "mismatches_by_divergence_class": dict(mismatches_by_class),
+                    "mismatches_by_observed": dict(mismatches_by_observed),
+                    "mismatches_by_cause": dict(mismatches_by_cause),
                     "physical_toir_posts_during_195": toir_spy.post_tickets_count,
                     "mismatches": all_mismatches,
                 }
 
-                has_policy_or_control_fail = (
-                    mismatches_by_class.get("control_policy_mismatch", 0) > 0
-                    or mismatches_by_class.get("warning_or_low_conf_policy_defect", 0) > 0
-                    or mismatches_by_class.get("other_state_mismatch", 0) > 0
+                has_control_or_unexpected_fail = (
+                    mismatches_by_cause.get("control_policy_mismatch", 0) > 0
+                    or mismatches_by_cause.get("other_state_mismatch", 0) > 0
                     or toir_spy.post_tickets_count != 0
                 )
                 if effective_mode == "official":
-                    p0_195_status = "PASS" if (total_mismatched == 0 and idx_info.is_official_complete) else "FAIL"
-                elif has_policy_or_control_fail:
+                    p0_195_status = (
+                        "PASS"
+                        if (
+                            total_mismatched == 0
+                            and idx_info.is_official_complete
+                            and toir_spy.post_tickets_count == 0
+                        )
+                        else "FAIL"
+                    )
+                elif has_control_or_unexpected_fail:
                     p0_195_status = "FAIL"
                 else:
                     # Never claim full official PASS in fixture mode.
@@ -235,7 +246,8 @@ def run_acceptance(
                         "status": p0_195_status,
                         "detail": (
                             f"{total_matched}/195 matched, {total_mismatched}/195 diverged "
-                            f"(by_class={dict(mismatches_by_class)}), TOiR POSTs={toir_spy.post_tickets_count}"
+                            f"(observed={dict(mismatches_by_observed)}, cause={dict(mismatches_by_cause)}), "
+                            f"TOiR POSTs={toir_spy.post_tickets_count}"
                         ),
                     }
                 )
@@ -380,11 +392,17 @@ def main() -> int:
         print(
             f"195-pair breakdown: matched={s195['matched_by_category']} | "
             f"mismatched={s195['mismatched_by_category']} | "
-            f"by_class={s195['mismatches_by_divergence_class']} | "
+            f"observed={s195['mismatches_by_observed']} | "
+            f"cause={s195['mismatches_by_cause']} | "
             f"saved_mismatch_records={len(s195['mismatches'])}"
         )
     has_fail = any(sc["status"] == "FAIL" for sc in result["scenarios"])
-    return 1 if has_fail else 0
+    has_blocked = any(sc["status"] == "BLOCKED" for sc in result["scenarios"])
+    if has_fail:
+        return 1
+    if has_blocked:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

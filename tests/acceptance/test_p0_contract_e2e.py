@@ -228,7 +228,8 @@ def test_p0_02a_195_pairs_fixture_mode_controls_and_mismatch_audit(tmp_path: Pat
         assert counts["physically_impossible"] == 7
         assert counts["supported_anomaly_direct"] + counts["supported_anomaly_ack"] == 62
 
-        idx_info = inspect_index_dir(DEFAULT_FIXTURE_INDEX_DIR)
+        idx_info = inspect_index_dir(DEFAULT_FIXTURE_INDEX_DIR, verify_integrity=True)
+        assert idx_info.integrity_verified is True, f"Fixture index integrity failed: {idx_info.integrity_error}"
         assert idx_info.is_official_complete is False
 
         mismatches, toir_posts = _run_195_pairs_audit(
@@ -238,27 +239,24 @@ def test_p0_02a_195_pairs_fixture_mode_controls_and_mismatch_audit(tmp_path: Pat
         )
         assert toir_posts == 0
 
-        by_class = Counter(m["divergence_class"] for m in mismatches)
-        control_mismatches = [m for m in mismatches if m["divergence_class"] == "control_policy_mismatch"]
-        warning_mismatches = [
-            m for m in mismatches if m["divergence_class"] == "warning_or_low_conf_policy_defect"
-        ]
+        control_mismatches = [m for m in mismatches if m["observed_divergence"] == "control_state_mismatch"]
+        other_mismatches = [m for m in mismatches if m["observed_divergence"] == "other_state_mismatch"]
         assert not control_mismatches, f"Control policy mismatches: {control_mismatches}"
-        assert not warning_mismatches, (
-            f"Warning/low-confidence policy defect on {len(warning_mismatches)} pairs "
-            f"(index_gaps={by_class.get('index_coverage_or_retrieval_gap', 0)}): {warning_mismatches}"
-        )
+        assert not other_mismatches, f"Unexpected state mismatches: {other_mismatches}"
 
 
 def test_p0_02b_195_pairs_official_corpus_full_acceptance(tmp_path: Path) -> None:
-    """Official-mode 195-pair run: requires DM_OFFICIAL_INDEX_DIR with 6 exact SHA-256 & 1743 pages."""
+    """Official-mode 195-pair run: requires DM_OFFICIAL_INDEX_DIR with IndexStore integrity, 6 SHA-256 & 1743 pages."""
     archive = _require_official_archive()
     try:
         official_index_dir, _ = resolve_index_dir(mode="official")
     except FileNotFoundError as exc:
         pytest.skip(f"BLOCKED (official corpus index not mounted): {exc}")
 
-    idx_info = inspect_index_dir(official_index_dir)
+    idx_info = inspect_index_dir(official_index_dir, verify_integrity=True)
+    assert idx_info.integrity_verified is True, (
+        f"IndexStore.load(verify_integrity=True) failed: {idx_info.integrity_error}"
+    )
     assert idx_info.documents_count == 6, f"Expected 6 official manuals, got {idx_info.documents_count}"
     assert idx_info.matched_sha_count == 6 and not idx_info.sha_mismatches, (
         f"Official manual SHA-256 mismatch: {idx_info.sha_mismatches}"

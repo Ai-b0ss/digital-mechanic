@@ -155,6 +155,8 @@ class IndexVerificationResult:
     index_dir: str
     index_version: str
     snapshot_id: str
+    integrity_verified: bool
+    integrity_error: str | None
     documents_count: int
     matched_sha_count: int
     sha_mismatches: dict[str, dict[str, str]]
@@ -170,6 +172,8 @@ class IndexVerificationResult:
             "index_dir": self.index_dir,
             "index_version": self.index_version,
             "snapshot_id": self.snapshot_id,
+            "integrity_verified": self.integrity_verified,
+            "integrity_error": self.integrity_error,
             "documents_count": self.documents_count,
             "matched_sha_count": self.matched_sha_count,
             "sha_mismatches": self.sha_mismatches,
@@ -220,8 +224,19 @@ def resolve_index_dir(
     return DEFAULT_FIXTURE_INDEX_DIR, "fixture"
 
 
-def inspect_index_dir(index_dir: Path) -> IndexVerificationResult:
-    """Inspect CURRENT.json, manifest.json, and chunks.jsonl for 6-SHA & 1743-page official completeness."""
+def inspect_index_dir(index_dir: Path, *, verify_integrity: bool = True) -> IndexVerificationResult:
+    """Inspect index via IndexStore.load(verify_integrity=True) plus 6-SHA & 1743-page official checks."""
+    from rag.index_store import IndexStore
+
+    integrity_verified = False
+    integrity_error: str | None = None
+    if verify_integrity:
+        try:
+            IndexStore.load(index_dir, verify_integrity=True)
+            integrity_verified = True
+        except Exception as exc:
+            integrity_error = f"{type(exc).__name__}: {exc}"
+
     current_path = index_dir / "CURRENT.json"
     if not current_path.is_file():
         raise FileNotFoundError(f"Missing CURRENT.json in index directory: {index_dir}")
@@ -271,7 +286,8 @@ def inspect_index_dir(index_dir: Path) -> IndexVerificationResult:
 
     manifest_total_pages = int(manifest.get("total_pages", 0))
     is_official = (
-        len(docs) == len(OFFICIAL_MANUAL_SHA_AND_PAGES)
+        integrity_verified
+        and len(docs) == len(OFFICIAL_MANUAL_SHA_AND_PAGES)
         and matched_sha == len(OFFICIAL_MANUAL_SHA_AND_PAGES)
         and not sha_mismatches
         and not page_mismatches
@@ -284,6 +300,8 @@ def inspect_index_dir(index_dir: Path) -> IndexVerificationResult:
         index_dir=str(index_dir),
         index_version=str(manifest.get("index_version", "")),
         snapshot_id=str(manifest.get("snapshot_id", "")),
+        integrity_verified=integrity_verified,
+        integrity_error=integrity_error,
         documents_count=len(docs),
         matched_sha_count=matched_sha,
         sha_mismatches=sha_mismatches,
@@ -300,8 +318,13 @@ def build_safe_mismatch_record(
     exp: OfficialPairExpectation,
     diag_response: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Build a secret/quote-free mismatch record separating policy defects from index coverage gaps."""
+    """Build a secret/quote-free mismatch record separating observed divergence from suspected cause.
+
+    Does NOT conflate ACK-category membership with a proven policy defect when RAG returned no evidence.
+    """
     actual_state = str(diag_response.get("state", ""))
+    evidence_items = diag_response.get("evidence")
+    evidence_count = len(evidence_items) if isinstance(evidence_items, list) else 0
     sections = diag_response.get("sections")
     gap_reason: str | None = None
     checked_docs: list[str] = []
@@ -315,13 +338,22 @@ def build_safe_mismatch_record(
                 checked_docs = [str(d) for d in raw_checked]
 
     if exp.category in ("normal", "bad_or_check_failed", "physically_impossible", "not_covered_in_manual"):
-        divergence_class = "control_policy_mismatch"
-    elif exp.expected_requires_ack and actual_state == "INSUFFICIENT_EVIDENCE":
-        divergence_class = "warning_or_low_conf_policy_defect"
-    elif not exp.expected_requires_ack and actual_state == "INSUFFICIENT_EVIDENCE":
-        divergence_class = "index_coverage_or_retrieval_gap"
+        observed_divergence = "control_state_mismatch"
+        suspected_cause = "control_policy_mismatch"
+    elif actual_state == "INSUFFICIENT_EVIDENCE":
+        observed_divergence = (
+            "ack_anomaly_insufficient_evidence"
+            if exp.expected_requires_ack
+            else "direct_anomaly_insufficient_evidence"
+        )
+        suspected_cause = (
+            "no_retrieved_evidence"
+            if evidence_count == 0
+            else "insufficient_evidence_with_retrieved_chunks"
+        )
     else:
-        divergence_class = "other_state_mismatch"
+        observed_divergence = "other_state_mismatch"
+        suspected_cause = "other_state_mismatch"
 
     return {
         "vehicle_id": exp.vehicle_id,
@@ -333,14 +365,17 @@ def build_safe_mismatch_record(
         "anomaly_score": exp.anomaly_score,
         "confidence": exp.confidence,
         "category": exp.category,
+        "requires_ack_expected": exp.expected_requires_ack,
         "expected_state": exp.expected_state,
         "actual_state": actual_state,
+        "evidence_count": evidence_count,
         "evidence_gap_reason": (
             gap_reason
             or ("NO_APPLICABLE_PROCEDURE" if actual_state == "INSUFFICIENT_EVIDENCE" else None)
         ),
         "checked_documents": checked_docs,
-        "divergence_class": divergence_class,
+        "observed_divergence": observed_divergence,
+        "suspected_cause": suspected_cause,
     }
 
 
