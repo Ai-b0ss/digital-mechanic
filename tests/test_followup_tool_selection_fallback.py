@@ -348,6 +348,7 @@ def test_hallucinated_norm_in_followup_still_hard_blocked(tmp_path: Path) -> Non
         assert "evidence_guard_rejected" in body["errors"]
         assert len(toir.payloads) == 0
 
+
 @pytest.mark.parametrize(
     "question",
     [
@@ -399,4 +400,44 @@ def test_unambiguous_current_checks_followup_still_recovers(tmp_path: Path, ques
         assert body["trace"]["fallback_used"]
         assert body["sections"]["manual_checks"]
         assert body["sections"]["citations"]
+        assert not toir.payloads
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [
+            _short_resp(content='{"name": "search_manual_evidence", "arguments": {"query": "ЯМЗ-236М2'),
+            _short_resp(content='{"answer_summary": "Для проверки аномалии F02 по руководству'),
+        ],
+        [
+            _short_resp(content="<think>Недостаточно данных"),
+            _short_resp(content="<think>Недостаточно данных"),
+        ],
+        [
+            _short_resp(content="<think>Недостаточно данных</think>"),
+            _short_resp(content="<think>Недостаточно данных</think>"),
+        ],
+        [
+            _short_resp(tool_calls=[LLMToolCall(call_id="tc-1", name="search_manual_evidence", arguments={})]),
+            _short_resp(
+                tool_calls=[LLMToolCall(call_id="tc-2", name="search_manual_evidence", arguments={"query": ""})]
+            ),
+        ],
+    ],
+)
+def test_invalid_tool_output_never_supplies_current_checks_to_unrelated_question(
+    tmp_path: Path, responses: list[LLMResponse]
+) -> None:
+    client, chat_id, headers, toir, _, _ = _setup_diagnosed_g1_f02_chat(tmp_path, responses)
+    with client:
+        response = client.post(
+            f"/api/v1/chats/{chat_id}/messages",
+            headers=headers,
+            json={"content": "Какое давление нужно в шинах? Укажи источник."},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] in {"insufficient_evidence", "error"}
+        assert not body["trace"]["fallback_used"]
+        assert not body["sections"]["manual_checks"]
         assert not toir.payloads
