@@ -1,83 +1,57 @@
 import { UNKNOWN_SUBMIT_TEXT } from "./state.js";
 
-const CODE_MSG = Object.freeze({
-  UNAUTHORIZED: "Сессия недействительна. Обновите страницу.",
-  FORBIDDEN: "Доступ запрещён для текущей сессии.",
-  MANUAL_PAGE_NOT_CITED: "Страница не цитировалась в диалоге. Доступны только подтверждённые источники.",
-  WARNING_ACK_REQUIRED: "Отметьте подтверждение осмотра с учётом предупреждения.",
-  DRAFT_VERSION_CONFLICT: "Черновик обновлён на сервере. Загружена актуальная версия.",
-  DUPLICATE_SUBMISSION: "Заявка по этой записи уже отправлена.",
-  SUBMISSION_OUTCOME_UNKNOWN: UNKNOWN_SUBMIT_TEXT,
-  TOIR_OUTCOME_UNKNOWN: UNKNOWN_SUBMIT_TEXT,
-  TOIR_REJECTED: "ТОиР отклонил заявку. Проверьте поля и повторите.",
-  INSUFFICIENT_EVIDENCE: "Недостаточно процедур в руководстве по двигателю.",
-  CANCEL_NOT_ALLOWED_DURING_SUBMIT: "Отмена невозможна при отправке заявки.",
-  BUDGET_EXHAUSTED: "Исчерпан суточный лимит модели.",
-  LLM_UNAVAILABLE: "Сервис модели временно недоступен.",
-  NOT_FOUND: "Ресурс не найден.",
-});
+const CM={UNAUTHORIZED:"Сессия недействительна.",FORBIDDEN:"Доступ запрещён.",MANUAL_PAGE_NOT_CITED:"Страница не цитировалась.",WARNING_ACK_REQUIRED:"Подтвердите осмотр.",DRAFT_VERSION_CONFLICT:"Черновик обновлён.",DUPLICATE_SUBMISSION:"Заявка уже отправлена.",SUBMISSION_OUTCOME_UNKNOWN:UNKNOWN_SUBMIT_TEXT,TOIR_OUTCOME_UNKNOWN:UNKNOWN_SUBMIT_TEXT,TOIR_REJECTED:"ТОиР отклонил заявку.",INSUFFICIENT_EVIDENCE:"Недостаточно данных в руководстве.",CANCEL_NOT_ALLOWED_DURING_SUBMIT:"Отмена при отправке запрещена.",TURN_TIMEOUT:"Таймаут операции. Повторите.",DRAFT_TIMEOUT:"Таймаут черновика. Повторите.",INVALID_RESPONSE:"Некорректный ответ сервера.",BUDGET_EXHAUSTED:"Лимит модели исчерпан.",LLM_UNAVAILABLE:"Модель недоступна.",NOT_FOUND:"Не найдено."};
+const SM={401:CM.UNAUTHORIZED,403:CM.FORBIDDEN,404:CM.NOT_FOUND,409:"Конфликт состояния.",422:"Ошибка проверки.",429:"Слишком много запросов.",502:CM.TOIR_REJECTED,503:CM.LLM_UNAVAILABLE,504:CM.TURN_TIMEOUT};
 
-export class ApiError extends Error {
-  constructor({ status = 0, code = "REQUEST_FAILED", messageRu, retryable = false, details = {}, correlationId = "" }) {
-    super(messageRu);
-    Object.assign(this, { name: "ApiError", status, code, messageRu, retryable: Boolean(retryable), details: details || {}, correlationId: correlationId || "" });
-  }
+export class ApiError extends Error{
+  constructor({status=0,code="REQUEST_FAILED",messageRu,retryable=false,details={},correlationId=""}){super(messageRu);Object.assign(this,{name:"ApiError",status,code,messageRu,retryable:Boolean(retryable),details:details||{},correlationId:correlationId||""});}
 }
-
-export function generateCorrelationId() {
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
-  const h = () => Math.floor((1 + Math.random()) * 0x10000).toString(16).slice(1);
+export function generateCorrelationId(){
+  if(globalThis.crypto?.randomUUID)return globalThis.crypto.randomUUID();
+  const h=()=>Math.floor((1+Math.random())*0x10000).toString(16).slice(1);
   return `${h()}${h()}-${h()}-4${h().slice(1)}-8${h().slice(1)}-${h()}${h()}${h()}`;
 }
+const isJson=(t)=>{const s=String(t||"").trim();return(s[0]==="{"&&s.at(-1)==="}")||(s[0]==="["&&s.at(-1)==="]");};
+const isUnk=(c,st,cf)=>c==="TOIR_OUTCOME_UNKNOWN"||c==="SUBMISSION_OUTCOME_UNKNOWN"||(cf&&st===504&&c!=="TURN_TIMEOUT"&&c!=="DRAFT_TIMEOUT");
 
-const isRawJson = (t) => { const s = String(t || "").trim(); return (s[0] === "{" && s.at(-1) === "}") || (s[0] === "[" && s.at(-1) === "]"); };
-
-export function resolveRussianErrorMessage(status, code, serverMsg) {
-  if (code === "TOIR_OUTCOME_UNKNOWN" || code === "SUBMISSION_OUTCOME_UNKNOWN" || status === 504) return UNKNOWN_SUBMIT_TEXT;
-  if (typeof serverMsg === "string" && serverMsg.trim() && !isRawJson(serverMsg)) return serverMsg.trim();
-  if (code && CODE_MSG[code]) return CODE_MSG[code];
-  return ({ 401: CODE_MSG.UNAUTHORIZED, 403: CODE_MSG.FORBIDDEN, 404: CODE_MSG.NOT_FOUND, 409: "Конфликт состояния сессии.", 422: "Данные не прошли проверку.", 429: "Слишком много запросов.", 502: CODE_MSG.TOIR_REJECTED, 503: CODE_MSG.LLM_UNAVAILABLE })[status] || "Не удалось выполнить запрос к серверу.";
+export function resolveRussianErrorMessage(status,code,serverMsg,{confirm=false}={}){
+  if(isUnk(code,status,confirm))return UNKNOWN_SUBMIT_TEXT;
+  if(typeof serverMsg==="string"&&serverMsg.trim()&&!isJson(serverMsg))return serverMsg.trim();
+  return(code&&CM[code])||SM[status]||"Ошибка запроса.";
 }
+const bad=(status,cid,retryable=true,msg=CM.INVALID_RESPONSE)=>new ApiError({status,code:"INVALID_RESPONSE",messageRu:msg,retryable,correlationId:cid});
 
-export function createApiClient({ baseUrl = "", fetchImpl = globalThis.fetch } = {}) {
-  let token = null;
-  async function req(method, path, { body = null, auth = false, signal } = {}) {
-    const cid = generateCorrelationId(), headers = { Accept: "application/json", "X-Correlation-ID": cid };
-    if (auth && token) headers["X-Chat-Token"] = token;
-    const init = { method, headers, signal };
-    if (body != null) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(body); }
+export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
+  let tok=null;
+  async function req(method,path,{body=null,auth=false,signal,confirm=false,allowArray=false}={}){
+    const cid=generateCorrelationId(),headers={Accept:"application/json","X-Correlation-ID":cid};
+    if(auth&&tok)headers["X-Chat-Token"]=tok;
+    const init={method,headers,signal};
+    if(body!=null){headers["Content-Type"]="application/json";init.body=JSON.stringify(body);}
     let res;
-    try { res = await fetchImpl(`${baseUrl}${path}`, init); } catch (err) {
-      if (err?.name === "AbortError") throw err;
-      throw new ApiError({ status: 0, code: "NETWORK_ERROR", messageRu: "Нет связи с сервером диагностики.", retryable: true, correlationId: cid });
+    try{res=await fetchImpl(`${baseUrl}${path}`,init);}catch(err){if(err?.name==="AbortError")throw err;throw new ApiError({status:0,code:"NETWORK_ERROR",messageRu:"Нет связи с сервером.",retryable:!confirm,correlationId:cid});}
+    const rCid=res.headers?.get?.("X-Correlation-ID")||cid;
+    let data=null,okJ=false;
+    try{const t=await res.text();if(t&&t.trim()){data=JSON.parse(t);okJ=true;}}catch{}
+    if(!res.ok){
+      const code=typeof data?.code==="string"?data.code:`HTTP_${res.status}`,unk=isUnk(code,res.status,confirm);
+      throw new ApiError({status:res.status,code,messageRu:resolveRussianErrorMessage(res.status,code,data?.message_ru,{confirm}),retryable:unk?false:(typeof data?.retryable==="boolean"?data.retryable:res.status>=500),details:data?.details&&typeof data.details==="object"?data.details:{},correlationId:data?.correlation_id||rCid});
     }
-    const respCid = res.headers?.get?.("X-Correlation-ID") || cid;
-    let data = null;
-    try { const txt = await res.text(); if (txt) data = JSON.parse(txt); } catch {}
-    if (!res.ok) {
-      const code = typeof data?.code === "string" ? data.code : `HTTP_${res.status}`;
-      throw new ApiError({ status: res.status, code, messageRu: resolveRussianErrorMessage(res.status, code, data?.message_ru), retryable: typeof data?.retryable === "boolean" ? data.retryable : res.status >= 500 && res.status !== 504, details: data?.details && typeof data.details === "object" ? data.details : {}, correlationId: data?.correlation_id || respCid });
-    }
-    return { data, status: res.status, correlationId: respCid };
+    if(res.status!==204&&(!okJ||data===null||typeof data!=="object"||(!allowArray&&Array.isArray(data))))throw bad(res.status,rCid,!confirm);
+    return{data,status:res.status,correlationId:rCid};
   }
-  const e = encodeURIComponent, arr = (d, k) => (Array.isArray(d) ? d : (d?.[k] ?? []));
-  const g = async (p, auth = false) => (await req("GET", p, { auth })).data;
-  const post = async (p, body = {}, opts = {}) => (await req("POST", p, { auth: true, body, ...opts })).data;
-  return {
-    setToken(t) { token = t || null; }, getToken: () => token,
-    getHealth: () => g("/api/v1/health"),
-    listVehicles: async () => arr(await g("/api/v1/vehicles"), "vehicles"),
-    listSessions: async (v) => arr(await g(`/api/v1/vehicles/${e(v)}/sessions`), "sessions"),
-    listFaultTypes: async () => arr(await g("/api/v1/fault-types"), "fault_types"),
-    createChat: async () => { const { data } = await req("POST", "/api/v1/chats"); if (data?.chat_token) token = data.chat_token; return data; },
-    getChat: (c) => g(`/api/v1/chats/${e(c)}`, true),
-    selectContext: (c, vehicle_id, session_id) => post(`/api/v1/chats/${e(c)}/select`, { vehicle_id, session_id }),
-    diagnose: (c, o) => post(`/api/v1/chats/${e(c)}/diagnose`, {}, o),
-    sendMessage: (c, content, o) => post(`/api/v1/chats/${e(c)}/messages`, { content }, o),
-    cancelTurn: (c) => post(`/api/v1/chats/${e(c)}/cancel`, {}),
-    createTicketDraft: (c, o) => post(`/api/v1/chats/${e(c)}/ticket-drafts`, {}, o),
-    patchTicketDraft: async (c, d, body) => (await req("PATCH", `/api/v1/chats/${e(c)}/ticket-drafts/${e(d)}`, { auth: true, body })).data,
-    confirmTicketDraft: (c, d, body) => req("POST", `/api/v1/chats/${e(c)}/ticket-drafts/${e(d)}/confirm`, { auth: true, body }),
-    getManualPage: (doc, p) => g(`/api/v1/manuals/${e(doc)}/pages/${e(String(p))}`, true),
+  const e=encodeURIComponent,cp=(c,s="")=>`/api/v1/chats/${e(c)}${s}`,g=async(p,a=false)=>(await req("GET",p,{auth:a})).data;
+  const arr=async(p,k)=>{const r=await req("GET",p,{allowArray:true}),o=Array.isArray(r.data)?r.data:r.data?.[k];if(!Array.isArray(o))throw bad(r.status,r.correlationId);return o;};
+  const post=async(p,body={},o={})=>(await req("POST",p,{auth:true,body,...o})).data;
+  return{
+    setToken(t){tok=t||null;},getToken:()=>tok,getHealth:()=>g("/api/v1/health"),
+    listVehicles:()=>arr("/api/v1/vehicles","vehicles"),listSessions:(v)=>arr(`/api/v1/vehicles/${e(v)}/sessions`,"sessions"),listFaultTypes:()=>arr("/api/v1/fault-types","fault_types"),
+    createChat:async()=>{const r=await req("POST","/api/v1/chats");if(typeof r.data?.chat_id!=="string"||!r.data.chat_id||typeof r.data?.chat_token!=="string"||!r.data.chat_token)throw bad(r.status,r.correlationId);tok=r.data.chat_token;return r.data;},
+    getChat:(c)=>g(cp(c),true),selectContext:(c,vehicle_id,session_id)=>post(cp(c,"/select"),{vehicle_id,session_id}),
+    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content},o),
+    cancelTurn:(c)=>post(cp(c,"/cancel"),{}),createTicketDraft:(c,o)=>post(cp(c,"/ticket-drafts"),{},o),
+    patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
+    confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},
+    getManualPage:async(doc,p)=>{const r=await req("GET",`/api/v1/manuals/${e(doc)}/pages/${e(String(p))}`,{auth:true});if(typeof r.data?.pdf_page!=="number"||(typeof r.data?.text!=="string"&&!Array.isArray(r.data?.tables)))throw bad(r.status,r.correlationId);return r.data;},
   };
 }
