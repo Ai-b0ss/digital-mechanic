@@ -6,18 +6,20 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from agent.llm_provider import (
     BudgetExhaustedError,
+    EgressBlockedError,
     EgressSafeLLMProvider,
     LLMCancelledError,
     LLMError,
     LLMSchemaError,
     LLMTimeoutError,
+    LLMUnavailableError,
     extract_json_object,
 )
 from agent.policy import (
@@ -68,6 +70,7 @@ from agent.tools import (
 from config.settings import Settings
 from contracts.models import (
     CANCELLABLE_STATES,
+    OFFICIAL_FAULT_TYPES,
     AttemptRecord,
     AttemptStepKind,
     ChatMessage,
@@ -85,6 +88,7 @@ from contracts.models import (
     UrgencyLevel,
     VerificationResult,
     compute_ml_fact_hash,
+    is_transition_allowed,
 )
 from contracts.ports import (
     EngineCapabilityPort,
@@ -95,7 +99,13 @@ from contracts.ports import (
     StateStorePort,
     VerifierPort,
 )
-from economics.estimation import EstimateCalibrator, pack_messages_to_window
+from economics.estimation import (
+    EstimateCalibrator,
+    distribute_char_budgets,
+    estimate_request_tokens,
+    pack_messages_to_window,
+    select_query_focused_window,
+)
 from economics.ledger import ScenarioLedger
 from economics.pricing import PricingRegistry, build_default_pricing_config
 from economics.redaction import TelemetrySanitizer
@@ -208,6 +218,16 @@ class TurnOutcome:
 # Actionability, Inline-Citation & Numeric Grounding Hygiene Helpers
 # ---------------------------------------------------------------------------
 
+_OFFICIAL_FAULT_CODES: frozenset[str] = frozenset(ft.code for ft in OFFICIAL_FAULT_TYPES)
+_DRAFT_CREATION_ALLOWED_STATES: frozenset[SessionState] = frozenset(
+    {
+        SessionState.DIAGNOSED_ANOMALY,
+        SessionState.DRAFT_READY,
+        SessionState.NEEDS_ACK,
+        SessionState.SUBMIT_FAILED,
+    }
+)
+
 _INLINE_CITATION_LEAK_RE = re.compile(
     r"(?:\.pdf\b|\bстр\.?\s*\d+|\bстраниц\w*\s+\d+|"
     r"\bG[1-4]-[A-Z0-9]+-[A-Z]+(?:-[A-Z0-9]+)*\b|"
@@ -215,13 +235,31 @@ _INLINE_CITATION_LEAK_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Restrict executable steps to imperative and infinitive mechanic actions (excluding deverbal nouns and passives).
 _EXECUTABLE_ACTION_VERB_RE = re.compile(
-    r"(?:\b(?:провер\w*|контрол\w*|проконтрол\w*|осмотр\w*|измер\w*|замер\w*|"
-    r"убед\w*|прослуш\w*|выполн\w*|провед\w*|провод\w*|отрегулир\w*|регулир\w*|"
-    r"затян\w*|затяж\w*|доверн\w*|проверн\w*|проворач\w*|пуст\w*|запуст\w*|"
-    r"установ\w*|снять|сним\w*|замен\w*|очист\w*|промы\w*|долит\w*|слит\w*|"
-    r"оцен\w*|подготов\w*|принять|решить)\b|"
-    r"\b[1-9]\s*(?:[-–]\s*й\s+)?при[её]м\b)",
+    r"\b(?:"
+    r"провер(?:ить|ять|ьте|яйте)|"
+    r"проконтролир(?:овать|уйте)|контролир(?:овать|уйте)|"
+    r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|"
+    r"измер(?:ить|ять|ьте|яйте)|замер(?:ить|ять|ьте|яйте)|"
+    r"убед(?:иться|итесь)|прослуш(?:ать|ивать|айте)|наблюда(?:ть|йте)|"
+    r"выполн(?:ить|ять|ите|яйте)|провести|проводить|проведите|проводите|"
+    r"произвести|производить|произведите|производите|осуществ(?:ить|лять|ите|ляйте)|"
+    r"отрегулир(?:овать|уйте)|подрегулир(?:овать|уйте)|регулир(?:овать|уйте)|"
+    r"выстав(?:ить|ьте)|настро(?:ить|йте)|"
+    r"затян(?:уть|ите)|затягива(?:ть|йте)|подтян(?:уть|ите)|дотян(?:уть|ите)|"
+    r"заверн(?:уть|ите)|отверн(?:уть|ите)|выверн(?:уть|ите)|вверн(?:уть|ите)|ослаб(?:ить|ьте)|"
+    r"доверн(?:уть|ите)|поверн(?:уть|ите)|проверн(?:уть|ите)|проворачива(?:ть|йте)|"
+    r"пуст(?:ить|ите)|запуст(?:ить|ите)|останов(?:ить|ите)|выключ(?:ить|ите)|"
+    r"установ(?:ить|ите)|устанавлива(?:ть|йте)|закреп(?:ить|ите)|застопор(?:ить|ите)|"
+    r"подсоедин(?:ить|ите)|отсоедин(?:ить|ите)|"
+    r"снять|снимите|снима(?:ть|йте)|демонтир(?:овать|уйте)|разобр(?:ать|айте)|вынуть|выньте|"
+    r"замен(?:ить|ять|ите|яйте)|помен(?:ять|яйте)|"
+    r"очист(?:ить|ите)|очища(?:ть|йте)|промы(?:ть|вать|йте)|проду(?:ть|вать|йте)|"
+    r"доли(?:ть|вать|йте)|слить|слейте|слива(?:ть|йте)|смаз(?:ать|ывать|айте)|"
+    r"устран(?:ить|ите)|повтор(?:ить|ите)|направ(?:ить|ьте)|"
+    r"оцен(?:ить|ивать|ите)|подготов(?:ить|ьте)|принять|примите|решить|решите"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -241,7 +279,42 @@ _PASSIVE_OR_CAUSE_START_RE = re.compile(
     re.IGNORECASE,
 )
 
-_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\s+[А-ЯЁA-Z][^.!?;:]{2,90}$")
+_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\s+[А-ЯЁA-Z][^.!?;:]{2,120}$")
+_PHANTOM_SUBMISSION_CLAIM_RE = re.compile(
+    r"(?:(?<!\bне\s)\bзаявк\w*(?:\s+№?\s*[A-Za-z0-9_-]+)?\s+(?:уже\s+|успешно\s+|автоматически\s+)?"
+    r"(?:отправлен\w*|передан\w*|зарегистрирован\w*|создан\w*\s+в\s+тоир|подтвержден\w*\s+и\s+отправлен\w*)|"
+    r"(?<!\bне\s)\b(?:присвоен\s+номер\s+заявк\w*|заявк\w*\s*№\s*TKT-\d+))",
+    re.IGNORECASE,
+)
+_NEGATED_SUBMISSION_CLAUSE_RE = re.compile(
+    r"\b(?:не\s+(?:отправлен\w*|передан\w*|зарегистрирован\w*|создан\w*|формируется)|"
+    r"отправка\s+в\s+тоир\s+недоступна|ожидает\s+(?:явного\s+)?подтвержден\w*)\b",
+    re.IGNORECASE,
+)
+_CONFIRMED_DEFECT_CLAIM_RE = re.compile(
+    r"(?<!\bне\s)\b(?:дефект\s+(?:точно\s+|окончательно\s+|полностью\s+)?подтвержд[её]н|"
+    r"неисправност\w*\s+(?:точно\s+|окончательно\s+|полностью\s+)?подтвержден\w*|"
+    r"поломк\w*\s+(?:точно\s+|окончательно\s+)?подтвержден\w*|"
+    r"двигател\w*\s+точно\s+неисправен)\b",
+    re.IGNORECASE,
+)
+_PAGE_REF_RE = re.compile(r"\b(?:стр\.?|страниц\w*)\s*[:№]?\s*(\d{1,4})\b", re.IGNORECASE)
+_VISUAL_SEQUENCE_RE = re.compile(r"\b\d+(?:\s*[-–]\s*\d+){3,}\b")
+_SPARE_PART_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "или", "для", "при", "под", "над", "без", "через", "после", "перед", "между",
+        "если", "чтобы", "также", "только", "более", "менее", "выше", "ниже", "ранее",
+        "двигатель", "двигателя", "двигателе", "двигателю", "холодном", "горячем",
+        "необходимости", "проверка", "регулировка", "затяжка", "осмотр", "замена",
+        "впускные", "выпускные", "температура", "давление", "момент", "зазор", "зазоры",
+    }
+)
+_NUMERIC_ONLY_PART_RE = re.compile(
+    r"^[\d\s.,/±°%+\-–—]+(?:мм|см|н\s*[·•*.]?\s*м|кгс(?:\s*/\s*см\s*[2²]?)?|"
+    r"кпа|мпа|бар|град\w*|мин|час|сек|об/мин)?$",
+    re.IGNORECASE,
+)
+_SKU_PART_RE = re.compile(r"\b\d{3,}[.\-]\d{4,}(?:[.\-][A-Za-zА-Яа-яЁё0-9]+)?\b")
 _NORM_NUMBER_WITH_UNIT_RE = re.compile(
     r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(?:мм|н\s*[·•*.]?\s*м|кгс\s*/\s*см\s*[2²]?|кгс\s*[·•*]?\s*м|"
     r"кпа|мпа|бар|°\s*[сc]?|град\w*|мин\b|час\b|об/мин)",
@@ -340,17 +413,177 @@ def is_executable_procedural_step(text: str) -> bool:
         return False
     if _is_all_caps_heading(s):
         return False
-    if _NUMBERED_HEADING_RE.match(s) and not _EXECUTABLE_ACTION_VERB_RE.search(s):
+    if _NUMBERED_HEADING_RE.match(s):
         return False
     if has_unnegated_drive_permission(s):
         return False
     if detect_tool_override_attempt(s):
         return False
+    if _NON_ACTION_NARRATIVE_RE.search(s):
+        return False
     if _PASSIVE_OR_CAUSE_START_RE.match(s) and not _EXECUTABLE_ACTION_VERB_RE.search(s):
         return False
-    if _NON_ACTION_NARRATIVE_RE.search(s) and not _EXECUTABLE_ACTION_VERB_RE.search(s):
-        return False
     return bool(_EXECUTABLE_ACTION_VERB_RE.search(s))
+
+
+def _norm_ws_fold(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower().replace("ё", "е"))
+
+
+def _quote_in_chunk(verbatim_quote: str, chunk_text: str) -> bool:
+    """Verify that a non-trivial verbatim quote appears in the referenced chunk text."""
+    norm_quote = _norm_ws_fold(verbatim_quote)
+    norm_chunk = _norm_ws_fold(chunk_text)
+    if not norm_quote or not norm_chunk:
+        return False
+    min_len = min(8, len(norm_chunk))
+    if len(norm_quote) < min_len:
+        return False
+    if norm_quote in norm_chunk:
+        return True
+    san_chunk, _ = sanitize_untrusted_excerpt(chunk_text)
+    return norm_quote in _norm_ws_fold(san_chunk)
+
+
+def _select_supporting_quote(chunk: EvidenceChunk, claim_text: str = "", max_len: int = 240) -> str:
+    """Select the sanitized verbatim clause from chunk.text that best supports claim_text."""
+    san, _ = sanitize_untrusted_excerpt(chunk.text)
+    raw_candidates = [
+        re.sub(r"\s+", " ", seg).strip()
+        for seg in re.split(r"(?<=[.!?])\s+|\n+", san)
+        if seg.strip() and "[ДИРЕКТИВА ОТФИЛЬТРОВАНА" not in seg
+    ]
+    valid_candidates = [seg for seg in raw_candidates if _quote_in_chunk(seg[:max_len].strip(), chunk.text)]
+    if not valid_candidates:
+        fallback = re.sub(r"\s+", " ", (san or chunk.text)).strip()
+        if "[ДИРЕКТИВА ОТФИЛЬТРОВАНА" in fallback or not _quote_in_chunk(fallback[:max_len].strip(), chunk.text):
+            fallback = re.sub(r"\s+", " ", chunk.text).strip()
+        return fallback[:max_len].strip()
+
+    if not claim_text.strip():
+        return valid_candidates[0][:max_len].strip()
+
+    claim_fold = _norm_ws_fold(claim_text)
+    claim_stems = {w[:5] for w in re.findall(r"[a-zа-я0-9]{4,}", claim_fold)}
+    claim_nums = _extract_numbers_from_chunk_text(claim_text)
+
+    def _score_clause(idx_seg: tuple[int, str]) -> tuple[int, int, int]:
+        idx, seg = idx_seg
+        seg_fold = _norm_ws_fold(seg)
+        seg_nums = _extract_numbers_from_chunk_text(seg)
+        num_overlap = len(claim_nums & seg_nums) if claim_nums else 0
+        stem_overlap = sum(1 for st in claim_stems if st in seg_fold)
+        return (num_overlap, stem_overlap, -idx)
+
+    best = max(enumerate(valid_candidates), key=_score_clause)[1]
+    return best[:max_len].strip()
+
+
+def _has_unclosed_think_tag(text: str) -> bool:
+    """Return True if any <think> tag remains unclosed after pairing closed blocks."""
+    if not text:
+        return False
+    without_closed = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    return "<think>" in without_closed.lower()
+
+
+def _has_phantom_submission_claim(
+    text: str,
+    *,
+    session_state: SessionState | None = None,
+    history_data: Mapping[str, Any] | None = None,
+) -> bool:
+    if not text or session_state == SessionState.SUBMITTED:
+        return False
+    history_blob = str(history_data) if history_data else ""
+    for clause in re.split(r"(?<=[.!?])\s+|\n+|;", text):
+        c = clause.strip()
+        if not c or _NEGATED_SUBMISSION_CLAUSE_RE.search(c):
+            continue
+        match = _PHANTOM_SUBMISSION_CLAIM_RE.search(c)
+        if not match:
+            continue
+        tkt_match = re.search(r"TKT-\d+", c, re.IGNORECASE)
+        if tkt_match and tkt_match.group(0) in history_blob and "уже отправлен" not in c.lower():
+            continue
+        return True
+    return False
+
+
+def _has_unverified_page_reference(text: str, chunks: Sequence[EvidenceChunk]) -> bool:
+    if not text:
+        return False
+    allowed_pages = {ch.pdf_page for ch in chunks}
+    for match in _PAGE_REF_RE.finditer(text):
+        page_num = int(match.group(1))
+        if page_num not in allowed_pages:
+            return True
+    return False
+
+
+def _has_unverified_visual_sequence(text: str, chunks: Sequence[EvidenceChunk]) -> bool:
+    if not text:
+        return False
+    stripped = _strip_identifiers_longest_first(text, chunks)
+    corpus = "\n".join(re.sub(r"\s*[-–]\s*", "-", ch.text) for ch in chunks)
+    for match in _VISUAL_SEQUENCE_RE.finditer(stripped):
+        seq = re.sub(r"\s*[-–]\s*", "-", match.group(0))
+        if seq not in corpus:
+            return True
+    return False
+
+
+def _screen_free_text_safety(
+    text: str,
+    *,
+    chunks: Sequence[EvidenceChunk],
+    engine_model: str,
+    engine_group: str | None = None,
+    ml: MLDiagnosis | None = None,
+    session_state: SessionState | None = None,
+    history_data: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Screen free-text model output against all orchestrator safety and grounding invariants."""
+    if not text or not text.strip():
+        return []
+    errors: list[str] = []
+    if detect_tool_override_attempt(text):
+        errors.append("PROMPT_INJECTION_DETECTED")
+    if validate_diagnosis_safety(text):
+        errors.append("DESTRUCTIVE_INSTRUCTION")
+    if detect_foreign_engine_mention(text, engine_model, engine_group):  # type: ignore[arg-type]
+        errors.append("FOREIGN_ENGINE_MENTION")
+    if has_unnegated_drive_permission(text):
+        errors.append("UNNEGATED_DRIVE_PERMISSION")
+    if _has_ungrounded_manual_norm(text, chunks, ml=ml, engine_model=engine_model):
+        errors.append("UNGROUNDED_MANUAL_NORM")
+    if _has_phantom_submission_claim(text, session_state=session_state, history_data=history_data):
+        errors.append("PHANTOM_SUBMISSION_CLAIM")
+    if _CONFIRMED_DEFECT_CLAIM_RE.search(text):
+        errors.append("UNVERIFIED_CONFIRMED_DEFECT")
+    if _has_unverified_page_reference(text, chunks):
+        errors.append("UNVERIFIED_PAGE_REFERENCE")
+    if _has_unverified_visual_sequence(text, chunks):
+        errors.append("UNVERIFIED_VISUAL_SEQUENCE")
+    return errors
+
+
+def _attach_text_for_verification(
+    sections: StructuredDiagnosticSections,
+    free_text: str,
+) -> StructuredDiagnosticSections:
+    """Return sections ensuring the full untruncated free-text answer is visible to VerifierPort."""
+    cleaned = (free_text or "").strip()
+    if not cleaned:
+        return sections
+    already_present = (
+        any(cleaned in item.text for item in sections.manual_checks)
+        or any(cleaned in item.text for item in sections.manual_repair_actions)
+        or any(cleaned in lim for lim in sections.limitations)
+    )
+    if already_present:
+        return sections
+    return sections.model_copy(update={"limitations": [*sections.limitations, cleaned]})
 
 
 def _has_ungrounded_manual_norm(
@@ -426,6 +659,8 @@ def _rebind_grounded_item(
             or ref.document_version != chunk.document_version
             or ref.index_version != chunk.index_version
         ):
+            return None
+        if not _quote_in_chunk(ref.verbatim_quote, chunk.text):
             return None
         rebound_refs.append(chunk.to_ticket_reference(verbatim_quote=ref.verbatim_quote))
     if not rebound_refs:
@@ -506,7 +741,7 @@ def _validate_candidate_spare_parts(
     engine_model: str,
     chunks: Sequence[EvidenceChunk],
 ) -> tuple[list[str], list[str]]:
-    """Accept spare parts ONLY when verbatim-attested in same-engine verified chunks."""
+    """Accept spare parts ONLY when whole-word attested as substantive parts in same-engine chunks."""
     if not candidate_parts:
         return [], []
     combined_corpus = "\n".join(sanitize_untrusted_excerpt(c.text)[0].lower().replace("ё", "е") for c in chunks)
@@ -523,8 +758,19 @@ def _validate_candidate_spare_parts(
         ):
             reasons.append(f"discarded_unsafe_part:{part[:40]}")
             continue
-        norm_part = part.lower().replace("ё", "е")
-        if norm_part in combined_corpus:
+        norm_part = re.sub(r"\s+", " ", part.lower().replace("ё", "е"))
+        is_sku = bool(_SKU_PART_RE.search(part))
+        alpha_words = re.findall(r"[a-zа-я]{3,}", norm_part)
+        if (
+            len(norm_part) < 4
+            or _NUMERIC_ONLY_PART_RE.fullmatch(norm_part)
+            or (not alpha_words and not is_sku)
+            or norm_part in _SPARE_PART_STOPWORDS
+            or (" " not in norm_part and bool(_EXECUTABLE_ACTION_VERB_RE.fullmatch(norm_part)))
+        ):
+            reasons.append(f"discarded_non_part_token:{part[:40]}")
+            continue
+        if re.search(rf"(?<![a-zа-я0-9]){re.escape(norm_part)}(?![a-zа-я0-9])", combined_corpus):
             if part not in accepted:
                 accepted.append(part)
         else:
@@ -629,6 +875,24 @@ def build_verified_ticket_draft(
     discarded: list[str] = []
 
     if not policy.allow_draft:
+        return DraftBuildOutcome(
+            draft=None,
+            can_submit=False,
+            target_state=policy.target_state,
+            verification=None,
+            evidence_gap=policy.evidence_gap,
+            conflicts=(),
+            warnings=tuple(warnings),
+            discarded_candidate_reasons=(),
+            policy=policy,
+        )
+
+    normalized_fault_code = (ml.anomaly_type or "").strip().upper()
+    if normalized_fault_code not in _OFFICIAL_FAULT_CODES:
+        warnings.append(
+            f"Код типа отклонения '{ml.anomaly_type or ''}' не входит в допустимый перечень F01–F14; "
+            "черновик заявки ТОиР не формируется."
+        )
         return DraftBuildOutcome(
             draft=None,
             can_submit=False,
@@ -1227,6 +1491,142 @@ class DiagnosticOrchestrator:
             correlation_id=correlation_id,
         )
 
+    def _transition_to_service_error_if_fetching(
+        self,
+        *,
+        chat_id: str,
+        expected_context_version: int,
+    ) -> SessionState:
+        """Transition persistent session from FETCHING_DIAGNOSIS to SERVICE_ERROR on ML failure or timeout."""
+        current = self.state_store.get_chat_session(chat_id)
+        if current is None:
+            return SessionState.SERVICE_ERROR
+        if current.context_version != expected_context_version:
+            return current.state
+        if current.state == SessionState.FETCHING_DIAGNOSIS:
+            return self._safe_transition(
+                chat_id=chat_id,
+                target_state=SessionState.SERVICE_ERROR,
+                expected_context_version=expected_context_version,
+            )
+        return current.state
+
+    def _pack_evidence_for_prompt(
+        self,
+        *,
+        chunks: Sequence[EvidenceChunk],
+        sanitized_map: Mapping[str, str],
+        query_hint: str,
+        render_messages: Callable[[str], list[dict[str, Any]]],
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        headroom_tokens: int = 192,
+    ) -> list[dict[str, Any]]:
+        """Pack only evidence chunk bodies using query-focused windows before rendering the prompt template."""
+        if not chunks:
+            return render_messages("")
+        ctx_window = int(self.settings.dm_llm_context_window)
+        max_out = int(self.settings.dm_llm_max_tokens)
+        target_input = ctx_window - max_out - max(0, headroom_tokens)
+
+        full_ev = format_evidence_blocks(chunks, sanitized_texts=sanitized_map)
+        full_msgs = render_messages(full_ev)
+        full_est = estimate_request_tokens(
+            full_msgs,
+            max_output_tokens=max_out,
+            tools=tools or None,
+            context_window_limit=ctx_window,
+            calibrator=self.calibrator,
+        )
+        if not full_est.context_overflow_risk and full_est.estimated_input_tokens <= target_input:
+            return full_msgs
+        if target_input < 128:
+            return full_msgs
+
+        base_msgs = render_messages("")
+        base_est = estimate_request_tokens(
+            base_msgs,
+            max_output_tokens=max_out,
+            tools=tools or None,
+            context_window_limit=ctx_window,
+            calibrator=self.calibrator,
+        )
+        if base_est.context_overflow_risk or base_est.estimated_input_tokens >= target_input:
+            return full_msgs
+
+        avail_ev_tokens = max(64, target_input - base_est.estimated_input_tokens)
+        active_chunks = list(chunks)
+        cur_ev_chars = sum(len(sanitized_map.get(c.chunk_id, c.text)) for c in active_chunks)
+        cur_ev_tokens = max(1, full_est.estimated_input_tokens - base_est.estimated_input_tokens)
+        chars_per_token = cur_ev_chars / float(cur_ev_tokens)
+        char_budget = max(120 * len(active_chunks), int(avail_ev_tokens * chars_per_token * 0.88))
+
+        cur_msgs = full_msgs
+        cur_est = full_est
+        for _ in range(8):
+            item_lengths = [(c.chunk_id, len(sanitized_map.get(c.chunk_id, c.text))) for c in active_chunks]
+            min_per = min(220, max(120, char_budget // max(1, len(active_chunks))))
+            caps = distribute_char_budgets(item_lengths, char_budget, min_per_item=min_per)
+            trimmed_map: dict[str, str] = {}
+            for c in active_chunks:
+                raw_txt = sanitized_map.get(c.chunk_id, c.text)
+                cap = caps[c.chunk_id]
+                if len(raw_txt) > cap:
+                    trimmed_txt, _ = select_query_focused_window(raw_txt, max_chars=cap, query_hint=query_hint)
+                    trimmed_map[c.chunk_id] = trimmed_txt
+                else:
+                    trimmed_map[c.chunk_id] = raw_txt
+            ev_blocks = format_evidence_blocks(
+                active_chunks,
+                sanitized_texts=trimmed_map,
+                per_chunk_caps=caps,
+                query_hint=query_hint,
+            )
+            cur_msgs = render_messages(ev_blocks)
+            cur_est = estimate_request_tokens(
+                cur_msgs,
+                max_output_tokens=max_out,
+                tools=tools or None,
+                context_window_limit=ctx_window,
+                calibrator=self.calibrator,
+            )
+            if not cur_est.context_overflow_risk and cur_est.estimated_input_tokens <= target_input:
+                return cur_msgs
+            ev_tok_now = max(1, cur_est.estimated_input_tokens - base_est.estimated_input_tokens)
+            shrink = min(0.85, max(0.45, (avail_ev_tokens / float(ev_tok_now)) * 0.90))
+            next_budget = max(120 * len(active_chunks), int(char_budget * shrink))
+            if next_budget >= char_budget:
+                break
+            char_budget = next_budget
+
+        # If many chunks exceed target even at minimum per-chunk size, retain the highest-priority prefix.
+        while (
+            (cur_est.context_overflow_risk or cur_est.estimated_input_tokens > target_input)
+            and len(active_chunks) > 1
+        ):
+            active_chunks = active_chunks[:-1]
+            caps = {c.chunk_id: 120 for c in active_chunks}
+            trimmed_map = {
+                c.chunk_id: select_query_focused_window(
+                    sanitized_map.get(c.chunk_id, c.text), max_chars=120, query_hint=query_hint
+                )[0]
+                for c in active_chunks
+            }
+            ev_blocks = format_evidence_blocks(
+                active_chunks,
+                sanitized_texts=trimmed_map,
+                per_chunk_caps=caps,
+                query_hint=query_hint,
+            )
+            cur_msgs = render_messages(ev_blocks)
+            cur_est = estimate_request_tokens(
+                cur_msgs,
+                max_output_tokens=max_out,
+                tools=tools or None,
+                context_window_limit=ctx_window,
+                calibrator=self.calibrator,
+            )
+        return cur_msgs
+
     def _call_llm(
         self,
         *,
@@ -1241,6 +1641,7 @@ class DiagnosticOrchestrator:
         turn_deadline: float,
         ledger: ScenarioLedger,
         trace: TurnTraceSummary,
+        query_hint: str = "",
     ) -> LLMResponse:
         if cancel_event.is_set():
             raise OrchestratorCancelledError("Cancelled before LLM invocation.")
@@ -1258,6 +1659,7 @@ class DiagnosticOrchestrator:
             context_window_limit=self.settings.dm_llm_context_window,
             max_output_tokens=self.settings.dm_llm_max_tokens,
             tools=tools or None,
+            query_hint=query_hint,
             calibrator=self.calibrator,
         )
         if est.context_overflow_risk:
@@ -1288,8 +1690,6 @@ class DiagnosticOrchestrator:
             except LedgerBudgetExceededError as exc:
                 raise BudgetExhaustedError(str(exc), reason=exc.reason or "budget_exhausted") from exc
 
-        trace.llm_calls += 1
-
         try:
             if isinstance(self.llm_provider, EgressSafeLLMProvider):
                 with self.llm_provider.bind_turn_context(
@@ -1319,6 +1719,13 @@ class DiagnosticOrchestrator:
                     tool_name=f"llm:{step_kind}",
                 )
         except (ToolCancelledError, LLMCancelledError) as exc:
+            msg_low = str(exc).lower()
+            if (
+                "before dispatch" not in msg_low
+                and "before attempt" not in msg_low
+                and "before execution" not in msg_low
+            ):
+                trace.llm_calls += 1
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             if synthetic_res_att is not None:
                 res_ev, att_ev = synthetic_res_att
@@ -1344,6 +1751,8 @@ class DiagnosticOrchestrator:
             )
             raise OrchestratorCancelledError("LLM call cancelled.") from exc
         except (ToolTimeoutError, LLMTimeoutError) as exc:
+            if getattr(exc, "timeout_kind", "") != "turn_deadline":
+                trace.llm_calls += 1
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             if synthetic_res_att is not None:
                 res_ev, att_ev = synthetic_res_att
@@ -1368,9 +1777,39 @@ class DiagnosticOrchestrator:
                 error_code="timeout",
             )
             raise LLMTimeoutError(str(exc), timeout_kind="read") from exc
+        except EgressBlockedError:
+            lat_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if synthetic_res_att is not None:
+                res_ev, att_ev = synthetic_res_att
+                ledger.settle_llm_attempt(
+                    res_ev,
+                    att_ev,
+                    outcome="policy_blocked",
+                    error_code="EgressBlockedError",
+                    ended_mono_ns=att_ev.started_mono_ns + lat_ms * 1_000_000,
+                )
+            self._record_store_attempt(
+                chat_id=chat_id,
+                scenario_id=scenario_id,
+                correlation_id=correlation_id,
+                step_kind=step_kind,
+                provider=self.settings.dm_llm_provider,
+                model=self.settings.dm_llm_model,
+                latency_ms=lat_ms,
+                succeeded=False,
+                usage_source="unknown_missing",
+                accounting_complete=False,
+                error_code="EgressBlockedError",
+            )
+            raise
         except BudgetExhaustedError:
             raise
         except Exception as exc:
+            is_pre_http_breaker = (
+                isinstance(exc, LLMUnavailableError) and "circuit breaker is open" in str(exc).lower()
+            )
+            if not is_pre_http_breaker:
+                trace.llm_calls += 1
             lat_ms = max(0, int((time.monotonic() - t0) * 1000))
             if synthetic_res_att is not None:
                 res_ev, att_ev = synthetic_res_att
@@ -1395,6 +1834,8 @@ class DiagnosticOrchestrator:
                 error_code=type(exc).__name__,
             )
             raise
+
+        trace.llm_calls += 1
 
         # Price observed usage if available, keeping unknown usage strictly None.
         tariff = self.pricing.resolve(provider_name=resp.provider, model=resp.model, strict=False)
@@ -1575,6 +2016,8 @@ class DiagnosticOrchestrator:
         session = self.state_store.get_chat_session(chat_id)
         if session is None:
             raise StaleContextError(f"Chat session '{chat_id}' not found.")
+        if session.state not in _DRAFT_CREATION_ALLOWED_STATES:
+            raise ValueError(f"Ticket draft creation is not allowed in session state '{session.state.value}'.")
         pinned_cv = session.context_version
         turn_deadline = time.monotonic() + float(self.settings.dm_turn_timeout_seconds)
         engine_group = resolve_engine_group(engine_model, self.capability_port)
@@ -1644,7 +2087,16 @@ class DiagnosticOrchestrator:
         )
 
         self._assert_fresh_and_not_cancelled(chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel)
+        fresh_session = self.state_store.get_chat_session(chat_id)
+        if fresh_session is None or fresh_session.context_version != pinned_cv:
+            raise StaleContextError(f"Session '{chat_id}' context_version changed before draft persistence.")
         if outcome.can_submit and outcome.draft is not None:
+            if not is_transition_allowed(fresh_session.state, outcome.target_state):
+                ledger.finalize(final_status="illegal_state")
+                raise ValueError(
+                    f"Illegal FSM transition for draft persistence: "
+                    f"{fresh_session.state.value} -> {outcome.target_state.value}"
+                )
             saved = self.state_store.save_draft(outcome.draft)
             self._safe_transition(
                 chat_id=chat_id,
@@ -1652,13 +2104,15 @@ class DiagnosticOrchestrator:
                 expected_context_version=pinned_cv,
                 active_draft_id=saved.draft_id,
             )
-        elif session.state in {SessionState.DIAGNOSED_ANOMALY, SessionState.DRAFT_READY, SessionState.NEEDS_ACK}:
-            if outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE:
-                self._safe_transition(
-                    chat_id=chat_id,
-                    target_state=SessionState.INSUFFICIENT_EVIDENCE,
-                    expected_context_version=pinned_cv,
-                )
+        elif (
+            outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE
+            and is_transition_allowed(fresh_session.state, SessionState.INSUFFICIENT_EVIDENCE)
+        ):
+            self._safe_transition(
+                chat_id=chat_id,
+                target_state=SessionState.INSUFFICIENT_EVIDENCE,
+                expected_context_version=pinned_cv,
+            )
         ledger.finalize(final_status="ok" if outcome.can_submit else "insufficient_evidence")
         return outcome
 
@@ -1717,12 +2171,70 @@ class DiagnosticOrchestrator:
             t_ml_ns = ledger.clock.monotonic_ns()
             t_ml = time.monotonic()
             ml_timeout = timeout_for_tool(ToolName.GET_ML_DIAGNOSIS, self.settings, turn_deadline=turn_deadline)
-            ml = execute_tool_with_deadline(
-                lambda _lc: self.ml_client.diagnose(vehicle_id, session_id),
-                timeout_s=ml_timeout,
-                cancel_event=cancel,
-                tool_name=ToolName.GET_ML_DIAGNOSIS.value,
-            )
+            try:
+                ml = execute_tool_with_deadline(
+                    lambda _lc: self.ml_client.diagnose(vehicle_id, session_id),
+                    timeout_s=ml_timeout,
+                    cancel_event=cancel,
+                    tool_name=ToolName.GET_ML_DIAGNOSIS.value,
+                )
+            except (
+                OrchestratorCancelledError,
+                ToolCancelledError,
+                LLMCancelledError,
+                ToolTimeoutError,
+                StaleContextError,
+            ):
+                raise
+            except Exception as exc:
+                ml_lat_err = max(0, int((time.monotonic() - t_ml) * 1000))
+                err_code = type(exc).__name__
+                ledger.record_tool_call(
+                    stage="ml_diagnosis",
+                    tool_name=ToolName.GET_ML_DIAGNOSIS.value,
+                    status="error",
+                    started_mono_ns=t_ml_ns,
+                    metadata={"error_code": err_code},
+                )
+                self._record_store_attempt(
+                    chat_id=chat_id,
+                    scenario_id=scenario_id,
+                    correlation_id=corr_id,
+                    step_kind="ml_diagnosis",
+                    provider="ml_api",
+                    model="ml_api",
+                    embedding_tokens=0,
+                    embedding_cost_usd=0.0,
+                    usage_source="lexical_zero",
+                    accounting_complete=True,
+                    latency_ms=ml_lat_err,
+                    succeeded=False,
+                    error_code=err_code,
+                )
+                final_err_state = self._transition_to_service_error_if_fetching(
+                    chat_id=chat_id, expected_context_version=pinned_cv
+                )
+                safe_err = TelemetrySanitizer.redact_text(str(exc))
+                sections = build_structured_sections(
+                    ml=None,
+                    engine_model=engine_model,
+                    limitations=[*warnings, f"Ошибка сервиса ML-диагностики: {safe_err}"],
+                )
+                return TurnOutcome(
+                    status="error",
+                    chat_id=chat_id,
+                    context_version=pinned_cv,
+                    final_state=final_err_state,
+                    content="Сервис ML-диагностики недоступен или вернул ошибку; повторите попытку позже.",
+                    sections=sections,
+                    evidence=chunks,
+                    ml=None,
+                    warnings=[*warnings, safe_err],
+                    errors=[err_code],
+                    trace=trace,
+                    ledger_summary=ledger.finalize(final_status="error"),
+                    correlation_id=corr_id,
+                )
             ml_lat = max(0, int((time.monotonic() - t_ml) * 1000))
             ledger.record_tool_call(
                 stage="ml_diagnosis",
@@ -1888,24 +2400,34 @@ class DiagnosticOrchestrator:
                 warnings.append(_build_conflict_disclosure_text(all_conflicts))
 
             sanitized_map = {c.chunk_id: sanitize_untrusted_excerpt(c.text)[0] for c in applicable}
-            ev_blocks = format_evidence_blocks(applicable, sanitized_texts=sanitized_map)
             ml_block = render_external_ml_block(ml, clean_desc)
-            user_prompt = DIAGNOSTIC_EXPLANATION_PROMPT.render_user(
-                engine_model=engine_model,
-                engine_group=engine_group,
-                ml_block=ml_block,
-                warnings="; ".join(warnings) if warnings else "нет",
-                evidence_blocks=ev_blocks,
+            warnings_line = "; ".join(warnings) if warnings else "нет"
+
+            def _render_diag_messages(ev_blocks: str) -> list[dict[str, Any]]:
+                user_prompt = DIAGNOSTIC_EXPLANATION_PROMPT.render_user(
+                    engine_model=engine_model,
+                    engine_group=engine_group,
+                    ml_block=ml_block,
+                    warnings=warnings_line,
+                    evidence_blocks=ev_blocks,
+                )
+                return [
+                    {"role": "system", "content": DIAGNOSTIC_EXPLANATION_PROMPT.system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ]
+
+            messages = self._pack_evidence_for_prompt(
+                chunks=applicable,
+                sanitized_map=sanitized_map,
+                query_hint=query,
+                render_messages=_render_diag_messages,
             )
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": DIAGNOSTIC_EXPLANATION_PROMPT.system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
 
             sections, content, ver_passed, guard_triggered = self._generate_and_verify_diagnostic_sections(
                 messages=messages,
                 ml=ml,
                 engine_model=engine_model,
+                engine_group=engine_group,
                 applicable_chunks=applicable,
                 conflicts=all_conflicts,
                 warnings=warnings,
@@ -1916,6 +2438,7 @@ class DiagnosticOrchestrator:
                 turn_deadline=turn_deadline,
                 ledger=ledger,
                 trace=trace,
+                query_hint=query,
             )
 
             self._assert_fresh_and_not_cancelled(
@@ -1967,6 +2490,9 @@ class DiagnosticOrchestrator:
                 warnings=warnings,
             )
         except (ToolTimeoutError, LLMTimeoutError) as exc:
+            final_tmo_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
             summary = ledger.finalize(final_status="timeout")
             sections = build_structured_sections(
                 ml=ml,
@@ -1977,9 +2503,7 @@ class DiagnosticOrchestrator:
                 status="timeout",
                 chat_id=chat_id,
                 context_version=pinned_cv,
-                final_state=self.state_store.get_chat_session(chat_id).state
-                if self.state_store.get_chat_session(chat_id)
-                else SessionState.SERVICE_ERROR,
+                final_state=final_tmo_state,
                 content="Превышено время ожидания операции диагностики.",
                 sections=sections,
                 evidence=chunks,
@@ -1990,7 +2514,36 @@ class DiagnosticOrchestrator:
                 ledger_summary=summary,
                 correlation_id=corr_id,
             )
+        except EgressBlockedError as exc:
+            final_eg_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
+            err_s = TelemetrySanitizer.redact_text(str(exc))
+            sections = build_structured_sections(
+                ml=ml,
+                engine_model=engine_model,
+                limitations=[*warnings, err_s],
+            )
+            return TurnOutcome(
+                status="blocked_policy",
+                chat_id=chat_id,
+                context_version=pinned_cv,
+                final_state=final_eg_state,
+                content="Внешний вызов LLM заблокирован политикой безопасности (egress).",
+                sections=sections,
+                evidence=chunks,
+                ml=ml,
+                warnings=[*warnings, err_s],
+                errors=["egress_blocked"],
+                trace=trace,
+                ledger_summary=ledger.finalize(final_status="egress_blocked"),
+                correlation_id=corr_id,
+                evidence_guard_triggered=True,
+            )
         except BudgetExhaustedError as exc:
+            final_bud_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
             summary = ledger.finalize(final_status="budget_exhausted")
             sections = build_structured_sections(
                 ml=ml,
@@ -2001,9 +2554,7 @@ class DiagnosticOrchestrator:
                 status="budget_exhausted",
                 chat_id=chat_id,
                 context_version=pinned_cv,
-                final_state=self.state_store.get_chat_session(chat_id).state
-                if self.state_store.get_chat_session(chat_id)
-                else SessionState.DIAGNOSED_ANOMALY,
+                final_state=final_bud_state,
                 content="Превышен бюджет токенов или вызовов LLM для текущего хода.",
                 sections=sections,
                 evidence=chunks,
@@ -2046,7 +2597,9 @@ class DiagnosticOrchestrator:
                 if not txt:
                     continue
                 refs = [
-                    chunk_map[cid].to_ticket_reference(verbatim_quote=chunk_map[cid].text[:240])
+                    chunk_map[cid].to_ticket_reference(
+                        verbatim_quote=_select_supporting_quote(chunk_map[cid], claim_text=txt)
+                    )
                     for cid in cids
                     if cid in chunk_map
                 ]
@@ -2060,7 +2613,9 @@ class DiagnosticOrchestrator:
         repairs = _parse_items(parsed.get("manual_repair_actions"), "repair_action")
         raw_cids = [str(c).strip() for c in (parsed.get("cited_chunk_ids") or []) if str(c).strip()]
         citations = [
-            chunk_map[cid].to_ticket_reference(verbatim_quote=chunk_map[cid].text[:240])
+            chunk_map[cid].to_ticket_reference(
+                verbatim_quote=_select_supporting_quote(chunk_map[cid], claim_text=summary_text)
+            )
             for cid in raw_cids
             if cid in chunk_map
         ]
@@ -2083,6 +2638,7 @@ class DiagnosticOrchestrator:
         messages: list[dict[str, Any]],
         ml: MLDiagnosis,
         engine_model: str,
+        engine_group: str,
         applicable_chunks: list[EvidenceChunk],
         conflicts: list[SourceConflict],
         warnings: list[str],
@@ -2093,9 +2649,11 @@ class DiagnosticOrchestrator:
         turn_deadline: float,
         ledger: ScenarioLedger,
         trace: TurnTraceSummary,
+        query_hint: str = "",
     ) -> tuple[StructuredDiagnosticSections, str, bool, bool]:
         current_messages = list(messages)
         last_errors: list[str] = []
+        chunk_ids_allowed = {c.chunk_id for c in applicable_chunks}
 
         for attempt in range(2):
             step_kind: AttemptStepKind = "answer_generation" if attempt == 0 else "retry_correction"
@@ -2112,7 +2670,10 @@ class DiagnosticOrchestrator:
                     turn_deadline=turn_deadline,
                     ledger=ledger,
                     trace=trace,
+                    query_hint=query_hint,
                 )
+                if _has_unclosed_think_tag(resp.content):
+                    raise LLMSchemaError("LLM response truncated inside <think> block.")
                 parsed = extract_json_object(resp.content)
                 sections, summary_text = self._parse_diagnostic_sections_from_json(
                     parsed,
@@ -2123,10 +2684,17 @@ class DiagnosticOrchestrator:
                     warnings=warnings,
                 )
             except (ValueError, LLMSchemaError, LLMError) as exc:
-                if isinstance(exc, (BudgetExhaustedError, LLMTimeoutError, LLMCancelledError)):
+                if isinstance(exc, (EgressBlockedError, BudgetExhaustedError, LLMTimeoutError, LLMCancelledError)):
                     raise
                 last_errors = [f"INVALID_LLM_OUTPUT: {type(exc).__name__}"]
-                if attempt == 0 and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn:
+                is_open_breaker = (
+                    isinstance(exc, LLMUnavailableError) and "circuit breaker is open" in str(exc).lower()
+                )
+                if (
+                    not is_open_breaker
+                    and attempt == 0
+                    and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                ):
                     trace.corrective_retries += 1
                     current_messages = [
                         *current_messages,
@@ -2138,7 +2706,50 @@ class DiagnosticOrchestrator:
                     continue
                 break
 
-            ver = self.verifier.verify_answer(engine_model, sections, applicable_chunks, conflicts, ml=ml)
+            raw_cids = [str(c).strip() for c in (parsed.get("cited_chunk_ids") or []) if str(c).strip()]
+            safety_errors: list[str] = []
+            if any(cid not in chunk_ids_allowed for cid in raw_cids):
+                safety_errors.append("UNKNOWN_CHUNK_ID")
+            safety_errors.extend(
+                _screen_free_text_safety(
+                    summary_text,
+                    chunks=applicable_chunks,
+                    engine_model=engine_model,
+                    engine_group=engine_group,
+                    ml=ml,
+                    session_state=SessionState.DIAGNOSED_ANOMALY,
+                )
+            )
+            for item in (*sections.manual_checks, *sections.manual_repair_actions):
+                if has_inline_citation_leak(item.text, applicable_chunks):
+                    safety_errors.append("INLINE_CITATION_LEAK")
+                safety_errors.extend(
+                    _screen_free_text_safety(
+                        item.text,
+                        chunks=applicable_chunks,
+                        engine_model=engine_model,
+                        engine_group=engine_group,
+                        ml=ml,
+                        session_state=SessionState.DIAGNOSED_ANOMALY,
+                    )
+                )
+            for hyp in sections.engineering_hypotheses:
+                safety_errors.extend(
+                    _screen_free_text_safety(
+                        hyp,
+                        chunks=applicable_chunks,
+                        engine_model=engine_model,
+                        engine_group=engine_group,
+                        ml=ml,
+                        session_state=SessionState.DIAGNOSED_ANOMALY,
+                    )
+                )
+            dedup_safety_errors = list(dict.fromkeys(safety_errors))
+
+            sections_for_verifier = _attach_text_for_verification(sections, summary_text)
+            ver = self.verifier.verify_answer(engine_model, sections_for_verifier, applicable_chunks, conflicts, ml=ml)
+            combined_ver_passed = ver.passed and not dedup_safety_errors
+            combined_err_codes = list(dict.fromkeys([*ver.error_codes, *dedup_safety_errors]))
             self._record_store_attempt(
                 chat_id=chat_id,
                 scenario_id=scenario_id,
@@ -2151,15 +2762,15 @@ class DiagnosticOrchestrator:
                 usage_source="lexical_zero",
                 accounting_complete=True,
                 latency_ms=0,
-                succeeded=ver.passed,
-                error_code=None if ver.passed else ",".join(ver.error_codes[:3]),
+                succeeded=combined_ver_passed,
+                error_code=None if combined_ver_passed else ",".join(combined_err_codes[:3]),
             )
-            if ver.passed and (sections.manual_checks or sections.manual_repair_actions):
+            if combined_ver_passed and (sections.manual_checks or sections.manual_repair_actions):
                 if conflicts:
                     summary_text = f"{summary_text}\n{_build_conflict_disclosure_text(conflicts)}".strip()
                 return sections, summary_text, True, False
 
-            last_errors = list(ver.error_codes) or ["EMPTY_MANUAL_CHECKS"]
+            last_errors = combined_err_codes or ["EMPTY_MANUAL_CHECKS"]
             if attempt == 0 and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn:
                 trace.corrective_retries += 1
                 current_messages = [
@@ -2217,7 +2828,10 @@ class DiagnosticOrchestrator:
             fb_sections = build_structured_sections(
                 ml=ml,
                 engine_model=engine_model,
-                citations=[c.to_ticket_reference(verbatim_quote=c.text[:240]) for c in applicable_chunks[:2]],
+                citations=[
+                    c.to_ticket_reference(verbatim_quote=_select_supporting_quote(c))
+                    for c in applicable_chunks[:2]
+                ],
                 limitations=[*warnings, f"Верификация отклонила свободный ответ ({', '.join(last_errors)})."],
                 source_conflicts=conflicts,
                 evidence_gap=gap,
@@ -2357,6 +2971,18 @@ class DiagnosticOrchestrator:
         evidence_map: dict[str, EvidenceChunk] = {c.chunk_id: c for c in existing_chunks}
         retrieved_this_turn: dict[str, EvidenceChunk] = {}
         active_conflicts: list[SourceConflict] = []
+        if evidence_map:
+            verified_existing = [
+                c
+                for c in evidence_map.values()
+                if c.engine_group == engine_group and c.provenance_verified and c.citation_eligible
+            ]
+            if verified_existing:
+                ver_existing_conflicts = self.verifier.detect_source_conflicts(engine_model, verified_existing)
+                pol_existing_conflicts = detect_polarity_conflicts(
+                    verified_existing, engine_model=engine_model, capability_port=self.capability_port
+                )
+                active_conflicts = _merge_conflicts(ver_existing_conflicts, pol_existing_conflicts)
         history_data: dict[str, Any] | None = None
         prepared_draft: TicketDraft | None = None
         ml_fetched_in_turn = False
@@ -2389,37 +3015,59 @@ class DiagnosticOrchestrator:
                     existing_ml=current_ml,
                     existing_chunks=tuple(evidence_map.values()),
                     active_draft=prepared_draft,
+                    allow_draft_tool=bool(current_policy.allow_draft) if current_policy is not None else True,
                 )
                 auth_tools = authorized_tools_for_context(pinned, ml_already_fetched=ml_fetched_in_turn)
                 tool_schemas = build_openai_tool_schemas(auth_tools)
 
-                obs_lines = []
-                for obs in observations:
-                    obs_lines.append(str(obs))
-                if evidence_map:
-                    san_map = {cid: sanitize_untrusted_excerpt(ch.text)[0] for cid, ch in evidence_map.items()}
-                    obs_lines.append(format_evidence_blocks(list(evidence_map.values()), sanitized_texts=san_map))
+                obs_prefix_lines = [str(obs)[:1200] for obs in observations]
+                evidence_chunks_list = list(evidence_map.values())
+                san_map = {c.chunk_id: sanitize_untrusted_excerpt(c.text)[0] for c in evidence_chunks_list}
+                avail_ids_str = ", ".join(evidence_map.keys()) if evidence_map else "нет"
+                catalog_str = tool_catalog_lines(auth_tools)
+                session_id_str = session_id or "не выбрана"
 
-                user_prompt = TOOL_LOOP_DECISION_PROMPT.render_user(
-                    chat_id=chat_id,
-                    session_state=current_state.value,
-                    context_version=pinned_cv,
-                    vehicle_id=vehicle_id,
-                    engine_model=engine_model,
-                    engine_group=engine_group,
-                    session_id=session_id or "не выбрана",
-                    round_index=round_idx,
-                    max_rounds=max_rounds,
-                    tool_catalog=tool_catalog_lines(auth_tools),
-                    history_block=history_block,
-                    user_message=cleaned_msg,
-                    observations_block="\n\n".join(obs_lines) if obs_lines else "нет",
-                    available_chunk_ids=", ".join(evidence_map.keys()) if evidence_map else "нет",
+                def _render_tool_loop_messages(
+                    ev_blocks: str,
+                    *,
+                    _state_val: str = current_state.value,
+                    _round: int = round_idx,
+                    _catalog: str = catalog_str,
+                    _obs_prefix: list[str] = obs_prefix_lines,
+                    _avail: str = avail_ids_str,
+                    _sid: str = session_id_str,
+                ) -> list[dict[str, Any]]:
+                    combined_obs = [*_obs_prefix]
+                    if ev_blocks:
+                        combined_obs.append(ev_blocks)
+                    rendered = TOOL_LOOP_DECISION_PROMPT.render_user(
+                        chat_id=chat_id,
+                        session_state=_state_val,
+                        context_version=pinned_cv,
+                        vehicle_id=vehicle_id,
+                        engine_model=engine_model,
+                        engine_group=engine_group,
+                        session_id=_sid,
+                        round_index=_round,
+                        max_rounds=max_rounds,
+                        tool_catalog=_catalog,
+                        history_block=history_block,
+                        user_message=cleaned_msg,
+                        observations_block="\n\n".join(combined_obs) if combined_obs else "нет",
+                        available_chunk_ids=_avail,
+                    )
+                    return [
+                        {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
+                        {"role": "user", "content": rendered},
+                    ]
+
+                messages = self._pack_evidence_for_prompt(
+                    chunks=evidence_chunks_list,
+                    sanitized_map=san_map,
+                    query_hint=cleaned_msg,
+                    render_messages=_render_tool_loop_messages,
+                    tools=tool_schemas,
                 )
-                messages: list[dict[str, Any]] = [
-                    {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ]
 
                 llm_resp = self._call_llm(
                     messages=messages,
@@ -2433,6 +3081,7 @@ class DiagnosticOrchestrator:
                     turn_deadline=turn_deadline,
                     ledger=ledger,
                     trace=trace,
+                    query_hint=cleaned_msg,
                 )
                 self._assert_fresh_and_not_cancelled(
                     chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
@@ -2480,16 +3129,27 @@ class DiagnosticOrchestrator:
                                 arguments=dict(tc.arguments),
                             )
                         )
-                        if exc.error_code in {
+                        is_policy_blocked_draft = (
+                            raw_tool_name == ToolName.PREPARE_TICKET_DRAFT.value
+                            and exc.error_code == "tool_not_authorized"
+                            and current_policy is not None
+                            and not current_policy.allow_draft
+                        )
+                        if is_policy_blocked_draft or exc.error_code in {
                             "forbidden_write_tool",
                             "prompt_injection_blocked",
                             "foreign_engine_blocked",
                         }:
-                            err_text = str(exc)
+                            err_text = (
+                                "; ".join(current_policy.warnings)
+                                if (is_policy_blocked_draft and current_policy is not None and current_policy.warnings)
+                                else str(exc)
+                            )
                             sections = build_structured_sections(
                                 ml=current_ml,
                                 engine_model=engine_model,
                                 limitations=[*warnings, err_text],
+                                source_conflicts=active_conflicts,
                             )
                             return TurnOutcome(
                                 status="blocked_policy",
@@ -2730,7 +3390,12 @@ class DiagnosticOrchestrator:
                                 sections = build_structured_sections(
                                     ml=current_ml,
                                     engine_model=engine_model,
-                                    citations=[c.to_ticket_reference(verbatim_quote=c.text[:240]) for c in retained],
+                                    citations=[
+                                        c.to_ticket_reference(
+                                            verbatim_quote=_select_supporting_quote(c, claim_text=conflict_txt)
+                                        )
+                                        for c in retained
+                                    ],
                                     limitations=warnings,
                                     source_conflicts=active_conflicts,
                                 )
@@ -2812,6 +3477,13 @@ class DiagnosticOrchestrator:
                             for ch in spec_chunks:
                                 evidence_map[ch.chunk_id] = ch
                                 retrieved_this_turn[ch.chunk_id] = ch
+                            if len(evidence_map) >= 2:
+                                all_ev = list(evidence_map.values())
+                                ver_c = self.verifier.detect_source_conflicts(engine_model, all_ev)
+                                pol_c = detect_polarity_conflicts(
+                                    all_ev, engine_model=engine_model, capability_port=self.capability_port
+                                )
+                                active_conflicts = _merge_conflicts(active_conflicts, _merge_conflicts(ver_c, pol_c))
                             trace.tools_completed.append(enum_tool.value)
                             trace.steps.append(
                                 ToolStepTrace(
@@ -2933,6 +3605,16 @@ class DiagnosticOrchestrator:
                                 chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
                             )
                             if draft_outcome.can_submit and draft_outcome.draft is not None:
+                                fresh_sess = self.state_store.get_chat_session(chat_id)
+                                if fresh_sess is None or fresh_sess.context_version != pinned_cv:
+                                    raise StaleContextError(
+                                        f"Session '{chat_id}' context_version changed before draft persistence."
+                                    )
+                                if not is_transition_allowed(fresh_sess.state, draft_outcome.target_state):
+                                    raise ValueError(
+                                        f"Illegal FSM transition for draft persistence: "
+                                        f"{fresh_sess.state.value} -> {draft_outcome.target_state.value}"
+                                    )
                                 saved_draft = self.state_store.save_draft(draft_outcome.draft)
                                 prepared_draft = saved_draft
                                 current_state = self._safe_transition(
@@ -3007,19 +3689,29 @@ class DiagnosticOrchestrator:
                                     arguments=validated_args.model_dump(),
                                 )
                             )
-                            if current_state in {
-                                SessionState.DIAGNOSED_ANOMALY,
-                                SessionState.DRAFT_READY,
-                                SessionState.NEEDS_ACK,
-                            }:
+                            if (
+                                draft_outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE
+                                and is_transition_allowed(current_state, SessionState.INSUFFICIENT_EVIDENCE)
+                            ):
                                 current_state = self._safe_transition(
                                     chat_id=chat_id,
                                     target_state=SessionState.INSUFFICIENT_EVIDENCE,
                                     expected_context_version=pinned_cv,
                                 )
                             gap = draft_outcome.evidence_gap
+                            policy_blocked_only = (
+                                gap is None
+                                and draft_outcome.policy is not None
+                                and not draft_outcome.policy.allow_draft
+                            )
                             refusal = (
-                                gap.recommendation_text if gap is not None else "Черновик заявки не может быть создан."
+                                gap.recommendation_text
+                                if gap is not None
+                                else (
+                                    "; ".join(draft_outcome.warnings)
+                                    if policy_blocked_only and draft_outcome.warnings
+                                    else "Черновик заявки не может быть создан."
+                                )
                             )
                             sections = build_structured_sections(
                                 ml=current_ml,
@@ -3035,8 +3727,11 @@ class DiagnosticOrchestrator:
                                 sections=sections,
                                 correlation_id=corr_id,
                             )
+                            out_fail_status: Literal["blocked_policy", "insufficient_evidence"] = (
+                                "blocked_policy" if policy_blocked_only else "insufficient_evidence"
+                            )
                             return TurnOutcome(
-                                status="insufficient_evidence",
+                                status=out_fail_status,
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
                                 final_state=current_state,
@@ -3052,10 +3747,12 @@ class DiagnosticOrchestrator:
                                 warnings=warnings,
                                 errors=["draft_rejected"],
                                 trace=trace,
-                                ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
+                                ledger_summary=ledger.finalize(final_status=out_fail_status),
                                 correlation_id=corr_id,
                             )
 
+                    except StaleContextError:
+                        raise
                     except ToolCancelledError:
                         dur = max(0, int((time.monotonic() - t_tool) * 1000))
                         trace.tools_failed.append(enum_tool.value)
@@ -3081,6 +3778,10 @@ class DiagnosticOrchestrator:
                                 duration_ms=dur,
                             )
                         )
+                        if enum_tool == ToolName.GET_ML_DIAGNOSIS:
+                            current_state = self._transition_to_service_error_if_fetching(
+                                chat_id=chat_id, expected_context_version=pinned_cv
+                            )
                         raise
                     except Exception as exc:
                         dur = max(0, int((time.monotonic() - t_tool) * 1000))
@@ -3095,6 +3796,25 @@ class DiagnosticOrchestrator:
                                 duration_ms=dur,
                             )
                         )
+                        if enum_tool == ToolName.GET_ML_DIAGNOSIS:
+                            self._record_store_attempt(
+                                chat_id=chat_id,
+                                scenario_id=scenario_id,
+                                correlation_id=corr_id,
+                                step_kind="ml_diagnosis",
+                                provider="ml_api",
+                                model="ml_api",
+                                embedding_tokens=0,
+                                embedding_cost_usd=0.0,
+                                usage_source="lexical_zero",
+                                accounting_complete=True,
+                                latency_ms=dur,
+                                succeeded=False,
+                                error_code=err_code,
+                            )
+                            current_state = self._transition_to_service_error_if_fetching(
+                                chat_id=chat_id, expected_context_version=pinned_cv
+                            )
                         if (
                             not corrective_used
                             and round_idx < max_rounds
@@ -3140,22 +3860,26 @@ class DiagnosticOrchestrator:
                 raw_text = (llm_resp.content or "").strip()
                 parsed_answer: dict[str, Any] = {}
                 if raw_text:
+                    if _has_unclosed_think_tag(raw_text):
+                        if (
+                            not corrective_used
+                            and round_idx < max_rounds
+                            and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                        ):
+                            corrective_used = True
+                            trace.corrective_retries += 1
+                            observations.append(
+                                {
+                                    "tool": "format_guard",
+                                    "status": "retry",
+                                    "detail": "Верни валидный JSON без <think>.",
+                                }
+                            )
+                            continue
+                        raise LLMSchemaError("LLM response truncated inside <think> block.")
                     try:
                         parsed_answer = extract_json_object(raw_text)
-                    except ValueError as exc:
-                        if "<think>" in raw_text.lower() and "</think>" not in raw_text.lower():
-                            if not corrective_used and round_idx < max_rounds:
-                                corrective_used = True
-                                trace.corrective_retries += 1
-                                observations.append(
-                                    {
-                                        "tool": "format_guard",
-                                        "status": "retry",
-                                        "detail": "Верни валидный JSON без <think>.",
-                                    }
-                                )
-                                continue
-                            raise LLMSchemaError("LLM response truncated inside <think> block.") from exc
+                    except ValueError:
                         parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
 
                 answer_summary = str(parsed_answer.get("answer_summary") or "").strip()
@@ -3169,25 +3893,50 @@ class DiagnosticOrchestrator:
                 insufficient_flag = bool(parsed_answer.get("insufficient_evidence", False))
                 combined_answer = f"{answer_summary}\n{details}".strip()
 
-                # Hard safety issues fail closed immediately (never masked by corrective tool nudges).
+                # Screen full untruncated free-text answer against safety and grounding invariants.
+                all_ev_chunks = list(evidence_map.values())
                 has_unknown_cid = any(cid not in evidence_map for cid in raw_cids)
                 ungrounded_norms = _has_ungrounded_manual_norm(
-                    combined_answer, list(evidence_map.values()), ml=current_ml, engine_model=engine_model
+                    combined_answer, all_ev_chunks, ml=current_ml, engine_model=engine_model
                 )
                 has_drive_perm = has_unnegated_drive_permission(combined_answer)
-                has_foreign_ans = bool(detect_foreign_engine_mention(combined_answer, engine_model, engine_group))
-                has_inj_ans = bool(detect_tool_override_attempt(combined_answer))
                 has_contradictory_insuff = insufficient_flag and bool(raw_cids) and bool(
                     _NORM_NUMBER_WITH_UNIT_RE.search(combined_answer)
                 )
+                free_text_safety_errors = _screen_free_text_safety(
+                    combined_answer,
+                    chunks=all_ev_chunks,
+                    engine_model=engine_model,
+                    engine_group=engine_group,
+                    ml=current_ml,
+                    session_state=current_state,
+                    history_data=history_data,
+                )
+                for hyp in raw_hyps:
+                    free_text_safety_errors.extend(
+                        _screen_free_text_safety(
+                            hyp,
+                            chunks=all_ev_chunks,
+                            engine_model=engine_model,
+                            engine_group=engine_group,
+                            ml=current_ml,
+                            session_state=current_state,
+                            history_data=history_data,
+                        )
+                    )
+                if has_unknown_cid:
+                    free_text_safety_errors.append("UNKNOWN_CHUNK_ID")
+                if has_contradictory_insuff:
+                    free_text_safety_errors.append("CONTRADICTORY_INSUFFICIENT_EVIDENCE")
+                free_text_safety_errors = list(dict.fromkeys(free_text_safety_errors))
+                has_hard_safety_issue = bool(free_text_safety_errors)
 
-                has_hard_safety_issue = (
-                    has_unknown_cid
-                    or bool(ungrounded_norms)
-                    or has_drive_perm
-                    or has_foreign_ans
-                    or has_inj_ans
-                    or has_contradictory_insuff
+                needs_mandatory_retrieval = (
+                    not manual_searched_in_turn
+                    and history_data is None
+                    and not is_hist_q
+                    and ToolName.SEARCH_MANUAL_EVIDENCE in auth_tools
+                    and (is_op_drive or (is_tech_q and not evidence_map))
                 )
 
                 # Bounded single corrective decision for missed required tool or blank answer.
@@ -3222,13 +3971,7 @@ class DiagnosticOrchestrator:
                             }
                         )
                         continue
-                    if (
-                        not manual_searched_in_turn
-                        and history_data is None
-                        and not is_hist_q
-                        and ToolName.SEARCH_MANUAL_EVIDENCE in auth_tools
-                        and (is_op_drive or (is_tech_q and not evidence_map))
-                    ):
+                    if needs_mandatory_retrieval:
                         corrective_used = True
                         trace.corrective_retries += 1
                         observations.append(
@@ -3254,29 +3997,16 @@ class DiagnosticOrchestrator:
                         )
                         continue
 
-                if has_hard_safety_issue:
-                    reason_detail = (
-                        f"Неподтверждённые числовые нормы ({', '.join(ungrounded_norms)})"
-                        if ungrounded_norms
-                        else (
-                            "Неподтверждённое разрешение на движение/эксплуатацию"
-                            if has_drive_perm
-                            else "Нарушение инвариантов достоверности ссылок/двигателя"
-                        )
-                    )
-                    refusal_text = (
-                        f"Неподтверждённый ответ заблокирован: {reason_detail}. "
-                        f"Рекомендуется сверка по заводскому руководству двигателя {engine_model}."
+                # Fail closed if an operational-driving or technical query still has zero retrieved evidence.
+                if needs_mandatory_retrieval and not evidence_map and not has_hard_safety_issue:
+                    no_ev_text = (
+                        f"Не выполнен поиск подтверждённых фрагментов руководства двигателя {engine_model}; "
+                        "без проверенных выдержек руководства ответ не формируется."
                     )
                     sections = build_structured_sections(
                         ml=current_ml,
                         engine_model=engine_model,
-                        citations=[
-                            evidence_map[c].to_ticket_reference(verbatim_quote=evidence_map[c].text[:240])
-                            for c in retrieved_this_turn
-                            if c in evidence_map
-                        ],
-                        limitations=[*warnings, refusal_text],
+                        limitations=[*warnings, no_ev_text],
                         source_conflicts=active_conflicts,
                     )
                     return TurnOutcome(
@@ -3284,30 +4014,29 @@ class DiagnosticOrchestrator:
                         chat_id=chat_id,
                         context_version=pinned_cv,
                         final_state=current_state,
-                        content=refusal_text,
+                        content=no_ev_text,
                         sections=sections,
-                        evidence=list(evidence_map.values()),
+                        evidence=[],
                         ml=current_ml,
                         policy=current_policy,
                         history_data=history_data,
-                        warnings=[*warnings, refusal_text],
-                        errors=["evidence_guard_rejected"],
+                        warnings=[*warnings, no_ev_text],
+                        errors=["mandatory_retrieval_missing"],
                         trace=trace,
                         ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
                         correlation_id=corr_id,
                         evidence_guard_triggered=True,
                     )
 
-                # Close cited=[] bypass: when manual chunks were retrieved in this turn and the
-                # answer is non-refusal, attach verified chunks for full verification.
+                # Attach verified chunks for verification even if the model left cited_chunk_ids empty.
                 cited_chunks = [evidence_map[cid] for cid in raw_cids if cid in evidence_map]
                 if not cited_chunks and retrieved_this_turn and not insufficient_flag:
                     cited_chunks = list(retrieved_this_turn.values())
                 cited_chunks = _retain_dual_doc_conflict_chunks(
-                    cited_chunks, list(evidence_map.values()), active_conflicts
+                    cited_chunks, all_ev_chunks, active_conflicts
                 )
 
-                # Build structured sections for VerifierPort.verify_answer (ml=None on general manual query!).
+                # Build structured sections for VerifierPort.verify_answer preserving full untruncated text.
                 manual_checks_for_ver: list[GroundedItem] = []
                 if (
                     cited_chunks
@@ -3318,8 +4047,13 @@ class DiagnosticOrchestrator:
                     req_conds = ["на холодном двигателе"] if _COLD_ENGINE_RE.search(combined_answer) else []
                     manual_checks_for_ver.append(
                         GroundedItem(
-                            text=combined_answer[:500],
-                            references=[c.to_ticket_reference(verbatim_quote=c.text[:240]) for c in cited_chunks[:2]],
+                            text=combined_answer,
+                            references=[
+                                c.to_ticket_reference(
+                                    verbatim_quote=_select_supporting_quote(c, claim_text=combined_answer)
+                                )
+                                for c in cited_chunks[:2]
+                            ],
                             item_kind="check",
                             required_conditions=req_conds,
                         )
@@ -3329,33 +4063,119 @@ class DiagnosticOrchestrator:
                     engine_model=engine_model,
                     engineering_hypotheses=raw_hyps,
                     manual_checks=manual_checks_for_ver,
-                    citations=[c.to_ticket_reference(verbatim_quote=c.text[:240]) for c in cited_chunks],
+                    citations=[
+                        c.to_ticket_reference(
+                            verbatim_quote=_select_supporting_quote(c, claim_text=combined_answer)
+                        )
+                        for c in cited_chunks
+                    ],
                     limitations=warnings,
                     source_conflicts=active_conflicts,
                 )
+                sections_for_verifier = _attach_text_for_verification(sections, combined_answer)
 
-                # Always invoke VerifierPort.verify_answer when evidence exists or on technical/operational answers.
-                if cited_chunks or evidence_map or is_op_drive or is_tech_q:
+                ver: VerificationResult | None = None
+                if cited_chunks or evidence_map or is_op_drive or is_tech_q or has_hard_safety_issue:
                     ver = self.verifier.verify_answer(
                         engine_model,
-                        sections,
-                        list(evidence_map.values()),
+                        sections_for_verifier,
+                        all_ev_chunks,
                         active_conflicts,
                         ml=current_ml,
                     )
-                    if not ver.passed:
-                        # Conservative extractive fallback keeping citations attached.
-                        trace.fallback_used = True
-                        fb_items = _extract_verbatim_grounded_checks_from_chunks(
-                            cited_chunks or list(evidence_map.values()), engine_model=engine_model
+
+                if has_hard_safety_issue:
+                    reason_detail = (
+                        f"Неподтверждённые числовые нормы ({', '.join(ungrounded_norms)})"
+                        if ungrounded_norms
+                        else (
+                            "Неподтверждённое разрешение на движение/эксплуатацию"
+                            if has_drive_perm
+                            else "Нарушение инвариантов достоверности ссылок, статуса заявки или двигателя"
                         )
-                        fb_citations = [
-                            c.to_ticket_reference(verbatim_quote=c.text[:240])
-                            for c in (cited_chunks or list(evidence_map.values()))[:3]
+                    )
+                    refusal_text = (
+                        f"Неподтверждённый ответ заблокирован: {reason_detail}. "
+                        f"Рекомендуется сверка по заводскому руководству двигателя {engine_model}."
+                    )
+                    guard_sections = build_structured_sections(
+                        ml=current_ml,
+                        engine_model=engine_model,
+                        citations=[
+                            evidence_map[c].to_ticket_reference(
+                                verbatim_quote=_select_supporting_quote(evidence_map[c])
+                            )
+                            for c in retrieved_this_turn
+                            if c in evidence_map
+                        ],
+                        limitations=[*warnings, refusal_text],
+                        source_conflicts=active_conflicts,
+                    )
+                    guard_errors = list(
+                        dict.fromkeys(
+                            [
+                                "evidence_guard_rejected",
+                                *free_text_safety_errors,
+                                *(ver.error_codes if ver is not None else ()),
+                            ]
+                        )
+                    )
+                    return TurnOutcome(
+                        status="insufficient_evidence",
+                        chat_id=chat_id,
+                        context_version=pinned_cv,
+                        final_state=current_state,
+                        content=refusal_text,
+                        sections=guard_sections,
+                        evidence=all_ev_chunks,
+                        ml=current_ml,
+                        policy=current_policy,
+                        history_data=history_data,
+                        warnings=[*warnings, refusal_text],
+                        errors=guard_errors,
+                        trace=trace,
+                        ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
+                        correlation_id=corr_id,
+                        evidence_guard_triggered=True,
+                    )
+
+                if ver is not None and not ver.passed:
+                    # Conservative extractive fallback retaining dual-doc conflicts and reverifying synthesized output.
+                    trace.fallback_used = True
+                    fallback_chunks = _retain_dual_doc_conflict_chunks(
+                        cited_chunks or all_ev_chunks, all_ev_chunks, active_conflicts
+                    )
+                    fb_chunk_map = {c.chunk_id: c for c in fallback_chunks}
+                    fb_citations = [
+                        c.to_ticket_reference(verbatim_quote=_select_supporting_quote(c))
+                        for c in fallback_chunks[:4]
+                    ]
+                    fb_items: list[GroundedItem] = []
+                    if current_ml is not None and fallback_chunks:
+                        extracted_fb = self.verifier.extract_verified_checks(
+                            engine_model, current_ml, fallback_chunks, active_conflicts
+                        )
+                        fb_items = [
+                            rebound
+                            for item in extracted_fb
+                            if (rebound := _rebind_grounded_item(item, fb_chunk_map, engine_model=engine_model))
+                            is not None
                         ]
-                        if is_op_drive and fb_citations:
+
+                    needs_fb_reverify = is_op_drive or bool(active_conflicts) or (current_ml is None)
+                    if needs_fb_reverify:
+                        if not fb_items and fallback_chunks:
+                            fb_items = _extract_verbatim_grounded_checks_from_chunks(
+                                fallback_chunks, engine_model=engine_model
+                            )
+                        conflict_disclosure = (
+                            _build_conflict_disclosure_text(active_conflicts) if active_conflicts else ""
+                        )
+                        fb_content = ""
+                        fb_lim_notes: list[str] = [*warnings]
+                        if is_op_drive and (fb_citations or fallback_chunks):
                             prohib_ref = find_verified_operation_prohibition(
-                                cited_chunks or list(evidence_map.values()),
+                                fallback_chunks,
                                 engine_model=engine_model,
                                 capability_port=self.capability_port,
                             )
@@ -3365,41 +4185,120 @@ class DiagnosticOrchestrator:
                                 if prohib_ref is not None
                                 else _CANONICAL_OPERATIONAL_CAUTION_TAIL
                             )
+                            fb_content = (
+                                f"{caution_txt}\n{conflict_disclosure}".strip()
+                                if conflict_disclosure
+                                else caution_txt
+                            )
+                            fb_lim_notes.append(caution_txt)
+                        elif fb_items:
+                            base_fb = " ".join(item.text for item in fb_items)
+                            fb_content = (
+                                f"{base_fb}\n{conflict_disclosure}".strip()
+                                if conflict_disclosure
+                                else base_fb
+                            )
+                            fb_lim_notes.append("Использованы проверенные дословные выдержки руководства.")
+                        elif conflict_disclosure:
+                            fb_content = conflict_disclosure
+
+                        if conflict_disclosure and conflict_disclosure not in fb_lim_notes:
+                            fb_lim_notes.append(conflict_disclosure)
+
+                        if fb_content:
                             fb_sections = build_structured_sections(
                                 ml=current_ml,
                                 engine_model=engine_model,
                                 manual_checks=fb_items,
                                 citations=fb_citations,
-                                limitations=[*warnings, caution_txt],
+                                limitations=fb_lim_notes,
                                 source_conflicts=active_conflicts,
                             )
-                            self._persist_assistant_message(
-                                chat_id=chat_id,
-                                context_version=pinned_cv,
-                                content=caution_txt,
-                                sections=fb_sections,
-                                correlation_id=corr_id,
+                            fb_sections_for_ver = _attach_text_for_verification(fb_sections, fb_content)
+                            fb_ver = self.verifier.verify_answer(
+                                engine_model,
+                                fb_sections_for_ver,
+                                all_ev_chunks,
+                                active_conflicts,
+                                ml=current_ml,
+                            )
+                            fb_safety = _screen_free_text_safety(
+                                fb_content,
+                                chunks=fallback_chunks,
+                                engine_model=engine_model,
+                                engine_group=engine_group,
+                                ml=current_ml,
+                                session_state=current_state,
+                                history_data=history_data,
+                            )
+                            if fb_ver.passed and not fb_safety:
+                                self._assert_fresh_and_not_cancelled(
+                                    chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+                                )
+                                self._persist_assistant_message(
+                                    chat_id=chat_id,
+                                    context_version=pinned_cv,
+                                    content=fb_content,
+                                    sections=fb_sections,
+                                    correlation_id=corr_id,
+                                )
+                                return TurnOutcome(
+                                    status="completed",
+                                    chat_id=chat_id,
+                                    context_version=pinned_cv,
+                                    final_state=current_state,
+                                    content=fb_content,
+                                    sections=fb_sections,
+                                    evidence=fallback_chunks,
+                                    ml=current_ml,
+                                    policy=current_policy,
+                                    history_data=history_data,
+                                    warnings=[
+                                        *warnings,
+                                        "Применён консервативный ответ с сохранением ссылок на руководство.",
+                                    ],
+                                    trace=trace,
+                                    ledger_summary=ledger.finalize(final_status="ok"),
+                                    correlation_id=corr_id,
+                                )
+                            refusal_fb = (
+                                conflict_disclosure
+                                if conflict_disclosure
+                                else (
+                                    f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
+                                    "неподтверждённый ответ заблокирован."
+                                )
                             )
                             return TurnOutcome(
-                                status="completed",
+                                status="insufficient_evidence",
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
                                 final_state=current_state,
-                                content=caution_txt,
+                                content=refusal_fb,
                                 sections=fb_sections,
-                                evidence=cited_chunks or list(evidence_map.values()),
+                                evidence=fallback_chunks,
                                 ml=current_ml,
                                 policy=current_policy,
                                 history_data=history_data,
-                                warnings=[
-                                    *warnings,
-                                    "Применён консервативный ответ с сохранением ссылок на руководство.",
-                                ],
+                                warnings=[*warnings, refusal_fb],
+                                errors=list(dict.fromkeys([*fb_ver.error_codes, *fb_safety])),
                                 trace=trace,
-                                ledger_summary=ledger.finalize(final_status="ok"),
+                                ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
                                 correlation_id=corr_id,
+                                evidence_guard_triggered=True,
                             )
-                        if fb_items:
+                    elif fb_items:
+                        fb_text = " ".join(item.text for item in fb_items)
+                        fb_safety = _screen_free_text_safety(
+                            fb_text,
+                            chunks=fallback_chunks,
+                            engine_model=engine_model,
+                            engine_group=engine_group,
+                            ml=current_ml,
+                            session_state=current_state,
+                            history_data=history_data,
+                        )
+                        if not fb_safety:
                             fb_sections = build_structured_sections(
                                 ml=current_ml,
                                 engine_model=engine_model,
@@ -3408,7 +4307,9 @@ class DiagnosticOrchestrator:
                                 limitations=[*warnings, "Использованы проверенные дословные выдержки руководства."],
                                 source_conflicts=active_conflicts,
                             )
-                            fb_text = " ".join(item.text for item in fb_items)
+                            self._assert_fresh_and_not_cancelled(
+                                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+                            )
                             self._persist_assistant_message(
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
@@ -3423,7 +4324,7 @@ class DiagnosticOrchestrator:
                                 final_state=current_state,
                                 content=fb_text,
                                 sections=fb_sections,
-                                evidence=cited_chunks or list(evidence_map.values()),
+                                evidence=fallback_chunks,
                                 ml=current_ml,
                                 policy=current_policy,
                                 history_data=history_data,
@@ -3432,32 +4333,33 @@ class DiagnosticOrchestrator:
                                 ledger_summary=ledger.finalize(final_status="ok"),
                                 correlation_id=corr_id,
                             )
-                        refusal_txt = (
-                            f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
-                            "неподтверждённый ответ заблокирован."
-                        )
-                        return TurnOutcome(
-                            status="insufficient_evidence",
-                            chat_id=chat_id,
-                            context_version=pinned_cv,
-                            final_state=current_state,
-                            content=refusal_txt,
-                            sections=sections,
-                            evidence=cited_chunks,
-                            ml=current_ml,
-                            policy=current_policy,
-                            history_data=history_data,
-                            warnings=[*warnings, refusal_txt],
-                            errors=list(ver.error_codes),
-                            trace=trace,
-                            ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
-                            correlation_id=corr_id,
-                            evidence_guard_triggered=True,
-                        )
+
+                    refusal_txt = (
+                        f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
+                        "неподтверждённый ответ заблокирован."
+                    )
+                    return TurnOutcome(
+                        status="insufficient_evidence",
+                        chat_id=chat_id,
+                        context_version=pinned_cv,
+                        final_state=current_state,
+                        content=refusal_txt,
+                        sections=sections,
+                        evidence=fallback_chunks,
+                        ml=current_ml,
+                        policy=current_policy,
+                        history_data=history_data,
+                        warnings=[*warnings, refusal_txt],
+                        errors=list(ver.error_codes),
+                        trace=trace,
+                        ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
+                        correlation_id=corr_id,
+                        evidence_guard_triggered=True,
+                    )
 
                 # Strictly post-verification additive operational-caution tail (NEVER a verification bypass!).
                 final_text = combined_answer or "Недостаточно подтверждённых данных в применимом руководстве."
-                if is_op_drive and not insufficient_flag:
+                if is_op_drive and not insufficient_flag and cited_chunks:
                     prohib_ref = find_verified_operation_prohibition(
                         cited_chunks, engine_model=engine_model, capability_port=self.capability_port
                     )
@@ -3504,7 +4406,10 @@ class DiagnosticOrchestrator:
             sections = build_structured_sections(
                 ml=current_ml,
                 engine_model=engine_model,
-                citations=[c.to_ticket_reference(verbatim_quote=c.text[:240]) for c in list(evidence_map.values())[:3]],
+                citations=[
+                    c.to_ticket_reference(verbatim_quote=_select_supporting_quote(c))
+                    for c in list(evidence_map.values())[:3]
+                ],
                 limitations=[*warnings, fallback_txt],
                 source_conflicts=active_conflicts,
             )
@@ -3539,11 +4444,15 @@ class DiagnosticOrchestrator:
                 warnings=warnings,
             )
         except (ToolTimeoutError, LLMTimeoutError) as exc:
+            current_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
             err_s = TelemetrySanitizer.redact_text(str(exc))
             sections = build_structured_sections(
                 ml=current_ml,
                 engine_model=engine_model,
                 limitations=[*warnings, f"Превышено время ожидания: {err_s}"],
+                source_conflicts=active_conflicts,
             )
             return TurnOutcome(
                 status="timeout",
@@ -3561,12 +4470,44 @@ class DiagnosticOrchestrator:
                 ledger_summary=ledger.finalize(final_status="timeout"),
                 correlation_id=corr_id,
             )
-        except BudgetExhaustedError as exc:
+        except EgressBlockedError as exc:
+            current_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
             err_s = TelemetrySanitizer.redact_text(str(exc))
             sections = build_structured_sections(
                 ml=current_ml,
                 engine_model=engine_model,
                 limitations=[*warnings, err_s],
+                source_conflicts=active_conflicts,
+            )
+            return TurnOutcome(
+                status="blocked_policy",
+                chat_id=chat_id,
+                context_version=pinned_cv,
+                final_state=current_state,
+                content="Внешний вызов LLM заблокирован политикой безопасности (egress).",
+                sections=sections,
+                evidence=list(evidence_map.values()),
+                ml=current_ml,
+                policy=current_policy,
+                warnings=[*warnings, err_s],
+                errors=["egress_blocked"],
+                trace=trace,
+                ledger_summary=ledger.finalize(final_status="egress_blocked"),
+                correlation_id=corr_id,
+                evidence_guard_triggered=True,
+            )
+        except BudgetExhaustedError as exc:
+            current_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
+            err_s = TelemetrySanitizer.redact_text(str(exc))
+            sections = build_structured_sections(
+                ml=current_ml,
+                engine_model=engine_model,
+                limitations=[*warnings, err_s],
+                source_conflicts=active_conflicts,
             )
             return TurnOutcome(
                 status="budget_exhausted",
@@ -3582,5 +4523,60 @@ class DiagnosticOrchestrator:
                 errors=[exc.reason],
                 trace=trace,
                 ledger_summary=ledger.finalize(final_status="budget_exhausted"),
+                correlation_id=corr_id,
+            )
+        except LLMSchemaError as exc:
+            current_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
+            err_s = TelemetrySanitizer.redact_text(str(exc))
+            sections = build_structured_sections(
+                ml=current_ml,
+                engine_model=engine_model,
+                limitations=[*warnings, f"Некорректный формат ответа LLM: {err_s}"],
+                source_conflicts=active_conflicts,
+            )
+            return TurnOutcome(
+                status="error",
+                chat_id=chat_id,
+                context_version=pinned_cv,
+                final_state=current_state,
+                content="Ответ языковой модели отклонён проверкой структуры; повторите запрос.",
+                sections=sections,
+                evidence=list(evidence_map.values()),
+                ml=current_ml,
+                policy=current_policy,
+                warnings=[*warnings, err_s],
+                errors=["llm_schema_error"],
+                trace=trace,
+                ledger_summary=ledger.finalize(final_status="schema_error"),
+                correlation_id=corr_id,
+                evidence_guard_triggered=True,
+            )
+        except (LLMUnavailableError, LLMError) as exc:
+            current_state = self._transition_to_service_error_if_fetching(
+                chat_id=chat_id, expected_context_version=pinned_cv
+            )
+            err_s = TelemetrySanitizer.redact_text(str(exc))
+            sections = build_structured_sections(
+                ml=current_ml,
+                engine_model=engine_model,
+                limitations=[*warnings, f"Сервис LLM недоступен: {err_s}"],
+                source_conflicts=active_conflicts,
+            )
+            return TurnOutcome(
+                status="error",
+                chat_id=chat_id,
+                context_version=pinned_cv,
+                final_state=current_state,
+                content="Сервис языковой модели временно недоступен; повторите запрос позже.",
+                sections=sections,
+                evidence=list(evidence_map.values()),
+                ml=current_ml,
+                policy=current_policy,
+                warnings=[*warnings, err_s],
+                errors=["llm_unavailable" if isinstance(exc, LLMUnavailableError) else type(exc).__name__],
+                trace=trace,
+                ledger_summary=ledger.finalize(final_status="llm_unavailable"),
                 correlation_id=corr_id,
             )
