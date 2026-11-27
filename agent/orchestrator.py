@@ -4779,7 +4779,7 @@ class DiagnosticOrchestrator:
                             fb_outcome = _try_contextual_followup_fallback("malformed_tool_selection_output")
                             if fb_outcome is not None:
                                 return fb_outcome
-                            parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
+                            parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
                         else:
                             parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
                     except ValueError:
@@ -4802,7 +4802,9 @@ class DiagnosticOrchestrator:
                             fb_outcome = _try_contextual_followup_fallback("malformed_tool_selection_output")
                             if fb_outcome is not None:
                                 return fb_outcome
-                        parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
+                            parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
+                        else:
+                            parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
 
                 answer_summary = str(parsed_answer.get("answer_summary") or "").strip()
                 details = str(parsed_answer.get("details") or "").strip()
