@@ -345,6 +345,21 @@ _EXPLICIT_HISTORY_QUERY_RE = re.compile(
     r"(?:истори\w*\s+(?:проверок|обслуживан|тс|машин)|прошл\w*\s+(?:проверк|заявк)|динамик\w*\s+anomaly)",
     re.IGNORECASE,
 )
+# Only an unambiguous, generic request for checks in the current diagnostic
+# context may reuse prior evidence. A keyword such as "source" or "manual"
+# alone must never turn an unrelated or differently scoped question into F02.
+_FOLLOWUP_ANOMALY_CONTEXT_RE = re.compile(
+    r"\s*(?:что\s+(?:конкретно\s+)?(?:(?:нужно|необходимо|следует|надо)\s+)?проверить"
+    r"|какие\s+(?:конкретно\s+)?проверки(?:\s+(?:нужны|необходимы|следует\s+выполнить|выполнить))?"
+    r"|(?:перечисли|покажи|укажи)(?:те)?\s+(?:конкретные\s+)?проверки)"
+    r"(?:\s+(?:по\s+(?:руководству|мануалу)"
+    r"|(?:для|по|при)\s+(?:этой|данной|текущей|выявленной|обнаруженной)\s+(?:аномалии|неисправности)"
+    r"|(?:для|по|при)\s+(?:этого|этому|этом|данного|данному|данном)\s+дефект(?:а|у|е)))*"
+    r"\s*[?!.]*(?:\s*(?:укажи|приведи|дай|покажи)(?:те)?\s+"
+    r"(?:источники?|ссылки?|страниц[уы](?:\s+руководства)?)[?!.]*)?\s*",
+    re.IGNORECASE,
+)
+_MALFORMED_STRUCTURED_PREFIX_RE = re.compile(r"^\s*(?:\{|\[|```|<tool_call\b|<function\b)", re.IGNORECASE)
 
 _COLD_ENGINE_RE = re.compile(r"\bна\s+холодн\w*\s+двигател\w*", re.IGNORECASE)
 _HOT_ENGINE_RE = re.compile(r"\bна\s+(?:прогрет\w*|горяч\w*)\s+двигател\w*", re.IGNORECASE)
@@ -3398,6 +3413,202 @@ class DiagnosticOrchestrator:
     # Model-Driven Tool-Selection Chat Loop
     # ------------------------------------------------------------------
 
+    def _build_verified_chat_extractive_fallback(
+        self,
+        *,
+        chat_id: str,
+        pinned_cv: int,
+        current_state: SessionState,
+        engine_model: str,
+        engine_group: str,
+        current_ml: MLDiagnosis | None,
+        current_policy: PolicyAssessment | None,
+        evidence_map: dict[str, EvidenceChunk],
+        active_conflicts: list[SourceConflict],
+        history_data: dict[str, Any] | None,
+        warnings: list[str],
+        trace: TurnTraceSummary,
+        ledger: ScenarioLedger,
+        corr_id: str,
+        scenario_id: str,
+        cancel: threading.Event,
+        reason_code: str,
+    ) -> TurnOutcome | None:
+        """Build a verified extractive fallback answer from confirmed session evidence.
+
+        Used strictly for contextual anomaly follow-up turns when tool_selection fails
+        after bounded corrective retries, without weakening verifier, applicability,
+        foreign-engine, or HITL invariants.
+        """
+        if current_ml is None or current_ml.status != "anomaly":
+            return None
+        if current_policy is not None and not current_policy.allow_llm:
+            return None
+
+        applicable_chunks = [
+            c
+            for c in evidence_map.values()
+            if c.engine_group == engine_group and c.provenance_verified and c.citation_eligible
+        ]
+        if not applicable_chunks:
+            return None
+
+        fallback_chunks = _retain_dual_doc_conflict_chunks(applicable_chunks, applicable_chunks, active_conflicts)
+        fb_chunk_map = {c.chunk_id: c for c in fallback_chunks}
+
+        extracted_fb = self.verifier.extract_verified_checks(
+            engine_model, current_ml, fallback_chunks, active_conflicts
+        )
+        fb_items = [
+            rebound
+            for item in extracted_fb
+            if (rebound := _rebind_grounded_item(item, fb_chunk_map, engine_model=engine_model)) is not None
+        ]
+        if not fb_items:
+            fb_items = _extract_verbatim_grounded_checks_from_chunks(fallback_chunks, engine_model=engine_model)
+
+        conflict_disclosure = _build_conflict_disclosure_text(active_conflicts) if active_conflicts else ""
+        if not fb_items:
+            return None
+
+        raw_citations: list[TicketReference] = [
+            *(r for item in fb_items for r in item.references),
+            *(c.source_a for c in active_conflicts),
+            *(c.source_b for c in active_conflicts),
+        ]
+        if not raw_citations:
+            raw_citations = [
+                c.to_ticket_reference(verbatim_quote=_select_supporting_quote(c)) for c in fallback_chunks[:4]
+            ]
+        seen_cits: set[tuple[str, str]] = set()
+        fb_citations: list[TicketReference] = []
+        for ref in raw_citations:
+            key = (ref.chunk_id, ref.verbatim_quote)
+            if key not in seen_cits:
+                seen_cits.add(key)
+                fb_citations.append(ref)
+
+        fb_lim_notes: list[str] = [
+            *warnings,
+            "Применён консервативный дословный отбор подтверждённых проверок по источникам текущей сессии.",
+        ]
+        if conflict_disclosure and conflict_disclosure not in fb_lim_notes:
+            fb_lim_notes.append(conflict_disclosure)
+
+        if fb_items:
+            steps_text = "; ".join(item.text for item in fb_items)
+            base_fb = f"Подтверждённые проверки по руководству для {engine_model}: {steps_text}"
+            fb_content = f"{base_fb}\n{conflict_disclosure}".strip() if conflict_disclosure else base_fb
+        else:
+            fb_content = conflict_disclosure
+
+        fb_sections = build_structured_sections(
+            ml=current_ml,
+            engine_model=engine_model,
+            manual_checks=fb_items,
+            citations=fb_citations,
+            limitations=fb_lim_notes,
+            source_conflicts=active_conflicts,
+        )
+        fb_sections_for_ver = _attach_text_for_verification(fb_sections, fb_content)
+        fb_ver = self.verifier.verify_answer(
+            engine_model,
+            fb_sections_for_ver,
+            applicable_chunks,
+            active_conflicts,
+            ml=current_ml,
+        )
+        fb_safety = _screen_free_text_safety(
+            fb_content,
+            chunks=fallback_chunks,
+            engine_model=engine_model,
+            engine_group=engine_group,
+            ml=current_ml,
+            session_state=current_state,
+            history_data=history_data,
+        )
+        for item in fb_items:
+            if has_inline_citation_leak(item.text, applicable_chunks):
+                fb_safety.append("INLINE_CITATION_LEAK")
+            fb_safety.extend(
+                _screen_free_text_safety(
+                    item.text,
+                    chunks=fallback_chunks,
+                    engine_model=engine_model,
+                    engine_group=engine_group,
+                    ml=current_ml,
+                    session_state=current_state,
+                    history_data=history_data,
+                )
+            )
+        fb_safety_dedup = list(dict.fromkeys(fb_safety))
+        fb_ok = fb_ver.passed and not fb_safety_dedup
+        fb_err_codes = list(dict.fromkeys([*fb_ver.error_codes, *fb_safety_dedup]))
+
+        trace.fallback_used = True
+        self._record_store_attempt(
+            chat_id=chat_id,
+            scenario_id=scenario_id,
+            correlation_id=corr_id,
+            step_kind="fallback_execution",
+            provider="extractive_fallback",
+            model="deterministic",
+            embedding_tokens=0,
+            embedding_cost_usd=0.0,
+            usage_source="lexical_zero",
+            accounting_complete=True,
+            latency_ms=0,
+            succeeded=True,
+            error_code=reason_code,
+        )
+        self._record_store_attempt(
+            chat_id=chat_id,
+            scenario_id=scenario_id,
+            correlation_id=corr_id,
+            step_kind="evidence_verification",
+            provider="verifier",
+            model="deterministic",
+            embedding_tokens=0,
+            embedding_cost_usd=0.0,
+            usage_source="lexical_zero",
+            accounting_complete=True,
+            latency_ms=0,
+            succeeded=fb_ok,
+            error_code=None if fb_ok else ",".join(fb_err_codes[:3]),
+        )
+        if not fb_ok:
+            return None
+
+        self._assert_fresh_and_not_cancelled(
+            chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+        )
+        self._persist_assistant_message(
+            chat_id=chat_id,
+            context_version=pinned_cv,
+            content=fb_content,
+            sections=fb_sections,
+            correlation_id=corr_id,
+        )
+        return TurnOutcome(
+            status="completed",
+            chat_id=chat_id,
+            context_version=pinned_cv,
+            final_state=current_state,
+            content=fb_content,
+            sections=fb_sections,
+            evidence=fallback_chunks,
+            ml=current_ml,
+            policy=current_policy,
+            history_data=history_data,
+            warnings=[
+                *warnings,
+                "Применён консервативный ответ с сохранением ссылок на руководство.",
+            ],
+            trace=trace,
+            ledger_summary=ledger.finalize(final_status="ok"),
+            correlation_id=corr_id,
+        )
+
     def handle_message(
         self,
         chat_id: str,
@@ -3562,6 +3773,36 @@ class DiagnosticOrchestrator:
         is_ml_q = bool(_EXPLICIT_ML_QUERY_RE.search(cleaned_msg))
         is_draft_q = bool(_EXPLICIT_DRAFT_QUERY_RE.search(cleaned_msg))
         is_hist_q = bool(_EXPLICIT_HISTORY_QUERY_RE.search(cleaned_msg))
+        is_contextual_anomaly_followup = (
+            not is_draft_q
+            and not is_hist_q
+            and not is_ml_q
+            and not is_op_drive
+            and bool(_FOLLOWUP_ANOMALY_CONTEXT_RE.fullmatch(cleaned_msg))
+        )
+
+        def _try_contextual_followup_fallback(reason_code: str) -> TurnOutcome | None:
+            if not is_contextual_anomaly_followup:
+                return None
+            return self._build_verified_chat_extractive_fallback(
+                chat_id=chat_id,
+                pinned_cv=pinned_cv,
+                current_state=current_state,
+                engine_model=engine_model,
+                engine_group=engine_group,
+                current_ml=current_ml,
+                current_policy=current_policy,
+                evidence_map=evidence_map,
+                active_conflicts=active_conflicts,
+                history_data=history_data,
+                warnings=warnings,
+                trace=trace,
+                ledger=ledger,
+                corr_id=corr_id,
+                scenario_id=scenario_id,
+                cancel=cancel,
+                reason_code=reason_code,
+            )
 
         history_msgs = self.state_store.list_messages(chat_id)[-4:]
         history_block = "\n".join(f"{m.role}: {m.content[:200]}" for m in history_msgs) or "нет"
@@ -3754,6 +3995,9 @@ class DiagnosticOrchestrator:
                                 }
                             )
                             continue
+                        fb_outcome = _try_contextual_followup_fallback(exc.error_code)
+                        if fb_outcome is not None:
+                            return fb_outcome
                         err_text = f"Не удалось выполнить инструмент '{raw_tool_name}': {exc}"
                         sections = build_structured_sections(
                             ml=current_ml,
@@ -4484,6 +4728,9 @@ class DiagnosticOrchestrator:
                                 }
                             )
                             continue
+                        fb_outcome = _try_contextual_followup_fallback("unclosed_think")
+                        if fb_outcome is not None:
+                            return fb_outcome
                         raise LLMSchemaError(
                             "LLM response truncated inside <think> block.",
                             error_code="unclosed_think",
@@ -4491,7 +4738,7 @@ class DiagnosticOrchestrator:
                     try:
                         parsed_answer = extract_json_object(raw_text)
                     except LLMSchemaError as exc:
-                        if exc.error_code == "unclosed_think":
+                        if exc.error_code in {"unclosed_think", "empty_after_think", "empty_content"}:
                             if (
                                 not corrective_used
                                 and round_idx < max_rounds
@@ -4507,10 +4754,57 @@ class DiagnosticOrchestrator:
                                     }
                                 )
                                 continue
-                            raise
-                        parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
+                            fb_outcome = _try_contextual_followup_fallback(exc.error_code)
+                            if fb_outcome is not None:
+                                return fb_outcome
+                            if exc.error_code == "unclosed_think":
+                                raise
+                            parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
+                        elif _MALFORMED_STRUCTURED_PREFIX_RE.match(raw_text):
+                            if (
+                                not corrective_used
+                                and round_idx < max_rounds
+                                and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                            ):
+                                corrective_used = True
+                                trace.corrective_retries += 1
+                                observations.append(
+                                    {
+                                        "tool": "format_guard",
+                                        "status": "retry",
+                                        "detail": "Верни валидный JSON ответа или корректный вызов инструмента.",
+                                    }
+                                )
+                                continue
+                            fb_outcome = _try_contextual_followup_fallback("malformed_tool_selection_output")
+                            if fb_outcome is not None:
+                                return fb_outcome
+                            parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
+                        else:
+                            parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
                     except ValueError:
-                        parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
+                        if _MALFORMED_STRUCTURED_PREFIX_RE.match(raw_text):
+                            if (
+                                not corrective_used
+                                and round_idx < max_rounds
+                                and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                            ):
+                                corrective_used = True
+                                trace.corrective_retries += 1
+                                observations.append(
+                                    {
+                                        "tool": "format_guard",
+                                        "status": "retry",
+                                        "detail": "Верни валидный JSON ответа или корректный вызов инструмента.",
+                                    }
+                                )
+                                continue
+                            fb_outcome = _try_contextual_followup_fallback("malformed_tool_selection_output")
+                            if fb_outcome is not None:
+                                return fb_outcome
+                            parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
+                        else:
+                            parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
 
                 answer_summary = str(parsed_answer.get("answer_summary") or "").strip()
                 details = str(parsed_answer.get("details") or "").strip()
@@ -4626,6 +4920,31 @@ class DiagnosticOrchestrator:
                             }
                         )
                         continue
+
+                if not combined_answer and not has_hard_safety_issue:
+                    fb_outcome = _try_contextual_followup_fallback("empty_tool_selection_output")
+                    if fb_outcome is not None:
+                        return fb_outcome
+                    if prepared_draft is None and history_data is None and not ml_fetched_in_turn:
+                        no_answer = "Не удалось сформировать подтверждённый ответ на этот вопрос. Уточните запрос."
+                        return TurnOutcome(
+                            status="insufficient_evidence",
+                            chat_id=chat_id,
+                            context_version=pinned_cv,
+                            final_state=current_state,
+                            content=no_answer,
+                            sections=build_structured_sections(
+                                ml=current_ml, engine_model=engine_model, limitations=[*warnings, no_answer]
+                            ),
+                            evidence=[],
+                            ml=current_ml,
+                            policy=current_policy,
+                            warnings=[*warnings, no_answer],
+                            errors=["empty_tool_selection_output"],
+                            trace=trace,
+                            ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
+                            correlation_id=corr_id,
+                        )
 
                 # Fail closed if an operational-driving or technical query still has zero retrieved evidence.
                 if needs_mandatory_retrieval and not evidence_map and not has_hard_safety_issue:
@@ -4984,6 +5303,9 @@ class DiagnosticOrchestrator:
                 )
 
             # Max rounds exhausted cleanly.
+            fb_outcome = _try_contextual_followup_fallback("max_rounds_reached")
+            if fb_outcome is not None:
+                return fb_outcome
             fallback_txt = "Достигнут лимит шагов подбора инструментов; повторите уточнённый запрос."
             sections = build_structured_sections(
                 ml=current_ml,
