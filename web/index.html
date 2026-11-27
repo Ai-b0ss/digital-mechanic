@@ -1,70 +1,39 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
 <title>Цифровой механик — диагностика двигателей</title>
 <link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
-<a class="skip-link" href="#chat-timeline">Перейти к диалогу</a>
-<header class="app-header">
-<div class="header-main">
-<div class="brand"><span class="brand-mark" aria-hidden="true">ЦМ</span><div class="grow"><h1>Цифровой механик</h1><p class="muted">Диагностика двигателей и заявки в ТОиР</p></div></div>
-<div class="header-meta">
-<div id="service-status" class="row" aria-live="polite"><span class="pill">Подключение...</span></div>
-<div id="policy-chip" class="policy-chip">Политика команды: подтверждение при уверенности &lt; 0.65 или предупреждении записи</div>
-</div>
-</div>
-</header>
+<a class="skip-link" href="#chat-timeline">К диалогу</a>
+<header class="app-header"><div class="header-main">
+<div class="brand"><span class="brand-mark" aria-hidden="true">ЦМ</span><div class="grow"><h1>Цифровой механик</h1><p class="muted">Диагностика двигателей и ТОиР</p></div></div>
+<div class="header-meta"><div id="service-status" class="row" aria-live="polite"><span class="pill">Подключение...</span></div><div id="policy-chip" class="policy-chip">Политика команды: подтверждение при уверенности &lt; 0.65 или предупреждении записи</div></div>
+</div></header>
 <main class="workspace">
-<aside class="stack" aria-label="Выбор машины и записи">
-<section class="card">
-<div class="row-between"><h2>Контекст проверки</h2><span id="fsm-state-badge" class="pill">Ожидание</span></div>
+<aside class="stack" aria-label="Выбор машины и записи"><section class="card">
+<div class="row-between"><h2>Контекст</h2><span id="fsm-state-badge" class="pill">Ожидание</span></div>
 <div class="field"><label for="vehicle-select">Транспортное средство</label><select id="vehicle-select" aria-describedby="vehicle-meta"><option value="">Загрузка...</option></select></div>
-<dl id="vehicle-meta" class="meta-grid" aria-live="polite">
-<div><dt>Модель</dt><dd id="meta-model">—</dd></div><div><dt>Двигатель</dt><dd id="meta-engine">—</dd></div>
-<div><dt>Группа</dt><dd id="meta-group">—</dd></div><div><dt>Записей</dt><dd id="meta-sessions">0</dd></div>
-</dl>
+<dl id="vehicle-meta" class="meta-grid" aria-live="polite"><div><dt>Модель</dt><dd id="meta-model">—</dd></div><div><dt>Двигатель</dt><dd id="meta-engine">—</dd></div><div><dt>Группа</dt><dd id="meta-group">—</dd></div><div><dt>Записей</dt><dd id="meta-sessions">0</dd></div></dl>
 <div class="field"><label for="session-select">Акустическая запись</label><select id="session-select" disabled><option value="">Выберите машину</option></select></div>
-<div class="row actions">
-<button id="btn-diagnose" type="button" class="btn btn-primary" disabled>Проверить запись</button>
-<button id="btn-open-draft" type="button" class="btn btn-secondary" disabled>Черновик заявки</button>
-<button id="btn-cancel-rail" type="button" class="btn btn-danger" hidden>Отменить</button>
-</div>
+<div class="row actions"><button id="btn-diagnose" type="button" class="btn btn-primary" disabled>Проверить запись</button><button id="btn-open-draft" type="button" class="btn btn-secondary" disabled>Черновик заявки</button><button id="btn-cancel-rail" type="button" class="btn btn-danger" hidden>Отменить</button></div>
 </section>
-<section id="verdict-card" class="card stack" aria-live="polite" aria-label="Краткий вердикт"></section>
+<section id="verdict-card" class="card stack" aria-live="polite" aria-label="Вердикт"></section>
 <section id="optional-fleet-slot" class="card" hidden aria-label="Сводка парка"></section>
 </aside>
-<section class="chat-panel" aria-label="Диалог диагностики">
+<section class="chat-panel" aria-label="Диалог">
 <div id="global-alert" class="alert-bar" role="alert" hidden><div id="global-alert-text" class="alert-text"></div><button id="btn-dismiss-alert" type="button" class="btn-icon" aria-label="Скрыть">×</button></div>
 <div id="turn-progress" class="turn-progress" role="status" aria-live="polite" hidden><div class="brand"><span class="spinner" aria-hidden="true"></span><span id="turn-progress-text">Диагностика...</span></div><button id="btn-cancel-turn" type="button" class="btn btn-danger">Отменить</button></div>
 <div id="chat-timeline" class="timeline" role="log" aria-live="polite" tabindex="-1"></div>
-<div id="quick-prompts" class="row" role="group" aria-label="Частые вопросы">
-<button type="button" class="chip-btn" data-prompt="Можно ли своим ходом перегнать машину на базу?">Можно ли своим ходом до базы?</button>
-<button type="button" class="chip-btn" data-prompt="Какие проверки выполнить в первую очередь по руководству?">Какие проверки выполнить?</button>
-</div>
+<div id="quick-prompts" class="row" role="group" aria-label="Частые вопросы"><button type="button" class="chip-btn" data-prompt="Можно ли своим ходом перегнать машину на базу?" disabled>Можно ли своим ходом до базы?</button><button type="button" class="chip-btn" data-prompt="Какие проверки выполнить в первую очередь по руководству?" disabled>Какие проверки выполнить?</button></div>
 <div id="voice-panel" class="voice-panel" hidden aria-live="polite"></div>
-<form id="chat-form" class="stack" novalidate>
-<label class="sr-only" for="chat-input">Вопрос ассистенту</label>
-<textarea id="chat-input" rows="2" placeholder="Вопрос по двигателю, проверкам или заявке..."></textarea>
-<div class="composer-actions">
-<button id="btn-voice" type="button" class="btn btn-secondary" hidden aria-pressed="false">Голос</button>
-<button id="btn-send" type="submit" class="btn btn-primary">Отправить</button>
-</div>
-</form>
+<form id="chat-form" class="stack" novalidate><label class="sr-only" for="chat-input">Вопрос ассистенту</label><textarea id="chat-input" rows="2" placeholder="Вопрос по двигателю..." disabled></textarea><div class="composer-actions"><button id="btn-voice" type="button" class="btn btn-secondary" hidden aria-pressed="false">Голос</button><button id="btn-send" type="submit" class="btn btn-primary" disabled>Отправить</button></div></form>
 </section>
 </main>
 <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
-<aside id="ticket-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="ticket-drawer-title" hidden tabindex="-1">
-  <div class="drawer-head"><h2 id="ticket-drawer-title" class="drawer-title">Заявка на дефектовку в ТОиР</h2><button id="btn-close-ticket" type="button" class="btn-icon" aria-label="Закрыть панель заявки">×</button></div>
-  <div id="ticket-drawer-body" class="drawer-body"></div>
-</aside>
-<aside id="manual-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="manual-drawer-title" hidden tabindex="-1">
-  <div class="drawer-head"><h2 id="manual-drawer-title" class="drawer-title">Источник руководства</h2><button id="btn-close-manual" type="button" class="btn-icon" aria-label="Закрыть источник">×</button></div>
-  <div id="manual-drawer-body" class="drawer-body"></div>
-</aside>
+<aside id="ticket-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="ticket-drawer-title" hidden tabindex="-1"><div class="drawer-head"><h2 id="ticket-drawer-title" class="drawer-title">Заявка в ТОиР</h2><button id="btn-close-ticket" type="button" class="btn-icon" aria-label="Закрыть заявку">×</button></div><div id="ticket-drawer-body" class="drawer-body"></div></aside>
+<aside id="manual-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="manual-drawer-title" hidden tabindex="-1"><div class="drawer-head"><h2 id="manual-drawer-title" class="drawer-title">Источник руководства</h2><button id="btn-close-manual" type="button" class="btn-icon" aria-label="Закрыть источник">×</button></div><div id="manual-drawer-body" class="drawer-body"></div></aside>
 <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

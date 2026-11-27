@@ -3,216 +3,181 @@ import { renderChatTimeline, renderVerdictCard } from "./components/chat_panel.j
 import { renderManualDrawer } from "./components/manual_drawer.js";
 import { renderTicketDrawer } from "./components/ticket_drawer.js";
 import { createVoiceController } from "./components/voice_input.js";
-import { CANCELLABLE_STATES, SESSION_STATES as S, STATE_LABELS, clearNode, createStore, el, extractDraft, formatSessionOption, formatVehicleModel, formatVehicleOption, selectNewestSession } from "./state.js";
+import * as U from "./state.js";
 
-const $ = (id) => document.getElementById(id), txt = (id, t) => { $(id).textContent = t; };
-const errMsg = (e, fb) => (e instanceof ApiError ? e.messageRu : fb);
+const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{$(i).textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
+const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
-function initApp() {
-  const api = createApiClient(), store = createStore(), get = store.getState, set = store.setState, ss = sessionStorage;
-  let ac = null, lastFocus = null, voice = null, formCache = null;
+function initApp(){
+  const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack();
+  let ac=null,voice=null,fc=null;
 
-  const setAlert = (messageRu, tone = "danger") => set({ alert: messageRu ? { messageRu, tone } : null });
-  const openDrawer = (name) => { lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null; set({ drawer: name }); $(`${name}-drawer`)?.focus(); };
-  const closeDrawers = () => { if (!get().drawer) return; set({ drawer: null }); lastFocus?.focus?.(); lastFocus = null; };
-  const setOpt = (sel, msg) => { clearNode(sel); sel.appendChild(el("option", { value: "" }, msg)); };
+  const setAlert=(messageRu,tone="danger")=>set({alert:messageRu?{messageRu,tone}:null});
+  const setOpt=(s,m)=>{U.clearNode(s);s.appendChild(el("option",{value:""},m));};
+  const syncBg=(o)=>[".skip-link","header","main"].forEach((q)=>{const n=document.querySelector(q);if(n){n.inert=o;if(o)n.setAttribute("aria-hidden","true");else n.removeAttribute("aria-hidden");}});
+  const openDrawer=(n,ref=null)=>{const ch=ds.open(n,document.activeElement instanceof HTMLElement?document.activeElement:null,ref);set({drawer:ds.current()});if(ch)$(`${n}-drawer`)?.focus();};
+  const closeDrawers=()=>{
+    const p=ds.close();if(!p)return;
+    const nx=p.next?.name||null;set({drawer:nx});
+    if(nx&&p.closed.ref){const b=$(`${nx}-drawer`),r=p.closed.ref;([...(b?.querySelectorAll(".citation-pill")||[])].find((x)=>x.dataset.documentId===r.docId&&String(x.dataset.pdfPage)===String(r.page))||b)?.focus?.();}
+    else if(p.closed.opener?.isConnected&&!p.closed.opener.disabled&&!p.closed.opener.closest("[hidden]"))p.closed.opener.focus();
+    else if(nx)$(`${nx}-drawer`)?.focus();
+  };
+  const openTicket=async()=>{if(!U.canOpenDraft(get()))return;openDrawer("ticket");if(!get().draft&&[S.DRAFT_READY,S.NEEDS_ACK,S.SUBMIT_FAILED].includes(get().state))await refresh();};
 
-  function render(st) {
-    const sb = $("service-status"); clearNode(sb);
-    if (!st.health) sb.appendChild(el("span", "pill", "Проверка..."));
-    else sb.append(el("span", `pill ${st.health.ml_ok ? "ok" : "danger"}`, st.health.ml_ok ? "ML: готов" : "ML: сбой"), el("span", `pill ${st.health.toir_ok ? "ok" : "danger"}`, st.health.toir_ok ? "ТОиР: готов" : "ТОиР: сбой"), ...(st.health.index_version ? [el("span", "pill", `Индекс: ${st.health.index_version}`)] : []));
-    txt("policy-chip", `Политика команды: подтверждение при уверенности < ${st.policy?.warning_threshold ?? 0.65} или предупреждении записи`);
-    const v = st.vehicles.find((x) => x.vehicle_id === st.vehicleId);
-    txt("meta-model", v ? formatVehicleModel(v.model) : "—"); txt("meta-engine", v ? v.engine_model : "—");
-    txt("meta-group", v ? v.engine_group : "—"); txt("meta-sessions", v ? String(v.session_count ?? st.sessions.length) : "0");
-    txt("fsm-state-badge", STATE_LABELS[st.state] || st.state);
-
-    const sub = st.state === S.SUBMITTING, busy = st.busy || sub;
-    $("vehicle-select").disabled = busy || !st.vehicles.length;
-    $("session-select").disabled = busy || !st.sessions.length;
-    $("btn-diagnose").disabled = busy || !st.vehicleId || !st.sessionId;
-    $("btn-open-draft").disabled = sub || (!st.draft && !st.gap && ![S.DIAGNOSED_ANOMALY, S.SUBMITTED, S.SUBMIT_UNKNOWN].includes(st.state));
-    $("btn-send").disabled = $("chat-input").disabled = busy || !st.chatId;
-
-    const canCancel = st.busy && !sub && (CANCELLABLE_STATES.has(st.state) || ac !== null);
-    $("turn-progress").hidden = !st.busy; txt("turn-progress-text", st.progress || "Запрос...");
-    $("btn-cancel-turn").disabled = !canCancel; $("btn-cancel-rail").hidden = !canCancel;
-
-    const a = $("global-alert"); a.hidden = !st.alert;
-    if (st.alert) { a.className = `alert-bar ${st.alert.tone === "warn" ? "alert-warn" : st.alert.tone === "info" ? "alert-info" : ""}`.trim(); txt("global-alert-text", st.alert.messageRu); }
-
-    const openTicket = () => openDrawer("ticket");
-    renderVerdictCard($("verdict-card"), st, { onOpenDraft: openTicket, onOpenManual });
-    renderChatTimeline($("chat-timeline"), st, { onOpenManual, onOpenDraft: openTicket, onRequestDraft: createDraft });
-
-    $("drawer-backdrop").hidden = !st.drawer; $("ticket-drawer").hidden = st.drawer !== "ticket"; $("manual-drawer").hidden = st.drawer !== "manual";
-    if (st.drawer === "ticket") renderTicketDrawer($("ticket-drawer-body"), { ...st, draftForm: formCache }, { onDraftFormInput: (f) => { formCache = f; }, onPatchDraft: patchDraft, onConfirmDraft: confirmDraft, onAckChange: (ack) => set({ ack, ticketErr: null }), onRequestDraft: createDraft, onOpenManual });
-    else if (st.drawer === "manual") renderManualDrawer($("manual-drawer-body"), st.manual, { onRetry: onOpenManual });
+  function render(st){
+    const sb=$("service-status");U.clearNode(sb);
+    if(!st.health)sb.appendChild(el("span","pill","Проверка..."));
+    else sb.append(el("span",`pill ${st.health.ml_ok?"ok":"danger"}`,st.health.ml_ok?"ML: готов":"ML: сбой"),el("span",`pill ${st.health.toir_ok?"ok":"danger"}`,st.health.toir_ok?"ТОиР: готов":"ТОиР: сбой"),...(st.health.index_version?[el("span","pill",`Индекс: ${st.health.index_version}`)]:[]));
+    tx("policy-chip",`Политика команды: подтверждение при уверенности < ${st.policy?.warning_threshold??0.65} или предупреждении записи`);
+    const v=st.vehicles.find((x)=>x.vehicle_id===st.vehicleId);
+    tx("meta-model",v?U.formatVehicleModel(v.model):"—");tx("meta-engine",v?v.engine_model:"—");tx("meta-group",v?v.engine_group:"—");tx("meta-sessions",v?String(v.session_count??st.sessions.length):"0");
+    tx("fsm-state-badge",U.STATE_LABELS[st.state]||st.state);
+    const busy=st.busy||st.state===S.SUBMITTING,cOk=U.canSendChat(st),kOk=U.canCancelTurn(st,ac!==null);
+    $("vehicle-select").disabled=busy||!st.vehicles.length;$("session-select").disabled=busy||!st.sessions.length;
+    $("btn-diagnose").disabled=!U.canDiagnose(st);$("btn-open-draft").disabled=!U.canOpenDraft(st);
+    $("btn-send").disabled=$("chat-input").disabled=!cOk;
+    $("quick-prompts").querySelectorAll("button").forEach((b)=>{b.disabled=!cOk;});
+    $("turn-progress").hidden=!st.busy;tx("turn-progress-text",st.progress||"Запрос...");
+    $("btn-cancel-turn").disabled=!kOk;$("btn-cancel-rail").hidden=!kOk;
+    const a=$("global-alert");a.hidden=!st.alert;
+    if(st.alert){a.className=`alert-bar ${st.alert.tone==="warn"?"alert-warn":st.alert.tone==="info"?"alert-info":""}`.trim();tx("global-alert-text",st.alert.messageRu);}
+    renderVerdictCard($("verdict-card"),st,{onOpenDraft:openTicket,onOpenManual});
+    renderChatTimeline($("chat-timeline"),st,{onOpenManual,onOpenDraft:openTicket,onRequestDraft:createDraft});
+    syncBg(Boolean(st.drawer));
+    $("drawer-backdrop").hidden=!st.drawer;$("ticket-drawer").hidden=st.drawer!=="ticket";$("manual-drawer").hidden=st.drawer!=="manual";
+    if(st.drawer==="ticket"){
+      const td=$("ticket-drawer"),ae=document.activeElement,kid=ae&&td.contains(ae)?ae.id:"";
+      renderTicketDrawer($("ticket-drawer-body"),{...st,draftForm:fc},{onDraftFormInput:(f)=>{fc=f;},onPatchDraft:patchDraft,onConfirmDraft:confirmDraft,onAckChange:(ack)=>set({ack,ticketErr:null}),onRequestDraft:createDraft,onOpenManual});
+      if(kid){const k=$(kid);if(k&&td.contains(k)&&!k.disabled)k.focus();}
+    }else if(st.drawer==="manual")renderManualDrawer($("manual-drawer-body"),st.manual,{onRetry:onOpenManual});
   }
-  store.subscribe(render);
+  st0.subscribe(render);
 
-  function applyTurn(data) {
-    const p = get(), d = extractDraft(data), msgs = Array.isArray(data?.messages) ? [...data.messages] : [...p.messages];
-    if (!Array.isArray(data?.messages) && data?.message) msgs.push({ ...data.message, ...(data.warnings?.length && !data.message.warnings ? { warnings: data.warnings } : {}) });
-    const nd = d !== null ? d : (data?.active_draft === null ? null : p.draft), same = p.draft?.version_hash && nd?.version_hash === p.draft.version_hash;
-    if (!same) formCache = null;
-    set({
-      state: data?.state || data?.session?.state || p.state, cv: data?.context_version ?? data?.session?.context_version ?? p.cv,
-      diagnosis: data?.diagnosis !== undefined ? data.diagnosis : p.diagnosis, messages: msgs, draft: nd,
-      ack: nd ? (same ? p.ack : Boolean(nd.inspection_acknowledged)) : false, warnings: data?.warnings || p.warnings,
-      gap: data?.evidence_gap ?? data?.message?.sections?.evidence_gap ?? nd?.evidence_gap ?? null,
-      sub: data?.submissions?.length ? data.submissions.at(-1) : (data?.submission || p.sub), subs: data?.submissions || p.subs, ticketErr: null,
-    });
-    const tl = $("chat-timeline"), lm = [...tl.querySelectorAll(".msg-assistant")].at(-1);
-    tl.scrollTop = lm ? Math.max(0, lm.offsetTop - tl.offsetTop) : tl.scrollHeight;
+  function applyTurn(d){
+    if(!d||typeof d!=="object")return;
+    const p=get(),nSt=d.state||d.session?.state||p.state,nCv=d.context_version??d.session?.context_version??p.cv,hasM=Array.isArray(d.messages);
+    const vid=d.vehicle_id!==undefined?d.vehicle_id:(d.session?.vehicle_id??p.vehicleId),sid=d.session_id!==undefined?d.session_id:(d.session?.session_id??p.sessionId);
+    const msgs=hasM?[...d.messages]:[...p.messages];
+    if(!hasM){const am=U.extractAssistantMessage(d,nCv);if(am)msgs.push(am);}
+    const nd=U.resolveNextDraft(d,p.draft),same=Boolean(p.draft?.version_hash&&nd?.version_hash===p.draft.version_hash);
+    if(!same)fc=null;
+    const sc={vehicleId:vid,sessionId:sid,draftId:nd?.draft_id??d.active_draft_id??null,state:nSt};
+    const nSub=(Array.isArray(d.submissions)||d.submission!==undefined)?U.selectActiveSubmission(d.submissions,d.submission,sc):U.selectActiveSubmission(null,p.sub,sc);
+    set({vehicleId:vid,sessionId:sid,state:nSt,cv:nCv,diagnosis:d.diagnosis!=null?d.diagnosis:(hasM||nCv!==p.cv?null:p.diagnosis),messages:msgs,draft:nd,ack:nd?(same?p.ack:Boolean(nd.inspection_acknowledged)):false,warnings:Array.isArray(d.warnings)?d.warnings:p.warnings,gap:U.extractGap(d,nd),sub:nSub,subs:Array.isArray(d.submissions)?d.submissions:p.subs,ticketErr:null});
+    const tl=$("chat-timeline"),lm=[...tl.querySelectorAll(".msg-assistant")].at(-1);
+    tl.scrollTop=lm?Math.max(0,lm.offsetTop-tl.offsetTop):tl.scrollHeight;
   }
+  const refresh=async()=>{if(get().chatId)try{applyTurn(await api.getChat(get().chatId));}catch(e){if(e instanceof ApiError)setAlert(e.messageRu);}};
 
-  const refresh = async () => { if (get().chatId) try { applyTurn(await api.getChat(get().chatId)); } catch (e) { if (e instanceof ApiError) setAlert(e.messageRu); } };
-
-  async function ensureChat() {
-    const sid = ss.getItem("dm_chat_id"), tok = ss.getItem("dm_chat_token");
-    if (sid && tok) {
-      api.setToken(tok);
-      try { const snap = await api.getChat(sid); set({ chatId: sid, chatToken: tok }); applyTurn(snap); return snap; }
-      catch { ss.clear(); api.setToken(null); }
-    }
-    const c = await api.createChat();
-    ss.setItem("dm_chat_id", c.chat_id); ss.setItem("dm_chat_token", c.chat_token);
-    set({ chatId: c.chat_id, chatToken: c.chat_token, state: c.state || S.IDLE, cv: c.context_version ?? 1 });
-    return c;
+  async function ensureChat(){
+    const sid=ss.getItem("dm_chat_id"),tok=ss.getItem("dm_chat_token");
+    if(sid&&tok){api.setToken(tok);try{const sn=await api.getChat(sid);set({chatId:sid,chatToken:tok});applyTurn(sn);return sn;}catch{ss.clear();api.setToken(null);}}
+    const c=await api.createChat();ss.setItem("dm_chat_id",c.chat_id);ss.setItem("dm_chat_token",c.chat_token);
+    set({chatId:c.chat_id,chatToken:c.chat_token,state:c.state||S.IDLE,cv:c.context_version??1});return c;
   }
-
-  async function bindSelection(vehicleId, sessionId) {
-    const { chatId, cv } = get();
-    if (!chatId || !vehicleId || !sessionId) return;
-    setAlert(null); formCache = null;
-    try {
-      const d = await api.selectContext(chatId, vehicleId, sessionId);
-      set({ vehicleId, sessionId, state: d?.state || S.SELECTED, cv: d?.context_version ?? cv + 1, diagnosis: null, draft: null, ack: false, gap: null, warnings: [], sub: null, ticketErr: null });
-    } catch (e) { setAlert(errMsg(e, "Ошибка выбора записи.")); }
+  async function bindSelection(v,s){
+    const {chatId:c,cv}=get();if(!c||!v||!s)return;
+    setAlert(null);fc=null;ds.clear();
+    try{const d=await api.selectContext(c,v,s);set({vehicleId:v,sessionId:s,state:d?.state||S.SELECTED,cv:d?.context_version??cv+1,diagnosis:null,draft:null,ack:false,gap:null,warnings:[],sub:null,drawer:null,ticketErr:null});}catch(e){setAlert(em(e,"Ошибка выбора."));}
   }
-
-  async function loadSessions(vehicleId, pref = null, skipBind = false) {
-    const sel = $("session-select"); setOpt(sel, "Загрузка..."); set({ vehicleId, sessionId: null, sessions: [] });
-    try {
-      const list = await api.listSessions(vehicleId); clearNode(sel);
-      if (!list.length) { setOpt(sel, "Нет записей"); return set({ sessions: [], sessionId: null }); }
-      list.forEach((s) => sel.appendChild(el("option", { value: s.session_id }, formatSessionOption(s))));
-      const ch = (pref && list.find((s) => s.session_id === pref)) || selectNewestSession(list);
-      sel.value = ch.session_id; set({ sessions: list, sessionId: ch.session_id });
-      if (!skipBind) await bindSelection(vehicleId, ch.session_id);
-    } catch (e) { setOpt(sel, "Ошибка"); setAlert(errMsg(e, "Ошибка загрузки записей.")); }
+  async function loadSessions(v,pref=null,skip=false){
+    const sel=$("session-select");setOpt(sel,"Загрузка...");set({vehicleId:v,sessionId:null,sessions:[]});
+    try{
+      const ls=await api.listSessions(v);U.clearNode(sel);
+      if(!ls.length){setOpt(sel,"Нет записей");return set({sessions:[],sessionId:null});}
+      ls.forEach((s)=>sel.appendChild(el("option",{value:s.session_id},U.formatSessionOption(s))));
+      const ch=(pref&&ls.find((s)=>s.session_id===pref))||U.selectNewestSession(ls);
+      sel.value=ch.session_id;set({sessions:ls,sessionId:ch.session_id});if(!skip)await bindSelection(v,ch.session_id);
+    }catch(e){setOpt(sel,"Ошибка");setAlert(em(e,"Ошибка загрузки записей."));}
   }
-
-  async function runTurn(progress, fn, cancelMsg) {
-    const { chatId, busy } = get();
-    if (!chatId || busy) return null;
-    setAlert(null); ac = new AbortController(); set({ busy: true, progress });
-    try { const res = await fn(chatId, ac.signal); applyTurn(res); return res; }
-    catch (e) { const ab = e?.name === "AbortError"; setAlert(ab ? cancelMsg : errMsg(e, "Ошибка запроса."), ab ? "info" : "danger"); return null; }
-    finally { ac = null; set({ busy: false, progress: "" }); }
+  async function runTurn(progress,fn,cMsg){
+    const {chatId:c,busy}=get();if(!c||busy)return null;
+    setAlert(null);ac=new AbortController();set({busy:true,progress});
+    try{const r=await fn(c,ac.signal);applyTurn(r);return r;}
+    catch(e){const ab=e?.name==="AbortError";setAlert(ab?cMsg:em(e,"Ошибка запроса."),ab?"info":"danger");return null;}
+    finally{ac=null;set({busy:false,progress:""});}
   }
-
-  const diagnose = () => runTurn("Диагностика...", (c, signal) => api.diagnose(c, { signal }), "Диагностика отменена.");
-  async function sendMsg(raw) {
-    const content = String(raw || "").trim();
-    if (!content || get().busy || !get().chatId) return;
-    $("chat-input").value = "";
-    set((p) => ({ ...p, messages: [...p.messages, { message_id: Date.now(), role: "user", content, created_at: new Date().toISOString() }] }));
-    await runTurn("Поиск в руководствах...", (c, signal) => api.sendMessage(c, content, { signal }), "Запрос отменён.");
+  const diagnose=()=>(U.canDiagnose(get())?runTurn("Диагностика...",(c,s)=>api.diagnose(c,{signal:s}),"Отменено."):null);
+  async function sendMsg(raw){
+    const t=String(raw||"").trim();if(!t||!U.canSendChat(get()))return;
+    const tid=`opt-${Date.now()}-${Math.random().toString(36).slice(2,6)}`;
+    $("chat-input").value="";
+    set((p)=>({...p,messages:[...p.messages,{message_id:tid,context_version:p.cv,role:"user",content:t,created_at:new Date().toISOString()}]}));
+    const r=await runTurn("Поиск...",(c,s)=>api.sendMessage(c,t,{signal:s}),"Отменено.");
+    if(!r){set((p)=>({...p,messages:p.messages.filter((m)=>m.message_id!==tid)}));if(!$("chat-input").value.trim())$("chat-input").value=t;}
+    else if(r.prepared_draft===null&&[S.DRAFT_READY,S.NEEDS_ACK,S.SUBMIT_FAILED].includes(r.state)&&!get().draft)await refresh();
   }
-
-  async function cancelTurn() {
-    const { chatId, state } = get();
-    if (state === S.SUBMITTING) return setAlert("Отмена невозможна при отправке заявки.", "warn");
-    ac?.abort(); ac = null; set({ busy: false, progress: "" });
-    if (chatId) try { set({ state: (await api.cancelTurn(chatId))?.state || S.CANCELLED }); } catch (e) { if (e instanceof ApiError) setAlert(e.messageRu, "warn"); }
+  async function cancelTurn(){
+    const st=get();if(st.state===S.SUBMITTING)return setAlert("Отмена при отправке запрещена.","warn");
+    if(!U.canCancelTurn(st,ac!==null))return;
+    ac?.abort();ac=null;set({busy:false,progress:""});
+    if(st.chatId)try{set({state:(await api.cancelTurn(st.chatId))?.state||S.CANCELLED});}catch(e){if(e instanceof ApiError)setAlert(e.messageRu,"warn");}
   }
-
-  async function createDraft() {
-    set({ ticketBusy: true });
-    const res = await runTurn("Подготовка черновика...", (c, signal) => api.createTicketDraft(c, { signal }), "Подготовка отменена.");
-    set({ ticketBusy: false }); if (res) openDrawer("ticket");
+  async function createDraft(){set({ticketBusy:true});const r=await runTurn("Черновик...",(c,s)=>api.createTicketDraft(c,{signal:s}),"Отменено.");set({ticketBusy:false});if(r)openDrawer("ticket");}
+  async function patchDraft(b){
+    const {chatId:c,draft:dr}=get();if(!c||!dr)return;
+    set({ticketBusy:true,ticketErr:null});
+    try{const d=await api.patchTicketDraft(c,dr.draft_id,b),u=U.extractDraft(d)||(d?.draft_id?d:dr);fc=null;set({draft:u,state:d?.state||get().state,ack:Boolean(u.inspection_acknowledged),ticketBusy:false});}
+    catch(err){const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка сохранения."});set({ticketBusy:false,ticketErr:e});if(e.code==="DRAFT_VERSION_CONFLICT")await refresh();}
   }
-
-  async function patchDraft(body) {
-    const { chatId, draft } = get();
-    if (!chatId || !draft) return;
-    set({ ticketBusy: true, ticketErr: null });
-    try {
-      const data = await api.patchTicketDraft(chatId, draft.draft_id, body), upd = extractDraft(data) || (data?.draft_id ? data : draft);
-      formCache = null; set({ draft: upd, state: data?.state || get().state, ack: Boolean(upd.inspection_acknowledged), ticketBusy: false });
-    } catch (err) {
-      const e = err instanceof ApiError ? err : new ApiError({ messageRu: "Ошибка сохранения." });
-      set({ ticketBusy: false, ticketErr: e }); if (e.code === "DRAFT_VERSION_CONFLICT") await refresh();
+  async function confirmDraft(b){
+    const {chatId:c,draft:dr}=get();if(!c||!dr)return;
+    const done=(p)=>set({ticketBusy:false,...p}),ctx={vehicle_id:dr.vehicle_id,session_id:dr.session_id,draft_id:dr.draft_id};
+    set({ticketBusy:true,ticketErr:null,state:S.SUBMITTING});
+    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim();done({state:S.SUBMITTED,sub:{...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid}});}
+    catch(err){
+      const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка отправки."}),k=e.code;
+      if(e.status===504||k==="TOIR_OUTCOME_UNKNOWN"||k==="SUBMISSION_OUTCOME_UNKNOWN")done({state:S.SUBMIT_UNKNOWN,sub:{...ctx,status:S.SUBMIT_UNKNOWN,error_code:k}});
+      else if(e.status===502||k==="TOIR_REJECTED")done({state:S.SUBMIT_FAILED,sub:{...ctx,status:S.SUBMIT_FAILED,error_code:k},ticketErr:e});
+      else if(e.status===409&&k==="WARNING_ACK_REQUIRED"){done({state:S.NEEDS_ACK,ack:false,ticketErr:e});openDrawer("ticket");$("ticket-ack-checkbox")?.focus();}
+      else if(e.status===409&&k==="DRAFT_VERSION_CONFLICT"){done({state:S.DRAFT_READY,ticketErr:e});await refresh();}
+      else if(e.status===409&&k==="DUPLICATE_SUBMISSION")done({state:S.SUBMITTED,sub:{...ctx,status:S.SUBMITTED,ticket_id:e.details?.ticket_id||""},ticketErr:e});
+      else done({state:e.status===422&&k==="INSUFFICIENT_EVIDENCE"?S.INSUFFICIENT_EVIDENCE:(dr.requires_ack?S.NEEDS_ACK:S.DRAFT_READY),ticketErr:e});
     }
   }
+  async function onOpenManual(doc,pg,q=null){
+    const m=(status,ex)=>set({manual:{status,documentId:doc,pdfPage:pg,quote:q,page:null,error:null,...ex}});
+    m("loading");openDrawer("manual",{docId:doc,page:pg});
+    try{m("loaded",{page:await api.getManualPage(doc,pg)});}catch(e){m("error",{error:e instanceof ApiError?e:new ApiError({messageRu:"Ошибка загрузки."})});}
+  }
+  async function loadOpt(caps){
+    if(!caps?.b3_fleet_enabled)return;
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,onSelectVehicle:(v)=>{$("vehicle-select").value=v;loadSessions(v);}});}catch{$("optional-fleet-slot").hidden=true;}
+  }
 
-  async function confirmDraft(body) {
-    const { chatId, draft } = get();
-    if (!chatId || !draft) return;
-    const done = (p) => set({ ticketBusy: false, ...p });
-    set({ ticketBusy: true, ticketErr: null, state: S.SUBMITTING });
-    try {
-      const { data } = await api.confirmTicketDraft(chatId, draft.draft_id, body), tid = data?.ticket_id || data?.external_ticket_id || "";
-      done({ state: S.SUBMITTED, sub: { status: "SUBMITTED", ticket_id: tid, external_ticket_id: tid } });
-    } catch (err) {
-      const e = err instanceof ApiError ? err : new ApiError({ messageRu: "Ошибка отправки." });
-      if (e.status === 504 || e.code === "TOIR_OUTCOME_UNKNOWN" || e.code === "SUBMISSION_OUTCOME_UNKNOWN") done({ state: S.SUBMIT_UNKNOWN, sub: { status: "SUBMIT_UNKNOWN", error_code: e.code } });
-      else if (e.status === 502 || e.code === "TOIR_REJECTED") done({ state: S.SUBMIT_FAILED, sub: { status: "SUBMIT_FAILED", error_code: e.code }, ticketErr: e });
-      else if (e.status === 409 && e.code === "WARNING_ACK_REQUIRED") { done({ state: S.NEEDS_ACK, ack: false, ticketErr: e }); openDrawer("ticket"); $("ticket-ack-checkbox")?.focus(); }
-      else if (e.status === 409 && e.code === "DRAFT_VERSION_CONFLICT") { done({ state: S.DRAFT_READY, ticketErr: e }); await refresh(); }
-      else if (e.status === 409 && e.code === "DUPLICATE_SUBMISSION") done({ state: S.SUBMITTED, sub: { status: "SUBMITTED", ticket_id: e.details?.ticket_id || "" }, ticketErr: e });
-      else done({ state: e.status === 422 && e.code === "INSUFFICIENT_EVIDENCE" ? S.INSUFFICIENT_EVIDENCE : (draft.requires_ack ? S.NEEDS_ACK : S.DRAFT_READY), ticketErr: e });
+  const on=(i,ev,f)=>$(i).addEventListener(ev,f);
+  [["btn-diagnose",diagnose],["btn-open-draft",openTicket],["btn-cancel-turn",cancelTurn],["btn-cancel-rail",cancelTurn],["btn-dismiss-alert",()=>setAlert(null)],["btn-close-ticket",closeDrawers],["btn-close-manual",closeDrawers],["drawer-backdrop",closeDrawers]].forEach(([i,f])=>on(i,"click",f));
+  on("vehicle-select","change",(e)=>e.target.value&&loadSessions(e.target.value));
+  on("session-select","change",(e)=>e.target.value&&bindSelection(get().vehicleId,e.target.value));
+  on("chat-form","submit",(e)=>{e.preventDefault();sendMsg($("chat-input").value);});
+  on("chat-input","keydown",(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendMsg($("chat-input").value);}});
+  on("quick-prompts","click",(e)=>{const b=e.target instanceof Element?e.target.closest("[data-prompt]"):null;if(b&&!b.disabled)sendMsg(b.getAttribute("data-prompt"));});
+  document.addEventListener("keydown",(e)=>{
+    const cd=get().drawer;
+    if(e.key==="Escape"){if(cd)closeDrawers();else if(voice?.isListening())voice.cancel();return;}
+    if(e.key==="Tab"&&cd){
+      const box=$(`${cd}-drawer`);if(!box)return;
+      const ls=[...box.querySelectorAll(FS)].filter((n)=>!n.hidden&&!n.closest("[hidden]"));
+      if(!ls.length){e.preventDefault();box.focus();return;}
+      const f=ls[0],l=ls.at(-1),c=document.activeElement;
+      if(e.shiftKey){if(c===f||c===box||!box.contains(c)){e.preventDefault();l.focus();}}
+      else if(c===l||!box.contains(c)){e.preventDefault();f.focus();}
     }
-  }
+  });
 
-  async function onOpenManual(documentId, pdfPage, quote = null) {
-    const m = (status, extra) => set({ manual: { status, documentId, pdfPage, quote, page: null, error: null, ...extra } });
-    m("loading"); openDrawer("manual");
-    try { m("loaded", { page: await api.getManualPage(documentId, pdfPage) }); }
-    catch (e) { m("error", { error: e instanceof ApiError ? e : new ApiError({ messageRu: "Не удалось загрузить страницу." }) }); }
-  }
-
-  async function loadOptionalViews(caps) {
-    if (!caps?.b3_fleet_enabled) return;
-    try {
-      const [fleet, trend] = await Promise.all([import("./components/fleet_dashboard.js"), import("./components/trend_chart.js")]);
-      const slot = $("optional-fleet-slot"); slot.hidden = false;
-      fleet?.mountFleetDashboard?.(slot, { api, trendChart: trend, onSelectVehicle: (vid) => { $("vehicle-select").value = vid; loadSessions(vid); } });
-    } catch { $("optional-fleet-slot").hidden = true; }
-  }
-
-  const on = (id, ev, f) => $(id).addEventListener(ev, f);
-  [["btn-diagnose", diagnose], ["btn-open-draft", () => openDrawer("ticket")], ["btn-cancel-turn", cancelTurn], ["btn-cancel-rail", cancelTurn], ["btn-dismiss-alert", () => setAlert(null)], ["btn-close-ticket", closeDrawers], ["btn-close-manual", closeDrawers], ["drawer-backdrop", closeDrawers]].forEach(([i, f]) => on(i, "click", f));
-  on("vehicle-select", "change", (e) => e.target.value && loadSessions(e.target.value));
-  on("session-select", "change", (e) => e.target.value && bindSelection(get().vehicleId, e.target.value));
-  on("chat-form", "submit", (e) => { e.preventDefault(); sendMsg($("chat-input").value); });
-  on("chat-input", "keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMsg($("chat-input").value); } });
-  on("quick-prompts", "click", (e) => { const b = e.target instanceof Element ? e.target.closest("[data-prompt]") : null; if (b) sendMsg(b.getAttribute("data-prompt")); });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (get().drawer) closeDrawers(); else if (voice?.isListening()) voice.cancel(); } });
-
-  (async () => {
+  (async()=>{
     render(get());
-    try {
-      const [health, vehicles] = await Promise.all([api.getHealth(), api.listVehicles()]);
-      const caps = health?.capabilities || { history_enabled: false, b3_fleet_enabled: false, voice_enabled: false }, policy = health?.confidence_policy || { warning_threshold: 0.65, min_ticket_confidence: 0.0 };
-      set({ health, caps, policy, vehicles });
-      voice = createVoiceController({
-        enabled: Boolean(caps.voice_enabled), buttonEl: $("btn-voice"), panelEl: $("voice-panel"),
-        onTranscript: (t) => { const inp = $("chat-input"); inp.value = inp.value ? `${inp.value.trim()} ${t}` : t; inp.focus(); },
-        onCommand: (c) => ({ diagnose, open_draft: () => openDrawer("ticket"), cancel: cancelTurn, clear: () => { $("chat-input").value = ""; $("chat-input").focus(); } })[c]?.(),
-      });
-      const chat = await ensureChat(), vsel = $("vehicle-select"); clearNode(vsel);
-      if (!vehicles.length) setOpt(vsel, "Нет машин");
-      else {
-        vehicles.forEach((v) => vsel.appendChild(el("option", { value: v.vehicle_id }, formatVehicleOption(v))));
-        const rv = chat?.vehicle_id || chat?.session?.vehicle_id, rs = chat?.session_id || chat?.session?.session_id;
-        const initV = rv && vehicles.some((v) => v.vehicle_id === rv) ? rv : vehicles[0].vehicle_id;
-        vsel.value = initV; await loadSessions(initV, rv ? rs : null, Boolean(rv && rs));
-      }
-      await loadOptionalViews(caps);
-    } catch (e) { setAlert(errMsg(e, "Не удалось инициализировать рабочее место.")); }
+    try{
+      const [health,vehicles]=await Promise.all([api.getHealth(),api.listVehicles()]);
+      const caps=health?.capabilities||{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy=health?.confidence_policy||{warning_threshold:0.65,min_ticket_confidence:0.0};
+      set({health,caps,policy,vehicles});
+      voice=createVoiceController({enabled:Boolean(caps.voice_enabled),buttonEl:$("btn-voice"),panelEl:$("voice-panel"),onTranscript:(t)=>{const i=$("chat-input");if(i.disabled)return;i.value=i.value?`${i.value.trim()} ${t}`:t;i.focus();},onCommand:(c)=>({diagnose:()=>{if(U.canDiagnose(get()))diagnose();},open_draft:()=>{if(U.canOpenDraft(get()))openTicket();},cancel:()=>{if(U.canCancelTurn(get(),ac!==null))cancelTurn();else voice?.cancel?.();},clear:()=>{const i=$("chat-input");if(!i.disabled){i.value="";i.focus();}}})[c]?.()});
+      const chat=await ensureChat(),vs=$("vehicle-select");U.clearNode(vs);
+      if(!vehicles.length)setOpt(vs,"Нет машин");
+      else{vehicles.forEach((v)=>vs.appendChild(el("option",{value:v.vehicle_id},U.formatVehicleOption(v))));const rv=chat?.vehicle_id||chat?.session?.vehicle_id,rs=chat?.session_id||chat?.session?.session_id,iv=rv&&vehicles.some((v)=>v.vehicle_id===rv)?rv:vehicles[0].vehicle_id;vs.value=iv;await loadSessions(iv,rv?rs:null,Boolean(rv&&rs));}
+      await loadOpt(caps);
+    }catch(e){setAlert(em(e,"Ошибка запуска."));}
   })();
 }
-if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initApp); else initApp();
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initApp);else initApp();
