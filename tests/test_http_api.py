@@ -402,7 +402,40 @@ def test_t_api_01_health_capabilities_voice_toggle_csp_and_robots(tmp_path: Path
         assert "script-src 'self'" in root.headers["Content-Security-Policy"]
         assert "noindex, nofollow" in root.headers["X-Robots-Tag"]
         assert root.headers["X-Content-Type-Options"] == "nosniff"
-        assert "<script" not in root.text.lower()
+        # Only the local ES module is allowed; inline and remote scripts remain forbidden.
+        from html.parser import HTMLParser
+
+        class ScriptAudit(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scripts: list[dict[str, str | None]] = []
+                self.inline_code: list[str] = []
+                self.in_script = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                if tag == "script":
+                    self.scripts.append(dict(attrs))
+                    self.in_script = True
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag == "script":
+                    self.in_script = False
+
+            def handle_data(self, data: str) -> None:
+                if self.in_script and data.strip():
+                    self.inline_code.append(data)
+
+        audit = ScriptAudit()
+        audit.feed(root.text)
+        assert audit.scripts == [{"type": "module", "src": "/static/js/main.js"}]
+        assert not audit.inline_code
+        directives = {
+            directive.strip() for directive in root.headers["Content-Security-Policy"].split(";")
+        }
+        assert "script-src 'self'" in directives
+        module = client.get("/static/js/main.js")
+        assert module.status_code == 200
+        assert "javascript" in module.headers["content-type"]
 
         robots = client.get("/robots.txt")
         assert robots.status_code == 200
