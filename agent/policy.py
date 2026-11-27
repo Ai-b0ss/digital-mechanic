@@ -868,8 +868,7 @@ def assess_diagnosis_policy(
     requires_ack = bool(allow_draft and (is_warning_signal or is_low_conf or is_softened_low_score))
     if requires_ack:
         warnings_list.append(
-            "Для подтверждения заявки требуется явное подтверждение предупреждения механиком "
-            "(inspection_acknowledged=True)."
+            "Для подтверждения заявки требуется явное подтверждение предупреждения механиком."
         )
 
     reason = (
