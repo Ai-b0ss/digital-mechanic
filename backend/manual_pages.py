@@ -127,16 +127,26 @@ def create_manual_pages_router(
                             cited_in_current_ctx = True
                             matching_refs.append(ref)
 
-            if not cited_in_current_ctx:
+            if not cited_in_current_ctx or not matching_refs:
                 return ("not_cited", None, None, "")
 
             manifest = retriever.get_index_manifest()
             active_index_version = manifest.index_version
-            if matching_refs and not any(ref.index_version == active_index_version for ref in matching_refs):
+            if not any(ref.index_version == active_index_version for ref in matching_refs):
                 return ("stale_index", None, None, active_index_version)
 
             page_obj = retriever.get_page_text(clean_doc_id, pdf_page)
             manual_rec = capability_port.get_manual_record(clean_doc_id)
+
+            # Guard against concurrent /select or /cancel completing while loading page content.
+            latest_session = state_store.get_chat_session(chat_id)
+            if (
+                latest_session is None
+                or latest_session.state in _INACTIVE_SESSION_STATES
+                or latest_session.context_version != session.context_version
+            ):
+                return ("not_cited", None, None, "")
+
             if page_obj is None:
                 return ("not_found", None, manual_rec, active_index_version)
             return ("ok", page_obj, manual_rec, active_index_version)
