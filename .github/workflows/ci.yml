@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, integration]
   push:
-    branches: [main]
+    branches: [main, integration]
   workflow_dispatch:
 
 permissions:
@@ -16,18 +16,26 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
-      - name: Install runtime and dev dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.in
+      - name: Set up Node.js 24
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "24"
+
+      - name: Install runtime and test dependencies
+        id: deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.in -r requirements-ingest.in
 
       - name: Run license and Git history gate
         run: python -X utf8 -B scripts/license_gate.py --check-git-history
@@ -36,23 +44,134 @@ jobs:
         run: python -X utf8 -B -m ruff check .
 
       - name: Run progressive mypy checks
+        id: mypy
         run: |
+          set -o pipefail
           targets="config contracts scripts"
           for dir in backend rag agent economics; do
             if [ -d "$dir" ]; then
               targets="$targets $dir"
             fi
           done
-          python -X utf8 -B -m mypy $targets
+          python -X utf8 -B -m mypy $targets 2>&1 | tee "$RUNNER_TEMP/mypy.log"
 
       - name: Run unit and contract test suite
-        run: python -X utf8 -B -m pytest -p no:cacheprovider -v -m "not external_pdf and not live_llm"
+        if: ${{ (success() || failure()) && steps.deps.outcome == 'success' }}
+        run: |
+          # The same pytest browser case runs in browser-e2e with Chromium installed.
+          python -X utf8 -B -m pytest -p no:cacheprovider -v -rs -m "not external_pdf and not live_llm" \
+            --deselect=tests/test_economics_and_release.py::test_t_e2e_01_to_10_playwright_browser_local_loopback
 
       - name: Audit runtime dependencies
+        if: ${{ (success() || failure()) && steps.deps.outcome == 'success' }}
         run: python -X utf8 -B -m pip_audit -r requirements.txt
 
       - name: Validate deployment configuration when present
+        id: compose
+        if: ${{ !cancelled() && hashFiles('deploy/compose.yaml') != '' }}
+        run: docker compose -f deploy/compose.yaml config --quiet
+
+      - name: Build runtime from clean checkout
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        run: docker compose -f deploy/compose.yaml build --pull --no-cache digital-mechanic
+
+      - name: Save mypy output
+        if: ${{ !cancelled() && (steps.mypy.outcome == 'success' || steps.mypy.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mypy
+          path: ${{ runner.temp }}/mypy.log
+          retention-days: 7
+
+  browser-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        id: python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 24
+        id: node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "24"
+
+      - name: Install Python test dependencies
+        id: server
+        run: python -m pip install -r requirements-dev.in
+
+      - name: Install locked Playwright dependencies
+        id: playwright
+        run: npm ci
+        working-directory: tests/e2e_browser
+
+      - name: Install Chromium and system dependencies
+        id: chromium
+        run: npx --no-install playwright install --with-deps --only-shell chromium
+        working-directory: tests/e2e_browser
+
+      - name: Run real browser against local fixture stack
+        id: e2e
         run: |
-          if [ -f deploy/compose.yaml ]; then
-            docker compose -f deploy/compose.yaml config --quiet
+          export DM_PYTHON_BIN="$(command -v python)"
+          mkdir -p "$RUNNER_TEMP/browser-pytest"
+          result=0
+          python -X utf8 -B -m pytest -p no:cacheprovider -v -rs --basetemp "$RUNNER_TEMP/browser-pytest" \
+            tests/test_economics_and_release.py::test_t_e2e_01_to_10_playwright_browser_local_loopback || result=$?
+          report=$(find "$RUNNER_TEMP/browser-pytest" -name playwright_e2e_result.json -type f -print -quit)
+          if [ -n "$report" ]; then
+            cp "$report" "$RUNNER_TEMP/browser-e2e.json"
           fi
+          exit "$result"
+
+      - name: Report browser result or reason it did not run
+        if: always()
+        env:
+          CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
+          PYTHON_RESULT: ${{ steps.python.outcome }}
+          NODE_RESULT: ${{ steps.node.outcome }}
+          SERVER_RESULT: ${{ steps.server.outcome }}
+          PLAYWRIGHT_RESULT: ${{ steps.playwright.outcome }}
+          CHROMIUM_RESULT: ${{ steps.chromium.outcome }}
+          E2E_RESULT: ${{ steps.e2e.outcome }}
+        run: |
+          {
+            printf '### Browser E2E · %s\n\n' "$GITHUB_SHA"
+            case "$E2E_RESULT" in
+              success) echo 'PASS — fixture scenarios ran in Chromium.' ;;
+              failure) echo 'FAIL — browser command returned an error. See the test log and report.' ;;
+              *)
+                echo 'BLOCKED — browser tests did not run. Setup outcomes:'
+                printf 'Checkout: %s, Python: %s, Node: %s, server deps: %s, Playwright: %s, Chromium: %s.\n' \
+                  "$CHECKOUT_RESULT" "$PYTHON_RESULT" "$NODE_RESULT" "$SERVER_RESULT" "$PLAYWRIGHT_RESULT" "$CHROMIUM_RESULT"
+                ;;
+            esac
+            echo
+            echo 'Scope: bundled fixtures. The official index, external mocks and live LLM belong to external acceptance.'
+            if [ -s "$RUNNER_TEMP/browser-e2e.json" ]; then
+              echo
+              node - "$RUNNER_TEMP/browser-e2e.json" <<'NODE'
+          const { readFileSync } = require("node:fs");
+          const { results } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          for (const { test_id, status } of results) console.log(`- ${test_id} — ${status}`);
+          NODE
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save fixture browser report
+        if: always() && steps.e2e.outcome != 'skipped' && steps.e2e.outcome != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: browser-e2e
+          path: ${{ runner.temp }}/browser-e2e.json
+          if-no-files-found: warn
+          retention-days: 7

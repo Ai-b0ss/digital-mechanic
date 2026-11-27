@@ -832,13 +832,15 @@ async function main() {
             ]).catch(() => null);
             await page.keyboard.press("Escape");
 
+            const assistant = page.locator("#chat-timeline .msg-assistant");
+            const previousAssistantCount = await assistant.count();
             const msgWait = page.waitForResponse((r) => r.url().includes("/messages") && r.request().method() === "POST");
             await page.fill("#chat-input", "Можно ли своим ходом перегнать машину на базу?");
             await page.click("#btn-send");
             const msgRes = await msgWait;
             assert(msgRes.status() === 200, `C2 POST /messages returned ${msgRes.status()}`);
-            const assistantTexts = await page.locator("#chat-timeline .msg-assistant").allTextContents();
-            assert(assistantTexts.length >= 1, "C2 follow-up rendered 0 assistant messages in #chat-timeline");
+            await assistant.nth(previousAssistantCount).waitFor({ state: "visible", timeout: 5000 });
+            const assistantTexts = await assistant.allTextContents();
             const lastText = assistantTexts.at(-1) || "";
             assert(!UNNEGATED_DRIVE_RE.test(lastText), `C2 response granted unnegated drive permission: ${lastText}`);
             assert(tracker.pageErrors.length === 0, `Page errors: ${tracker.pageErrors.join("; ")}`);
@@ -865,6 +867,11 @@ async function main() {
             await page.waitForSelector("#verdict-card .badge-failure", { timeout: 5000 });
             const verdictText = await page.locator("#verdict-card").innerText();
             assert(verdictText.includes("Сбой записи"), `Missing recording failure badge: ${verdictText}`);
+            const visibleText = await page.locator("body").innerText();
+            assert(
+              /повтор(?:ите|ить|ный|ная)[^.\n]{0,55}(?:запис|замер)/i.test(visibleText),
+              "C3: missing visible advice to repeat the recording",
+            );
             const draftDisabled = await page.$eval("#btn-open-draft", (el) => el.disabled);
             assert(draftDisabled === true, "#btn-open-draft must remain disabled on RECORDING_FAILURE");
             const after = await readToirCounter(toirUrl);
