@@ -243,7 +243,11 @@ class MockLLM(http.server.BaseHTTPRequestHandler):
         tools = req.get("tools") or []
         tool_names = {t.get("function", {}).get("name") for t in tools if isinstance(t, dict)}
         user_text = "\\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
-        low = user_text.lower()
+        if "<untrusted_user_message>" in user_text:
+            mechanic_text = user_text.split("<untrusted_user_message>", 1)[1].split("</untrusted_user_message>", 1)[0]
+        else:
+            mechanic_text = user_text
+        low = mechanic_text.lower()
         has_ml = "'tool': 'get_ml_diagnosis'" in user_text
         has_search = "'tool': 'search_manual_evidence'" in user_text
         has_draft = "'tool': 'prepare_ticket_draft'" in user_text
@@ -1060,19 +1064,43 @@ async function main() {
         await runScenario("T-E2E-08", "Contradictory YaMZ-236 manuals dual-source conflict card", toirUrl, async () => {
           const { context, page, tracker } = await openFreshWorkbench(browser, baseUrl);
           try {
+            const before = await readToirCounter(toirUrl);
             const [vid, sid] = targets.g1Vehicle;
             await selectVehicleAndSession(page, vid, sid);
-            const mWait = page.waitForResponse((r) => r.url().includes("/messages"));
+            const mWait = page.waitForResponse((r) => r.url().includes("/messages") && r.request().method() === "POST");
             await page.fill("#chat-input", "Через сколько минут после остановки проверять тепловые зазоры клапанов ЯМЗ-236М2?");
             await page.click("#btn-send");
             const mRes = await mWait;
             assert(mRes.status() === 200, `Conflict message returned ${mRes.status()}`);
+            const mBody = await mRes.json();
+            const apiConflicts = mBody?.sections?.source_conflicts || [];
+            assert(apiConflicts.length >= 1, "Expected sections.source_conflicts in POST /messages response");
+            await page.waitForSelector("#chat-timeline .conflict-card", { timeout: 5000 });
             const conflictCards = await page.locator("#chat-timeline .conflict-card").count();
             assert(conflictCards >= 1, "Expected rendered .conflict-card in #chat-timeline for dual-source contradiction");
-            const cardText = await page.locator("#chat-timeline .conflict-card").first().innerText();
+            const firstCard = page.locator("#chat-timeline .conflict-card").first();
+            const cardText = await firstCard.innerText();
             assert(cardText.includes("236-3902150-Б РЭ") && cardText.includes("236.01.01 РК"), `Missing both manual designations: ${cardText}`);
+            assert(/холодн/i.test(cardText), `Missing conservative cold-engine guidance in conflict card: ${cardText}`);
+            assert(/специалист/i.test(cardText), `Missing specialist clarification guidance in conflict card: ${cardText}`);
+
+            const cardButtons = firstCard.locator(".citation-pill");
+            const cardBtnCount = await cardButtons.count();
+            assert(cardBtnCount >= 2, `Expected citation buttons for both manuals in conflict card, got ${cardBtnCount}`);
+            for (let idx = 0; idx < 2; idx += 1) {
+              const pageRespWait = page.waitForResponse((r) => r.url().includes("/api/v1/manuals/") && r.request().method() === "GET");
+              await cardButtons.nth(idx).click();
+              const pageResp = await pageRespWait;
+              assert(pageResp.status() === 200, `Conflict manual citation ${idx + 1} returned HTTP ${pageResp.status()}`);
+              await page.waitForSelector("#manual-drawer:not([hidden]) .manual-excerpt", { timeout: 5000 });
+              await page.keyboard.press("Escape");
+              await page.waitForSelector("#manual-drawer", { state: "hidden", timeout: 5000 });
+            }
+
+            const after = await readToirCounter(toirUrl);
+            if (before && after) assert(after.count === before.count, "TOiR POST triggered during conflict Q&A");
             assert(tracker.pageErrors.length === 0, `Page errors: ${tracker.pageErrors.join("; ")}`);
-            return { conflict_cards: conflictCards };
+            return { conflict_cards: conflictCards, api_conflicts: apiConflicts.length, citation_buttons_verified: 2 };
           } finally {
             await context.close();
           }
