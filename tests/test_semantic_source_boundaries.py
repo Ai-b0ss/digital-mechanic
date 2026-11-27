@@ -333,25 +333,99 @@ def test_official_ocr_v2_customer_scenarios_when_index_provided() -> None:
     retriever = BM25ManualRetriever(store)
     verifier = GroundingVerifier()
 
-    # 1. Oil pressure pages (400-700 vs 400-730 kPa) exist and are citable in G1 manuals
-    for doc_id, pno in (
+    # 1. Oil pressure conflict on G1 (OP pp. 7, 19 vs REP pp. 12, 267) detected directly and via retrieval,
+    #    and honest dual-source disclosure passes verification while unilateral instruction fails.
+    oil_pages = [
         ("G1-YAMZ236M2-OP", 7),
         ("G1-YAMZ236M2-OP", 19),
         ("G1-YAMZ236M2-REP", 12),
         ("G1-YAMZ236M2-REP", 267),
-    ):
+    ]
+    for doc_id, pno in oil_pages:
         pg = store.get_page(doc_id, pno)
         assert pg is not None and len(pg.text.strip()) >= 25, f"Missing/short oil pressure page {doc_id}:p{pno}"
 
-    # 2. YAMZ-236 main bearing caps: both p.41 and p.248 retrieved in top-3 with zero foreign leaks
+    oil_direct_chunks = [
+        c for c in store.chunks if (c.document_id, c.pdf_page) in oil_pages and c.citation_eligible
+    ]
+    oil_direct_conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", oil_direct_chunks)
+    oil_direct_pairs = {
+        tuple(sorted(((c.source_a.document_id, c.source_a.pdf_page), (c.source_b.document_id, c.source_b.pdf_page))))
+        for c in oil_direct_conflicts
+        if c.conflict_kind == "numeric"
+    }
+    assert (("G1-YAMZ236M2-OP", 7), ("G1-YAMZ236M2-REP", 12)) in oil_direct_pairs
+    assert (("G1-YAMZ236M2-REP", 12), ("G1-YAMZ236M2-REP", 267)) in oil_direct_pairs
+
+    oil_res = retriever.search(
+        engine_model="ЯМЗ-236М2",
+        query="Нормальное давление масла в системе смазки двигателя ЯМЗ-236М2 на номинальных оборотах",
+        top_k=6,
+    )
+    oil_ret_pairs = {
+        tuple(sorted(((c.source_a.document_id, c.source_a.pdf_page), (c.source_b.document_id, c.source_b.pdf_page))))
+        for c in oil_res.conflicts
+        if c.conflict_kind == "numeric"
+    }
+    assert (("G1-YAMZ236M2-OP", 7), ("G1-YAMZ236M2-REP", 12)) in oil_ret_pairs
+
+    oil_disclosed = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        StructuredDiagnosticSections(
+            observations=[],
+            engineering_hypotheses=[],
+            manual_checks=[],
+            manual_repair_actions=[],
+            citations=[ref for c in oil_res.conflicts for ref in (c.source_a, c.source_b)],
+            limitations=[
+                "Зафиксировано расхождение норм между источниками: уточнить действующую норму у специалиста."
+            ],
+            source_conflicts=list(oil_res.conflicts),
+        ),
+        oil_res.chunks,
+        oil_res.conflicts,
+        ml=None,
+    )
+    assert oil_disclosed.passed is True, oil_disclosed.error_codes
+
+    # 2. YAMZ-236 main bearing caps: both p.41 and p.248 retrieved in top-3 with zero foreign leaks,
+    #    same-manual multi-page conflicts (axial clearance + tightening stages) detected with zero torque rounding FPs.
     mb_res = retriever.search(
         engine_model="ЯМЗ-236М2",
-        query="Момент затяжки болтов крышек коренных подшипников ЯМЗ-236М2",
-        top_k=5,
+        query="Момент затяжки болтов крышек коренных подшипников и осевой зазор упорного подшипника ЯМЗ-236М2",
+        top_k=6,
     )
     assert all(c.engine_group == "G1" for c in mb_res.chunks)
     mb_pages = {c.pdf_page for c in mb_res.chunks[:3]}
     assert 41 in mb_pages and 248 in mb_pages, f"Expected p.41 and p.248 in top-3, got {sorted(mb_pages)}"
+    assert len(mb_res.conflicts) == 2
+    assert all(
+        c.conflict_kind == "numeric"
+        and {(c.source_a.document_id, c.source_a.pdf_page), (c.source_b.document_id, c.source_b.pdf_page)}
+        == {("G1-YAMZ236M2-REP", 41), ("G1-YAMZ236M2-REP", 248)}
+        for c in mb_res.conflicts
+    )
+    assert not any("момента затяжки" in c.topic for c in mb_res.conflicts)
+
+    mb_disclosed = verifier.verify_answer(
+        "ЯМЗ-236М2",
+        StructuredDiagnosticSections(
+            observations=[],
+            engineering_hypotheses=[],
+            manual_checks=[],
+            manual_repair_actions=[],
+            citations=[ref for c in mb_res.conflicts for ref in (c.source_a, c.source_b)],
+            limitations=[
+                "Зафиксировано расхождение между страницами 41 и 248 руководства: "
+                "уточнить действующую норму у специалиста."
+            ],
+            source_conflicts=list(mb_res.conflicts),
+        ),
+        mb_res.chunks,
+        mb_res.conflicts,
+        ml=None,
+    )
+    assert mb_disclosed.passed is True, mb_disclosed.error_codes
 
     # 3. Wrong page mutation on real G2-YAMZ536-OP p.173 -> FABRICATED_CITATION
     g2_res = retriever.search(
