@@ -38,12 +38,15 @@ from agent.orchestrator import (
     is_executable_procedural_step,
 )
 from agent.policy import (
+    EvidenceGateResult,
     assess_diagnosis_policy,
     detect_foreign_engine_mention,
     detect_polarity_conflicts,
     detect_tool_override_attempt,
+    evaluate_evidence_gate,
     get_confidence_policy_metadata,
     has_unnegated_drive_permission,
+    resolve_engine_group,
     sanitize_untrusted_excerpt,
     sanitize_untrusted_field,
     validate_confirmation_policy,
@@ -136,6 +139,8 @@ _CHAT_FORBIDDEN_STATES: frozenset[SessionState] = frozenset(
         SessionState.IDLE,
         SessionState.FETCHING_DIAGNOSIS,
         SessionState.SUBMITTING,
+        SessionState.SERVICE_ERROR,
+        SessionState.CANCELLED,
         SessionState.CLOSED,
     }
 )
@@ -771,6 +776,180 @@ def _select_quote_in_chunk(chunk: EvidenceChunk, claim_text: str) -> str | None:
     return best[:240]
 
 
+_DRAFT_TOPIC_STOP_STEMS: frozenset[str] = frozenset(
+    {
+        "шум",
+        "стук",
+        "вибр",
+        "двиг",
+        "двигател",
+        "мотор",
+        "провер",
+        "помех",
+        "сигнал",
+        "отклонен",
+        "неисправн",
+        "дефект",
+        "работ",
+        "состоян",
+        "признак",
+        "узел",
+        "механизм",
+        "систем",
+        "запис",
+        "модел",
+        "аномал",
+        "высок",
+        "низк",
+        "повышен",
+        "требу",
+        "рекоменд",
+        "ямз",
+        "змз",
+        "руководств",
+        "страниц",
+        "обслуживан",
+        "осмотр",
+        "контрол",
+        "выполн",
+        "провод",
+        "норм",
+        "величин",
+        "составля",
+        "должн",
+        "допуска",
+        "разреша",
+        "запреща",
+        "следу",
+        "необход",
+        "нужн",
+        "можн",
+        "нельз",
+        "мен",
+        "бол",
+        "ран",
+        "поздн",
+        "через",
+        "посл",
+        "перед",
+        "прогрет",
+        "холодн",
+        "горяч",
+        "остановлен",
+        "остановк",
+        "минут",
+        "мин",
+        "сраз",
+        "течен",
+        "услов",
+        "такж",
+        "тольк",
+        "врем",
+        "эксплуатац",
+        "ремонт",
+        "техническ",
+    }
+)
+
+
+def _extract_non_generic_stems(text: str) -> set[str]:
+    from rag.text_norm import tokenize_and_stem
+
+    return {
+        stem
+        for stem in tokenize_and_stem(text)
+        if len(stem) >= 3
+        and not any(ch.isdigit() for ch in stem)
+        and stem not in _DRAFT_TOPIC_STOP_STEMS
+    }
+
+
+def _collect_draft_ref_chunk_ids(draft: TicketDraft | None) -> set[str]:
+    if draft is None:
+        return set()
+    ids: set[str] = {ref.chunk_id for ref in draft.references}
+    for item in draft.operation_evidence:
+        for ref in item.references:
+            ids.add(ref.chunk_id)
+    if (
+        draft.urgency_rationale.explicit_dispatch_prohibition
+        and draft.urgency_rationale.prohibition_reference is not None
+    ):
+        ids.add(draft.urgency_rationale.prohibition_reference.chunk_id)
+    return ids
+
+
+def _scope_draft_evidence(
+    *,
+    full_chunks: Sequence[EvidenceChunk],
+    engine_model: str,
+    ml: MLDiagnosis,
+    capability_port: EngineCapabilityPort,
+    draft: TicketDraft | None = None,
+    extra_draft: TicketDraft | None = None,
+) -> tuple[list[EvidenceChunk], list[SourceConflict], EvidenceGateResult]:
+    """Scope session evidence and polarity conflicts to chunks applicable to the draft and pinned ML unit.
+
+    Retains all chunks explicitly referenced by the draft(s) plus same-engine verified chunks
+    sharing at least two non-generic technical stems, preserving same-unit sibling conflicts
+    while keeping unrelated session Q&A chunks out of the draft verification scope.
+    """
+    expected_group = resolve_engine_group(engine_model, capability_port)
+    gate = evaluate_evidence_gate(
+        full_chunks,
+        engine_model=engine_model,
+        ml=ml,
+        capability_port=capability_port,
+    )
+    referenced_ids = _collect_draft_ref_chunk_ids(draft) | _collect_draft_ref_chunk_ids(extra_draft)
+    draft_cited_chunks = [chunk for chunk in full_chunks if chunk.chunk_id in referenced_ids]
+
+    if draft_cited_chunks:
+        draft_stems: set[str] = set()
+        for chunk in draft_cited_chunks:
+            draft_stems.update(_extract_non_generic_stems(f"{chunk.breadcrumb} {chunk.text}"))
+        for d_obj in (draft, extra_draft):
+            if d_obj is not None:
+                for op in d_obj.operations:
+                    draft_stems.update(_extract_non_generic_stems(op))
+
+        scoped_by_id: dict[str, EvidenceChunk] = {chunk.chunk_id: chunk for chunk in draft_cited_chunks}
+        for chunk in full_chunks:
+            if chunk.chunk_id in scoped_by_id:
+                continue
+            if chunk.engine_group != expected_group or not (chunk.provenance_verified and chunk.citation_eligible):
+                continue
+            ch_stems = _extract_non_generic_stems(f"{chunk.breadcrumb} {chunk.text}")
+            if len(draft_stems & ch_stems) >= 2:
+                scoped_by_id[chunk.chunk_id] = chunk
+        scoped_chunks = list(scoped_by_id.values())
+    else:
+        ml_stems = _extract_non_generic_stems(f"{ml.anomaly_title or ''} {ml.description or ''}")
+        applicable = list(gate.applicable_chunks)
+        if ml_stems and len(applicable) > 1:
+            strong = [
+                chunk
+                for chunk in applicable
+                if len(ml_stems & _extract_non_generic_stems(f"{chunk.breadcrumb} {chunk.text}")) >= 2
+            ]
+            scoped_chunks = strong if strong else applicable
+        else:
+            scoped_chunks = applicable
+
+    pol_conflicts = detect_polarity_conflicts(
+        scoped_chunks,
+        engine_model=engine_model,
+        capability_port=capability_port,
+    )
+    scoped_gate = evaluate_evidence_gate(
+        scoped_chunks,
+        engine_model=engine_model,
+        ml=ml,
+        capability_port=capability_port,
+    )
+    return scoped_chunks, pol_conflicts, scoped_gate
+
+
 def _rebind_patched_operations(
     *,
     candidate_operations: Sequence[str] | None,
@@ -779,9 +958,18 @@ def _rebind_patched_operations(
     ml: MLDiagnosis,
     full_chunks: Sequence[EvidenceChunk],
     verifier: VerifierPort,
+    capability_port: EngineCapabilityPort,
 ) -> tuple[list[str], list[GroundedItem]]:
-    """Bind edited operations strictly to server-verified chunks without accepting client attestations."""
-    chunk_map = {chunk.chunk_id: chunk for chunk in full_chunks}
+    """Bind edited operations strictly to server-verified locked-engine chunks without client proofs."""
+    from rag.verifier import classify_grounded_item_kind
+
+    expected_group = resolve_engine_group(engine_model, capability_port)
+    locked_chunks = [
+        chunk
+        for chunk in full_chunks
+        if chunk.engine_group == expected_group and chunk.provenance_verified and chunk.citation_eligible
+    ]
+    chunk_map = {chunk.chunk_id: chunk for chunk in locked_chunks}
     if candidate_operations is None:
         rebound_existing: list[GroundedItem] = []
         for item in existing.operation_evidence:
@@ -815,8 +1003,9 @@ def _rebind_patched_operations(
         )
 
     existing_by_norm = {_norm_ws(item.text): item for item in existing.operation_evidence}
-    extracted = verifier.extract_verified_checks(engine_model, ml, list(full_chunks), [])
+    extracted = verifier.extract_verified_checks(engine_model, ml, list(locked_chunks), [])
     extracted_by_norm = {_norm_ws(item.text): item for item in extracted}
+    atomic_verifier = getattr(verifier, "verify_atomic_claim", None)
 
     rebound_items: list[GroundedItem] = []
     for raw_op in candidate_operations:
@@ -824,7 +1013,7 @@ def _rebind_patched_operations(
         if (
             not op
             or not is_executable_procedural_step(op)
-            or has_inline_citation_leak(op, full_chunks)
+            or has_inline_citation_leak(op, locked_chunks)
             or detect_tool_override_attempt(op)
             or detect_foreign_engine_mention(op, engine_model)
             or has_unnegated_drive_permission(op)
@@ -836,6 +1025,16 @@ def _rebind_patched_operations(
                 retryable=False,
                 details={"invalid_operation": op[:160]},
             )
+        detected_kind = classify_grounded_item_kind(op)
+        if detected_kind not in {"check", "repair_action"}:
+            raise APIError(
+                status_code=422,
+                code="DRAFT_VERIFICATION_FAILED",
+                message_ru="Операция в черновике должна описывать исполнимую проверку или ремонтное действие.",
+                retryable=False,
+                details={"invalid_operation": op[:160]},
+            )
+
         norm = _norm_ws(op)
         matched_item = existing_by_norm.get(norm) or extracted_by_norm.get(norm)
         if matched_item is not None:
@@ -849,25 +1048,22 @@ def _rebind_patched_operations(
                     GroundedItem(
                         text=op,
                         references=refs,
-                        item_kind=matched_item.item_kind,
+                        item_kind=matched_item.item_kind if matched_item.item_kind == detected_kind else detected_kind,
                         required_conditions=list(matched_item.required_conditions),
                     )
                 )
                 continue
 
-        # Bind mechanic-rephrased executable operation strictly to best matching live chunk in session evidence.
+        # Bind mechanic-rephrased executable operation strictly to locked-engine live session evidence.
         op_stems = {w[:5] for w in re.findall(r"[a-zа-яё0-9]{4,}", norm)}
-        best_chunk: EvidenceChunk | None = None
-        best_overlap = 0
-        for chunk in full_chunks:
-            if not (chunk.provenance_verified and chunk.citation_eligible):
-                continue
+        scored_candidates: list[tuple[int, EvidenceChunk]] = []
+        for chunk in locked_chunks:
             chunk_low = _norm_ws(chunk.text)
             overlap = sum(1 for st in op_stems if st in chunk_low)
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best_chunk = chunk
-        if best_chunk is None or best_overlap < 2:
+            if overlap >= 2:
+                scored_candidates.append((overlap, chunk))
+        scored_candidates.sort(key=lambda pair: pair[0], reverse=True)
+        if not scored_candidates:
             raise APIError(
                 status_code=422,
                 code="DRAFT_VERIFICATION_FAILED",
@@ -875,6 +1071,22 @@ def _rebind_patched_operations(
                 retryable=False,
                 details={"unverified_operation": op[:160]},
             )
+
+        best_chunk = scored_candidates[0][1]
+        if callable(atomic_verifier):
+            for _, cand_chunk in scored_candidates:
+                verdict = atomic_verifier(
+                    op,
+                    engine_model=engine_model,
+                    cited_chunks=[cand_chunk],
+                    all_retrieved=locked_chunks,
+                    ml=ml,
+                    require_action=True,
+                )
+                if getattr(verdict, "attested", False):
+                    best_chunk = cand_chunk
+                    break
+
         quote = _select_quote_in_chunk(best_chunk, op)
         if not quote:
             raise APIError(
@@ -887,7 +1099,7 @@ def _rebind_patched_operations(
             GroundedItem(
                 text=op,
                 references=[best_chunk.to_ticket_reference(verbatim_quote=quote)],
-                item_kind="check",
+                item_kind=detected_kind,
                 required_conditions=[],
             )
         )
@@ -1333,7 +1545,7 @@ def create_app(
                     raise APIError(
                         status_code=409,
                         code="INVALID_STATE_TRANSITION",
-                        message_ru=f"Переход состояния запрещён: {exc}",
+                        message_ru="Смена контекста недопустима в текущем состоянии сессии.",
                         retryable=False,
                     ) from exc
                 except ContextVersionConflictError as exc:
@@ -1446,6 +1658,35 @@ def create_app(
                     raise
 
             outcome = await anyio.to_thread.run_sync(_run_diag)
+
+            def _post_diag_sync() -> ChatSession | None:
+                with container.get_chat_lock(chat_id):
+                    cur = container.state_store.get_chat_session(chat_id)
+                    if cur is None:
+                        return None
+                    if outcome.status == "cancelled":
+                        if cur.context_version == pinned_cv and cur.state in CANCELLABLE_STATES:
+                            cur = container.state_store.transition_state(
+                                chat_id,
+                                SessionState.CANCELLED,
+                                expected_context_version=pinned_cv,
+                            )
+                        return cur
+                    if outcome.status == "timeout" and cur.context_version == pinned_cv:
+                        if cur.state == SessionState.FETCHING_DIAGNOSIS:
+                            cur = container.state_store.transition_state(
+                                chat_id,
+                                SessionState.SERVICE_ERROR,
+                                expected_context_version=pinned_cv,
+                            )
+                        return cur
+                    if outcome.ml is not None and cur.context_version == pinned_cv:
+                        container.save_pinned_ml(chat_id, context_version=pinned_cv, ml=outcome.ml)
+                    if outcome.evidence and cur.context_version == pinned_cv:
+                        container.record_evidence(chat_id, pinned_cv, outcome.evidence)
+                    return container.state_store.get_chat_session(chat_id)
+
+            fresh = await anyio.to_thread.run_sync(_post_diag_sync)
         except (StaleContextError, ContextVersionConflictError) as exc:
             raise APIError(
                 status_code=409,
@@ -1457,40 +1698,12 @@ def create_app(
             raise APIError(
                 status_code=409,
                 code="INVALID_STATE_TRANSITION",
-                message_ru=f"Недопустимый переход состояния во время диагностики: {exc}",
+                message_ru="Недопустимый переход состояния во время диагностики.",
                 retryable=False,
             ) from exc
         finally:
             container.end_turn(chat_id, handle)
 
-        def _post_diag_sync() -> ChatSession | None:
-            with container.get_chat_lock(chat_id):
-                cur = container.state_store.get_chat_session(chat_id)
-                if cur is None:
-                    return None
-                if outcome.status == "cancelled":
-                    if cur.context_version == pinned_cv and cur.state in CANCELLABLE_STATES:
-                        cur = container.state_store.transition_state(
-                            chat_id,
-                            SessionState.CANCELLED,
-                            expected_context_version=pinned_cv,
-                        )
-                    return cur
-                if outcome.status == "timeout" and cur.context_version == pinned_cv:
-                    if cur.state == SessionState.FETCHING_DIAGNOSIS:
-                        cur = container.state_store.transition_state(
-                            chat_id,
-                            SessionState.SERVICE_ERROR,
-                            expected_context_version=pinned_cv,
-                        )
-                    return cur
-                if outcome.ml is not None and cur.context_version == pinned_cv:
-                    container.save_pinned_ml(chat_id, context_version=pinned_cv, ml=outcome.ml)
-                if outcome.evidence and cur.context_version == pinned_cv:
-                    container.record_evidence(chat_id, pinned_cv, outcome.evidence)
-                return container.state_store.get_chat_session(chat_id)
-
-        fresh = await anyio.to_thread.run_sync(_post_diag_sync)
         final_state = fresh.state if fresh is not None else outcome.final_state
 
         if outcome.status == "budget_exhausted":
@@ -1565,10 +1778,22 @@ def create_app(
                 retryable=False,
             )
         if session.state in _CHAT_FORBIDDEN_STATES:
+            if session.state == SessionState.CANCELLED:
+                forbidden_msg = (
+                    "Отправка сообщения недоступна в отменённом состоянии сессии; "
+                    "повторите диагностику или выберите ТС и сессию заново."
+                )
+            elif session.state == SessionState.SERVICE_ERROR:
+                forbidden_msg = (
+                    "Отправка сообщения недоступна после ошибки сервиса диагностики; "
+                    "повторите диагностику или выберите ТС и сессию заново."
+                )
+            else:
+                forbidden_msg = "Отправка сообщения недоступна в текущем состоянии сессии."
             raise APIError(
                 status_code=409,
                 code="INVALID_STATE_TRANSITION",
-                message_ru=f"Отправка сообщения недоступна в состоянии '{session.state.value}'.",
+                message_ru=forbidden_msg,
                 retryable=False,
                 details={"state": session.state.value},
             )
@@ -1584,18 +1809,31 @@ def create_app(
         pinned_cv = session.context_version
         try:
             def _run_chat() -> TurnOutcome:
-                user_msg = ChatMessage(
-                    message_id=0,
-                    chat_id=chat_id,
-                    context_version=pinned_cv,
-                    role="user",
-                    content=payload.content,
-                    sections=None,
-                    cited_pages=[],
-                    correlation_id=correlation_id,
-                    created_at=_utc_now_iso(),
-                )
-                container.state_store.append_message(chat_id, user_msg)
+                with container.get_chat_lock(chat_id):
+                    cur_sess = container.state_store.get_chat_session(chat_id)
+                    if cur_sess is None:
+                        raise APIError(
+                            status_code=404,
+                            code="NOT_FOUND",
+                            message_ru="Чат-сессия не найдена.",
+                            retryable=False,
+                        )
+                    if cur_sess.context_version != pinned_cv:
+                        raise ContextVersionConflictError("Session context changed before message append")
+                    if cur_sess.state in _CHAT_FORBIDDEN_STATES:
+                        raise InvalidStateTransitionError("Chat message forbidden in current session state")
+                    user_msg = ChatMessage(
+                        message_id=0,
+                        chat_id=chat_id,
+                        context_version=pinned_cv,
+                        role="user",
+                        content=payload.content,
+                        sections=None,
+                        cited_pages=[],
+                        correlation_id=correlation_id,
+                        created_at=_utc_now_iso(),
+                    )
+                    container.state_store.append_message(chat_id, user_msg)
                 existing_ml = container.load_pinned_ml(chat_id)
                 existing_chunks = container.collect_session_evidence_chunks(
                     chat_id=chat_id,
@@ -1653,6 +1891,164 @@ def create_app(
                     raise
 
             outcome = await anyio.to_thread.run_sync(_run_chat)
+
+            # Post-turn persistence, scoped evidence verification of any prepared draft, and durable honest history.
+            def _post_chat_sync() -> tuple[ChatSession | None, str, str, TicketDraft | None, list[str]]:
+                eff_status: str = outcome.status
+                eff_content: str = outcome.content
+                eff_draft: TicketDraft | None = outcome.prepared_draft
+                eff_errors: list[str] = list(outcome.errors)
+
+                with container.get_chat_lock(chat_id):
+                    cur = container.state_store.get_chat_session(chat_id)
+                    if cur is None:
+                        return None, eff_status, eff_content, None, eff_errors
+
+                    if eff_status == "cancelled":
+                        if cur.context_version == pinned_cv and cur.state in CANCELLABLE_STATES:
+                            cur = container.state_store.transition_state(
+                                chat_id,
+                                SessionState.CANCELLED,
+                                expected_context_version=pinned_cv,
+                            )
+                        return cur, "cancelled", eff_content, None, eff_errors
+
+                    if eff_status == "timeout":
+                        if cur.context_version == pinned_cv and cur.state == SessionState.FETCHING_DIAGNOSIS:
+                            cur = container.state_store.transition_state(
+                                chat_id,
+                                SessionState.SERVICE_ERROR,
+                                expected_context_version=pinned_cv,
+                            )
+                        return cur, "timeout", eff_content, None, eff_errors
+
+                    if outcome.ml is not None and cur.context_version == pinned_cv:
+                        container.save_pinned_ml(chat_id, context_version=pinned_cv, ml=outcome.ml)
+                    if outcome.evidence and cur.context_version == pinned_cv:
+                        container.record_evidence(chat_id, pinned_cv, outcome.evidence)
+
+                    def _persist_corrective_message(cur_session: ChatSession, text: str) -> None:
+                        if cur_session.context_version != pinned_cv:
+                            return
+                        if cur_session.state in {SessionState.CLOSED, SessionState.CANCELLED}:
+                            return
+                        try:
+                            container.state_store.append_message(
+                                chat_id,
+                                ChatMessage(
+                                    message_id=0,
+                                    chat_id=chat_id,
+                                    context_version=pinned_cv,
+                                    role="assistant",
+                                    content=text,
+                                    sections=StructuredDiagnosticSections(
+                                        observations=[],
+                                        engineering_hypotheses=[],
+                                        manual_checks=[],
+                                        manual_repair_actions=[],
+                                        citations=[],
+                                        limitations=[text],
+                                        source_conflicts=[],
+                                        evidence_gap=None,
+                                    ),
+                                    cited_pages=[],
+                                    correlation_id=correlation_id,
+                                    created_at=_utc_now_iso(),
+                                ),
+                            )
+                        except (InvalidStateTransitionError, ContextVersionConflictError):
+                            pass
+
+                    # Fail closed if draft registration/verification or draft tool failed.
+                    if eff_draft is not None:
+                        rejected_draft_id = eff_draft.draft_id
+                        full_chunks = container.collect_session_evidence_chunks(
+                            chat_id=chat_id,
+                            context_version=pinned_cv,
+                            engine_model=cur.engine_model,
+                            ml=outcome.ml,
+                            draft=eff_draft,
+                            allow_cold_search=False,
+                        )
+                        registration_ok = False
+                        reg_error = "DRAFT_REGISTRATION_FAILED"
+                        try:
+                            persisted = container.state_store.load_draft(chat_id, eff_draft.draft_id)
+                            if (
+                                persisted is not None
+                                and persisted.context_version == pinned_cv
+                                and persisted.verify_version_hash()
+                                and outcome.ml is not None
+                                and cur.engine_model is not None
+                            ):
+                                scoped_chunks, conflicts, _ = _scope_draft_evidence(
+                                    full_chunks=full_chunks,
+                                    engine_model=cur.engine_model,
+                                    ml=outcome.ml,
+                                    capability_port=container.capability_port,
+                                    draft=persisted,
+                                )
+                                ver = container.verifier.verify_ticket_draft(
+                                    cur.engine_model,
+                                    persisted,
+                                    scoped_chunks,
+                                    ml=outcome.ml,
+                                )
+                                if ver.passed and not ver.conflicts and not conflicts and ver.evidence_gap is None:
+                                    eff_draft = persisted
+                                    registration_ok = True
+                                else:
+                                    reg_error = ",".join(ver.error_codes) or "DRAFT_VERIFICATION_FAILED"
+                            else:
+                                reg_error = "DRAFT_NOT_PERSISTED"
+                        except Exception:
+                            reg_error = "DRAFT_REGISTRATION_EXCEPTION"
+
+                        if not registration_ok:
+                            eff_draft = None
+                            eff_status = "insufficient_evidence"
+                            eff_errors = list(dict.fromkeys([*eff_errors, reg_error]))
+                            eff_content = (
+                                "Черновик заявки не прошёл серверную проверку регистрации и доказательств; "
+                                "черновик не зарегистрирован и отправка в ТОиР недоступна."
+                            )
+                            if cur.context_version == pinned_cv:
+                                if is_transition_allowed(cur.state, SessionState.INSUFFICIENT_EVIDENCE):
+                                    cur = container.state_store.transition_state(
+                                        chat_id,
+                                        SessionState.INSUFFICIENT_EVIDENCE,
+                                        expected_context_version=pinned_cv,
+                                        active_draft_id="",
+                                    )
+                                elif (
+                                    cur.active_draft_id == rejected_draft_id
+                                    and is_transition_allowed(cur.state, cur.state)
+                                ):
+                                    cur = container.state_store.transition_state(
+                                        chat_id,
+                                        cur.state,
+                                        expected_context_version=pinned_cv,
+                                        active_draft_id="",
+                                    )
+                                _persist_corrective_message(cur, eff_content)
+                    elif eff_status == "completed" and (
+                        "prepare_ticket_draft" in outcome.trace.tools_failed
+                        or "prepare_ticket_draft" in outcome.trace.tools_rejected
+                    ):
+                        eff_status = "insufficient_evidence"
+                        eff_errors = list(dict.fromkeys([*eff_errors, "DRAFT_TOOL_FAILED"]))
+                        eff_content = (
+                            "Не удалось подготовить и зарегистрировать проверенный черновик заявки; "
+                            "выполните очную дефектовку по руководству двигателя."
+                        )
+                        _persist_corrective_message(cur, eff_content)
+
+                    fresh_cur = container.state_store.get_chat_session(chat_id)
+                    return fresh_cur, eff_status, eff_content, eff_draft, eff_errors
+
+            fresh, eff_status, eff_content, verified_draft, eff_errors = await anyio.to_thread.run_sync(
+                _post_chat_sync
+            )
         except (StaleContextError, ContextVersionConflictError) as exc:
             raise APIError(
                 status_code=409,
@@ -1664,121 +2060,12 @@ def create_app(
             raise APIError(
                 status_code=409,
                 code="INVALID_STATE_TRANSITION",
-                message_ru=f"Операция недопустима в текущем состоянии сессии: {exc}",
+                message_ru="Операция недопустима в текущем состоянии сессии.",
                 retryable=False,
             ) from exc
         finally:
             container.end_turn(chat_id, handle)
 
-        # Post-turn persistence, full-evidence verification of any prepared draft, and honest fail-closed status.
-        def _post_chat_sync() -> tuple[ChatSession | None, str, str, TicketDraft | None, list[str]]:
-            eff_status: str = outcome.status
-            eff_content: str = outcome.content
-            eff_draft: TicketDraft | None = outcome.prepared_draft
-            eff_errors: list[str] = list(outcome.errors)
-
-            with container.get_chat_lock(chat_id):
-                cur = container.state_store.get_chat_session(chat_id)
-                if cur is None:
-                    return None, eff_status, eff_content, None, eff_errors
-
-                if eff_status == "cancelled":
-                    if cur.context_version == pinned_cv and cur.state in CANCELLABLE_STATES:
-                        cur = container.state_store.transition_state(
-                            chat_id,
-                            SessionState.CANCELLED,
-                            expected_context_version=pinned_cv,
-                        )
-                    return cur, "cancelled", eff_content, None, eff_errors
-
-                if eff_status == "timeout":
-                    if cur.context_version == pinned_cv and cur.state == SessionState.FETCHING_DIAGNOSIS:
-                        cur = container.state_store.transition_state(
-                            chat_id,
-                            SessionState.SERVICE_ERROR,
-                            expected_context_version=pinned_cv,
-                        )
-                    return cur, "timeout", eff_content, None, eff_errors
-
-                if outcome.ml is not None and cur.context_version == pinned_cv:
-                    container.save_pinned_ml(chat_id, context_version=pinned_cv, ml=outcome.ml)
-                if outcome.evidence and cur.context_version == pinned_cv:
-                    container.record_evidence(chat_id, pinned_cv, outcome.evidence)
-
-                # Fail closed if draft registration/verification failed or draft tool failed under a completed status.
-                if eff_draft is not None:
-                    full_chunks = container.collect_session_evidence_chunks(
-                        chat_id=chat_id,
-                        context_version=pinned_cv,
-                        engine_model=cur.engine_model,
-                        ml=outcome.ml,
-                        draft=eff_draft,
-                        allow_cold_search=False,
-                    )
-                    registration_ok = False
-                    reg_error = "DRAFT_REGISTRATION_FAILED"
-                    try:
-                        persisted = container.state_store.load_draft(chat_id, eff_draft.draft_id)
-                        if (
-                            persisted is not None
-                            and persisted.context_version == pinned_cv
-                            and persisted.verify_version_hash()
-                            and outcome.ml is not None
-                            and cur.engine_model is not None
-                        ):
-                            ver = container.verifier.verify_ticket_draft(
-                                cur.engine_model,
-                                persisted,
-                                full_chunks,
-                                ml=outcome.ml,
-                            )
-                            conflicts = detect_polarity_conflicts(
-                                full_chunks,
-                                engine_model=cur.engine_model,
-                                capability_port=container.capability_port,
-                            )
-                            if ver.passed and not ver.conflicts and not conflicts and ver.evidence_gap is None:
-                                eff_draft = persisted
-                                registration_ok = True
-                            else:
-                                reg_error = ",".join(ver.error_codes) or "DRAFT_VERIFICATION_FAILED"
-                        else:
-                            reg_error = "DRAFT_NOT_PERSISTED"
-                    except Exception:
-                        reg_error = "DRAFT_REGISTRATION_EXCEPTION"
-
-                    if not registration_ok:
-                        eff_draft = None
-                        eff_status = "insufficient_evidence"
-                        eff_errors = list(dict.fromkeys([*eff_errors, reg_error]))
-                        eff_content = (
-                            "Черновик заявки не прошёл серверную проверку регистрации и доказательств; "
-                            "черновик не зарегистрирован и отправка в ТОиР недоступна."
-                        )
-                        if is_transition_allowed(cur.state, SessionState.INSUFFICIENT_EVIDENCE):
-                            cur = container.state_store.transition_state(
-                                chat_id,
-                                SessionState.INSUFFICIENT_EVIDENCE,
-                                expected_context_version=pinned_cv,
-                                active_draft_id="",
-                            )
-                elif eff_status == "completed" and (
-                    "prepare_ticket_draft" in outcome.trace.tools_failed
-                    or "prepare_ticket_draft" in outcome.trace.tools_rejected
-                ):
-                    eff_status = "insufficient_evidence"
-                    eff_errors = list(dict.fromkeys([*eff_errors, "DRAFT_TOOL_FAILED"]))
-                    eff_content = (
-                        "Не удалось подготовить и зарегистрировать проверенный черновик заявки; "
-                        "выполните очную дефектовку по руководству двигателя."
-                    )
-
-                fresh_cur = container.state_store.get_chat_session(chat_id)
-                return fresh_cur, eff_status, eff_content, eff_draft, eff_errors
-
-        fresh, eff_status, eff_content, verified_draft, eff_errors = await anyio.to_thread.run_sync(
-            _post_chat_sync
-        )
         final_state = fresh.state if fresh is not None else outcome.final_state
 
         if eff_status == "budget_exhausted":
@@ -1961,20 +2248,30 @@ def create_app(
                     ml=pinned_ml,
                     allow_cold_search=False,
                 )
+                scoped_draft_chunks, _, _ = _scope_draft_evidence(
+                    full_chunks=session_chunks,
+                    engine_model=session.engine_model or "",
+                    ml=pinned_ml,
+                    capability_port=container.capability_port,
+                )
+                draft_timeout = min(
+                    float(cfg.dm_draft_tool_timeout_seconds),
+                    float(cfg.dm_turn_timeout_seconds),
+                )
                 try:
                     outcome = execute_tool_with_deadline(
                         lambda local_cancel: container.orchestrator.create_ticket_draft(
                             chat_id,
                             ml=pinned_ml,
                             engine_model=session.engine_model or "",
-                            retrieved_chunks=session_chunks or None,
+                            retrieved_chunks=scoped_draft_chunks or None,
                             candidate_conclusion=req.conclusion,
                             candidate_operations=req.operations,
                             candidate_spare_parts=req.spare_parts,
                             correlation_id=correlation_id,
                             cancel_event=local_cancel,
                         ),
-                        timeout_s=float(cfg.dm_draft_tool_timeout_seconds),
+                        timeout_s=draft_timeout,
                         cancel_event=handle.cancel_event,
                         tool_name="create_ticket_draft",
                     )
@@ -1989,6 +2286,20 @@ def create_app(
                     return None, "timeout"
 
             draft_outcome, exec_status = await anyio.to_thread.run_sync(_run_draft)
+
+            def _post_draft_sync() -> ChatSession | None:
+                with container.get_chat_lock(chat_id):
+                    cur = container.state_store.get_chat_session(chat_id)
+                    if exec_status == "cancelled":
+                        if cur is not None and cur.context_version == pinned_cv and cur.state in CANCELLABLE_STATES:
+                            return container.state_store.transition_state(
+                                chat_id,
+                                SessionState.CANCELLED,
+                                expected_context_version=pinned_cv,
+                            )
+                    return cur
+
+            fresh = await anyio.to_thread.run_sync(_post_draft_sync)
         except (StaleContextError, ContextVersionConflictError) as exc:
             raise APIError(
                 status_code=409,
@@ -2000,32 +2311,20 @@ def create_app(
             raise APIError(
                 status_code=409,
                 code="INVALID_STATE_TRANSITION",
-                message_ru=f"Не удалось сохранить черновик в текущем состоянии сессии: {exc}",
+                message_ru="Не удалось сохранить черновик в текущем состоянии сессии.",
                 retryable=False,
             ) from exc
         except StaleDraftError as exc:
             raise APIError(
                 status_code=409,
                 code="STALE_DRAFT",
-                message_ru=str(exc),
+                message_ru="Черновик устарел или не соответствует текущему состоянию сессии; сформируйте его заново.",
                 retryable=False,
             ) from exc
         finally:
             container.end_turn(chat_id, handle)
 
         if exec_status == "cancelled":
-            def _finalize_draft_cancel() -> ChatSession | None:
-                with container.get_chat_lock(chat_id):
-                    cur = container.state_store.get_chat_session(chat_id)
-                    if cur is not None and cur.context_version == pinned_cv and cur.state in CANCELLABLE_STATES:
-                        return container.state_store.transition_state(
-                            chat_id,
-                            SessionState.CANCELLED,
-                            expected_context_version=pinned_cv,
-                        )
-                    return cur
-
-            fresh = await anyio.to_thread.run_sync(_finalize_draft_cancel)
             return {
                 "status": "cancelled",
                 "chat_id": chat_id,
@@ -2041,7 +2340,6 @@ def create_app(
             }
 
         if exec_status == "timeout":
-            fresh = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
             raise APIError(
                 status_code=504,
                 code="DRAFT_TIMEOUT",
@@ -2051,7 +2349,6 @@ def create_app(
             )
 
         assert draft_outcome is not None
-        fresh = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
         final_state = fresh.state if fresh is not None else draft_outcome.target_state
 
         if draft_outcome.can_submit and draft_outcome.draft is not None:
@@ -2195,7 +2492,7 @@ def create_app(
                         raise APIError(
                             status_code=409,
                             code="STALE_DRAFT",
-                            message_ru=f"Черновик устарел и требует перегенерации: {exc}",
+                            message_ru="Черновик устарел и требует перегенерации.",
                             retryable=False,
                         ) from exc
 
@@ -2206,6 +2503,13 @@ def create_app(
                     ml=pinned_ml,
                     draft=existing,
                     allow_cold_search=True,
+                )
+                scoped_chunks_existing, existing_pol_conflicts, existing_gate = _scope_draft_evidence(
+                    full_chunks=full_chunks,
+                    engine_model=session.engine_model,
+                    ml=pinned_ml,
+                    capability_port=container.capability_port,
+                    draft=existing,
                 )
 
                 new_conclusion = payload.conclusion if payload.conclusion is not None else existing.conclusion
@@ -2229,8 +2533,9 @@ def create_app(
                     existing=existing,
                     engine_model=session.engine_model,
                     ml=pinned_ml,
-                    full_chunks=full_chunks,
+                    full_chunks=scoped_chunks_existing,
                     verifier=container.verifier,
+                    capability_port=container.capability_port,
                 )
                 new_spare_parts = (
                     list(payload.spare_parts) if payload.spare_parts is not None else list(existing.spare_parts)
@@ -2313,20 +2618,50 @@ def create_app(
                         retryable=False,
                     ) from exc
 
+                scoped_chunks, pol_conflicts, _ = _scope_draft_evidence(
+                    full_chunks=full_chunks,
+                    engine_model=session.engine_model,
+                    ml=pinned_ml,
+                    capability_port=container.capability_port,
+                    draft=candidate,
+                    extra_draft=existing,
+                )
                 ver = container.verifier.verify_patched_draft(
                     session.engine_model,
                     existing,
                     candidate,
-                    full_chunks,
+                    scoped_chunks,
                     ml=pinned_ml,
                 )
-                pol_conflicts = detect_polarity_conflicts(
-                    full_chunks,
-                    engine_model=session.engine_model,
-                    capability_port=container.capability_port,
-                )
                 if not ver.passed or ver.conflicts or pol_conflicts or ver.evidence_gap is not None:
-                    if (ver.evidence_gap is not None or ver.conflicts or pol_conflicts) and is_transition_allowed(
+                    underlying_evidence_invalid = (
+                        not existing_gate.passed
+                        or bool(existing_gate.conflicts)
+                        or bool(existing_pol_conflicts)
+                        or existing_gate.evidence_gap is not None
+                    )
+                    if not underlying_evidence_invalid and (ver.evidence_gap is not None or ver.conflicts):
+                        existing_ver = (
+                            container.verifier.verify_patched_draft(
+                                session.engine_model,
+                                existing,
+                                existing,
+                                scoped_chunks_existing,
+                                ml=pinned_ml,
+                            )
+                            if existing.human_edited
+                            else container.verifier.verify_ticket_draft(
+                                session.engine_model,
+                                existing,
+                                scoped_chunks_existing,
+                                ml=pinned_ml,
+                            )
+                        )
+                        underlying_evidence_invalid = bool(
+                            existing_ver.conflicts or existing_ver.evidence_gap is not None
+                        )
+
+                    if underlying_evidence_invalid and is_transition_allowed(
                         session.state, SessionState.INSUFFICIENT_EVIDENCE
                     ):
                         container.state_store.transition_state(
@@ -2347,6 +2682,21 @@ def create_app(
                                 "error_codes": list(ver.error_codes),
                                 "warnings": list(ver.warnings),
                                 "state": SessionState.INSUFFICIENT_EVIDENCE.value,
+                            },
+                        )
+                    if ver.evidence_gap is not None or ver.conflicts or pol_conflicts:
+                        raise APIError(
+                            status_code=422,
+                            code="INSUFFICIENT_EVIDENCE",
+                            message_ru=(
+                                "Предложенная правка черновика не прошла проверку применимых доказательств "
+                                "или противоречит руководствам; прежний черновик сохранён."
+                            ),
+                            retryable=False,
+                            details={
+                                "error_codes": list(ver.error_codes),
+                                "warnings": list(ver.warnings),
+                                "state": session.state.value,
                             },
                         )
                     raise APIError(
@@ -2386,14 +2736,14 @@ def create_app(
                     raise APIError(
                         status_code=409,
                         code="STALE_DRAFT",
-                        message_ru=str(exc),
+                        message_ru="Черновик устарел или не прошёл проверку актуальности; сформируйте его заново.",
                         retryable=False,
                     ) from exc
                 except InvalidStateTransitionError as exc:
                     raise APIError(
                         status_code=409,
                         code="INVALID_STATE_TRANSITION",
-                        message_ru=str(exc),
+                        message_ru="Редактирование черновика недопустимо в текущем состоянии сессии.",
                         retryable=False,
                     ) from exc
 
@@ -2603,8 +2953,8 @@ def create_app(
                         status_code=409,
                         code="WARNING_ACK_REQUIRED",
                         message_ru=(
-                            "Требуется явное подтверждение предупреждения качества записи или уверенности ML "
-                            "(inspection_acknowledged=true)."
+                            "Требуется явное подтверждение предупреждения о качестве записи "
+                            "или уверенности ML механиком."
                         ),
                         retryable=False,
                         details={
@@ -2653,7 +3003,7 @@ def create_app(
                         raise APIError(
                             status_code=409,
                             code="STALE_DRAFT",
-                            message_ru=f"Черновик устарел и должен быть сформирован заново: {exc}",
+                            message_ru="Черновик устарел и должен быть сформирован заново.",
                             retryable=False,
                         ) from exc
                 else:
@@ -2681,11 +3031,17 @@ def create_app(
                 )
                 policy_errors = validate_confirmation_policy(confirm_req, draft, assessment=policy)
                 if policy_errors:
-                    if any("inspection_acknowledged" in err for err in policy_errors):
+                    if any(
+                        "inspection_acknowledged" in err or "подтверждение предупреждения" in err.lower()
+                        for err in policy_errors
+                    ):
                         raise APIError(
                             status_code=409,
                             code="WARNING_ACK_REQUIRED",
-                            message_ru=policy_errors[0],
+                            message_ru=(
+                                "Требуется явное подтверждение предупреждения о качестве записи "
+                                "или уверенности ML механиком."
+                            ),
                             retryable=False,
                         )
                     raise APIError(
@@ -2704,26 +3060,28 @@ def create_app(
                     draft=draft,
                     allow_cold_search=True,
                 )
+                scoped_chunks, pol_conflicts, _ = _scope_draft_evidence(
+                    full_chunks=full_chunks,
+                    engine_model=session.engine_model,
+                    ml=pinned_ml,
+                    capability_port=container.capability_port,
+                    draft=draft,
+                )
                 if draft.human_edited:
                     ver = container.verifier.verify_patched_draft(
                         session.engine_model,
                         draft,
                         draft,
-                        full_chunks,
+                        scoped_chunks,
                         ml=pinned_ml,
                     )
                 else:
                     ver = container.verifier.verify_ticket_draft(
                         session.engine_model,
                         draft,
-                        full_chunks,
+                        scoped_chunks,
                         ml=pinned_ml,
                     )
-                pol_conflicts = detect_polarity_conflicts(
-                    full_chunks,
-                    engine_model=session.engine_model,
-                    capability_port=container.capability_port,
-                )
                 if not ver.passed or ver.conflicts or pol_conflicts or ver.evidence_gap is not None:
                     stale_codes = {"STALE_INDEX_VERSION", "ML_FACT_HASH_MISMATCH", "UNATTESTED_REFERENCE"}
                     if stale_codes.intersection(ver.error_codes):
@@ -2756,7 +3114,7 @@ def create_app(
                     raise APIError(
                         status_code=422,
                         code="INSUFFICIENT_EVIDENCE",
-                        message_ru=f"Черновик не может быть сериализован в формат ТОиР: {exc}",
+                        message_ru="Черновик не соответствует требованиям формата заявки ТОиР.",
                         retryable=False,
                     ) from exc
 
@@ -2811,14 +3169,17 @@ def create_app(
                     raise APIError(
                         status_code=409,
                         code="STALE_DRAFT",
-                        message_ru=str(exc),
+                        message_ru=(
+                            "Черновик устарел или не прошёл проверку целостности перед отправкой; "
+                            "сформируйте его заново."
+                        ),
                         retryable=False,
                     ) from exc
                 except InvalidStateTransitionError as exc:
                     raise APIError(
                         status_code=409,
                         code="INVALID_STATE_TRANSITION",
-                        message_ru=str(exc),
+                        message_ru="Подтверждение заявки недопустимо в текущем состоянии сессии.",
                         retryable=False,
                     ) from exc
                 except (SessionNotFoundError, DraftNotFoundError) as exc:
