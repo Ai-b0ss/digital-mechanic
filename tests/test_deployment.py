@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -19,7 +20,9 @@ from typing import Any
 
 import pytest
 
+from backend.state_store import SQLiteStateStore
 from config.settings import Settings
+from contracts.models import ChatMessage, SessionState
 from scripts import license_gate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -523,15 +526,7 @@ def test_t_dep_04_prod_compose_and_caddyfile_hardening() -> None:
     assert "backup-cron.sh" in prod_text
 
 
-def test_t_dep_04_backup_cron_syntax_and_sqlite_wal_roundtrip(tmp_path: Path) -> None:
-    """T-DEP-04: backup-cron.sh passes bash syntax check and completes WAL backup, verify, restore, and pruning."""
-    script_text = BACKUP_SCRIPT_PATH.read_text(encoding="utf-8")
-    assert script_text.startswith("#!/usr/bin/env bash\n")
-    assert "set -euo pipefail" in script_text
-    assert "umask 077" in script_text
-    assert "PRAGMA integrity_check" in script_text
-    assert "scripts/state.py" in script_text
-
+def _prepare_backup_script(tmp_path: Path) -> tuple[str, Path]:
     bash_bin = _find_bash()
     if not bash_bin:
         pytest.skip("POSIX bash is not available in this environment")
@@ -540,6 +535,114 @@ def test_t_dep_04_backup_cron_syntax_and_sqlite_wal_roundtrip(tmp_path: Path) ->
     if os.name == "nt" and b"\r" in BACKUP_SCRIPT_PATH.read_bytes():
         script_path = tmp_path / "backup-cron-lf.sh"
         script_path.write_bytes(BACKUP_SCRIPT_PATH.read_bytes().replace(b"\r\n", b"\n"))
+    return bash_bin, script_path
+
+
+def _backup_env(
+    db_path: Path,
+    backup_dir: Path,
+    app_dir: Path,
+    *,
+    max_count: int = 2,
+    retention_days: int = 14,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "DM_SQLITE_PATH": db_path.as_posix(),
+            "DM_BACKUP_DIR": backup_dir.as_posix(),
+            "DM_APP_DIR": app_dir.as_posix(),
+            "DM_PYTHON_BIN": Path(sys.executable).as_posix(),
+            "DM_BACKUP_RETENTION_DAYS": str(retention_days),
+            "DM_BACKUP_MAX_COUNT": str(max_count),
+        }
+    )
+    return env
+
+
+def _run_backup_cli(
+    bash_bin: str,
+    script_path: Path,
+    env: dict[str, str],
+    *args: str,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [bash_bin, script_path.as_posix(), *args],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=30,
+    )
+
+
+def _assert_no_backup_orphans(backup_dir: Path, *, expected_snapshots: int | None = None) -> list[Path]:
+    entries = sorted(backup_dir.iterdir(), key=lambda p: p.name)
+    snapshots: list[Path] = []
+    checksums: list[Path] = []
+    for entry in entries:
+        name = entry.name
+        assert not name.startswith("."), f"Unexpected hidden file in backup_dir: {name}"
+        assert ".tmp" not in name and ".restore.tmp." not in name, f"Leftover temp file in backup_dir: {name}"
+        assert not name.endswith(("-wal", "-shm", "-journal")), f"Orphan SQLite sidecar in backup_dir: {name}"
+        if name.startswith("digital_mechanic_") and name.endswith(".sqlite3"):
+            snapshots.append(entry)
+        elif name.startswith("digital_mechanic_") and name.endswith(".sqlite3.sha256"):
+            checksums.append(entry)
+        else:
+            raise AssertionError(f"Unexpected artifact in backup_dir: {name}")
+
+    assert {f"{snap.name}.sha256" for snap in snapshots} == {sha.name for sha in checksums}
+    if expected_snapshots is not None:
+        assert len(snapshots) == expected_snapshots
+    return snapshots
+
+
+def _seed_state_store(db_path: Path, *, keep_open: bool = False) -> tuple[SQLiteStateStore | None, list[str]]:
+    store = SQLiteStateStore(db_path)
+    chat_1, _token_1 = store.create_chat_session()
+    chat_1 = store.transition_state(
+        chat_1.chat_id,
+        SessionState.SELECTED,
+        expected_context_version=chat_1.context_version,
+        increment_context=True,
+        vehicle_id="M333YK47",
+        session_id="S-0005",
+        engine_model="ЯМЗ-236М2",
+    )
+    store.append_message(
+        chat_1.chat_id,
+        ChatMessage(
+            message_id=0,
+            chat_id=chat_1.chat_id,
+            context_version=chat_1.context_version,
+            role="user",
+            content="Проверить давление впрыскивания форсунок.",
+            correlation_id="corr-dep-1",
+            created_at="2026-11-27T10:00:00Z",
+        ),
+    )
+    chat_2, _token_2 = store.create_chat_session()
+    chat_ids = [chat_1.chat_id, chat_2.chat_id]
+    if keep_open:
+        return store, chat_ids
+    store.close_all()
+    return None, chat_ids
+
+
+def test_t_dep_04_backup_cron_syntax_and_sqlite_wal_roundtrip(tmp_path: Path) -> None:
+    """T-DEP-04: backup-cron.sh passes bash syntax check and completes WAL backup, verify, restore, and pruning."""
+    script_text = BACKUP_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert script_text.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in script_text
+    assert "umask 077" in script_text
+    assert "PRAGMA integrity_check" in script_text
+    assert "PRAGMA foreign_key_check" in script_text
+    assert "scripts/state.py" in script_text
+
+    bash_bin, script_path = _prepare_backup_script(tmp_path)
 
     syntax_proc = subprocess.run(
         [bash_bin, "-n", script_path.as_posix()],
@@ -556,101 +659,67 @@ def test_t_dep_04_backup_cron_syntax_and_sqlite_wal_roundtrip(tmp_path: Path) ->
     backup_dir = tmp_path / "backups"
     state_dir.mkdir()
     db_path = state_dir / "digital_mechanic.sqlite3"
+    _, expected_chat_ids = _seed_state_store(db_path, keep_open=False)
 
-    conn = sqlite3.connect(str(db_path), isolation_level=None)
-    try:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute(
-            "CREATE TABLE chat_sessions (chat_id TEXT PRIMARY KEY, state TEXT NOT NULL, context_version INTEGER)"
-        )
-        conn.execute(
-            "INSERT INTO chat_sessions (chat_id, state, context_version) VALUES ('chat-001', 'SUBMITTED', 3)"
-        )
-        conn.execute(
-            "INSERT INTO chat_sessions (chat_id, state, context_version) VALUES ('chat-002', 'DRAFT_READY', 2)"
-        )
-    finally:
-        conn.close()
+    env = _backup_env(db_path, backup_dir, REPO_ROOT, max_count=2)
 
-    env = os.environ.copy()
-    env.update(
-        {
-            "DM_SQLITE_PATH": db_path.as_posix(),
-            "DM_BACKUP_DIR": backup_dir.as_posix(),
-            "DM_APP_DIR": REPO_ROOT.as_posix(),
-            "DM_PYTHON_BIN": Path(sys.executable).as_posix(),
-            "DM_BACKUP_RETENTION_DAYS": "14",
-            "DM_BACKUP_MAX_COUNT": "2",
-        }
-    )
-
-    def _run_backup_script(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [bash_bin, script_path.as_posix(), *args],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-            timeout=30,
-        )
-
-    backup_1 = _run_backup_script("backup")
+    backup_1 = _run_backup_cli(bash_bin, script_path, env, "backup")
     assert backup_1.returncode == 0, f"backup failed:\n{backup_1.stdout}\n{backup_1.stderr}"
 
-    snapshots = sorted(backup_dir.glob("digital_mechanic_*.sqlite3"))
-    assert len(snapshots) == 1
+    snapshots = _assert_no_backup_orphans(backup_dir, expected_snapshots=1)
     first_snapshot = snapshots[0]
     checksum_file = Path(f"{first_snapshot}.sha256")
-    assert checksum_file.is_file()
     expected_digest = hashlib.sha256(first_snapshot.read_bytes()).hexdigest()
     assert checksum_file.read_text(encoding="utf-8").startswith(expected_digest)
 
-    verify_ok = _run_backup_script("verify", first_snapshot.as_posix())
+    verify_ok = _run_backup_cli(bash_bin, script_path, env, "verify", first_snapshot.as_posix())
     assert verify_ok.returncode == 0, verify_ok.stderr
+    _assert_no_backup_orphans(backup_dir, expected_snapshots=1)
 
     corrupt_snapshot = backup_dir / "corrupt_snapshot.sqlite3"
     corrupt_snapshot.write_bytes(b"not-a-valid-sqlite-database")
-    verify_bad = _run_backup_script("verify", corrupt_snapshot.as_posix())
+    verify_bad = _run_backup_cli(bash_bin, script_path, env, "verify", corrupt_snapshot.as_posix())
     assert verify_bad.returncode != 0
 
-    restore_bad = _run_backup_script("restore", corrupt_snapshot.as_posix(), db_path.as_posix())
+    restore_bad = _run_backup_cli(
+        bash_bin,
+        script_path,
+        env,
+        "restore",
+        corrupt_snapshot.as_posix(),
+        db_path.as_posix(),
+    )
     assert restore_bad.returncode != 0
-
     corrupt_snapshot.unlink()
 
     db_path.unlink()
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(f"{db_path}{suffix}")
         if sidecar.exists():
             sidecar.unlink()
     assert not db_path.exists()
 
-    restore_ok = _run_backup_script("restore", first_snapshot.as_posix(), db_path.as_posix())
+    restore_ok = _run_backup_cli(bash_bin, script_path, env, "restore", first_snapshot.as_posix(), db_path.as_posix())
     assert restore_ok.returncode == 0, f"restore failed:\n{restore_ok.stdout}\n{restore_ok.stderr}"
-    assert db_path.is_file()
+    assert sorted(p.name for p in state_dir.iterdir()) == [db_path.name]
+    _assert_no_backup_orphans(backup_dir, expected_snapshots=1)
 
-    restored_conn = sqlite3.connect(str(db_path))
+    restored_store = SQLiteStateStore(db_path)
     try:
-        assert restored_conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        rows = restored_conn.execute(
-            "SELECT chat_id, state, context_version FROM chat_sessions ORDER BY chat_id"
-        ).fetchall()
-        assert rows == [("chat-001", "SUBMITTED", 3), ("chat-002", "DRAFT_READY", 2)]
+        loaded_1 = restored_store.get_chat_session(expected_chat_ids[0])
+        loaded_2 = restored_store.get_chat_session(expected_chat_ids[1])
+        assert loaded_1 is not None and loaded_1.state == SessionState.SELECTED
+        assert loaded_1.vehicle_id == "M333YK47" and loaded_1.session_id == "S-0005"
+        assert loaded_2 is not None and loaded_2.state == SessionState.IDLE
+        assert len(restored_store.list_messages(expected_chat_ids[0])) == 1
     finally:
-        restored_conn.close()
+        restored_store.close_all()
 
     time.sleep(0.05)
-    assert _run_backup_script("backup").returncode == 0
+    assert _run_backup_cli(bash_bin, script_path, env, "backup").returncode == 0
     time.sleep(0.05)
-    assert _run_backup_script("backup").returncode == 0
-
-    remaining = sorted(backup_dir.glob("digital_mechanic_*.sqlite3"))
-    assert len(remaining) == 2
-    remaining_sha = sorted(backup_dir.glob("digital_mechanic_*.sqlite3.sha256"))
-    assert len(remaining_sha) == 2
+    assert _run_backup_cli(bash_bin, script_path, env, "backup").returncode == 0
+    _assert_no_backup_orphans(backup_dir, expected_snapshots=2)
 
     # Verify scripts/state.py backup hook integration when present in DM_APP_DIR.
     fake_app_dir = tmp_path / "app_with_state_cli"
@@ -659,7 +728,7 @@ def test_t_dep_04_backup_cron_syntax_and_sqlite_wal_roundtrip(tmp_path: Path) ->
     (fake_app_dir / "scripts" / "state.py").write_text(
         "\n".join(
             [
-                "import argparse, sqlite3, sys",
+                "import argparse, sqlite3",
                 "from pathlib import Path",
                 "parser = argparse.ArgumentParser()",
                 "sub = parser.add_subparsers(dest='cmd', required=True)",
@@ -668,28 +737,413 @@ def test_t_dep_04_backup_cron_syntax_and_sqlite_wal_roundtrip(tmp_path: Path) ->
                 "b.add_argument('--output', required=True)",
                 "args = parser.parse_args()",
                 f"Path({marker_file.as_posix()!r}).write_text('called', encoding='utf-8')",
-                "src = sqlite3.connect(args.db)",
-                "dst = sqlite3.connect(args.output)",
-                "src.backup(dst); dst.commit(); dst.close(); src.close()",
+                "src = sqlite3.connect(args.db, isolation_level=None)",
+                "dst = sqlite3.connect(args.output, isolation_level=None)",
+                "src.backup(dst); dst.close(); src.close()",
             ]
         )
         + "\n",
         encoding="utf-8",
     )
-    hook_env = env.copy()
-    hook_env["DM_APP_DIR"] = fake_app_dir.as_posix()
-    hook_proc = subprocess.run(
-        [bash_bin, script_path.as_posix(), "backup"],
-        cwd=str(REPO_ROOT),
-        env=hook_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-        timeout=30,
-    )
+    hook_env = _backup_env(db_path, backup_dir, fake_app_dir, max_count=2)
+    hook_proc = _run_backup_cli(bash_bin, script_path, hook_env, "backup")
     assert hook_proc.returncode == 0, f"state.py hook backup failed:\n{hook_proc.stderr}"
     assert marker_file.read_text(encoding="utf-8") == "called"
+    _assert_no_backup_orphans(backup_dir, expected_snapshots=2)
+
+
+def test_t_dep_04_backup_fails_closed_on_real_state_cli_fk_violation(tmp_path: Path) -> None:
+    """T-DEP-04: backup-cron.sh fails closed with cleanup when scripts/state.py rejects an FK-corrupt database."""
+    bash_bin, script_path = _prepare_backup_script(tmp_path)
+    state_dir = tmp_path / "state"
+    backup_dir = tmp_path / "backups"
+    fresh_backup_dir = tmp_path / "backups_empty"
+    state_dir.mkdir()
+    db_path = state_dir / "digital_mechanic.sqlite3"
+
+    store, _ = _seed_state_store(db_path, keep_open=True)
+    assert store is not None
+    try:
+        env = _backup_env(db_path, backup_dir, REPO_ROOT, max_count=4)
+        baseline_backup = _run_backup_cli(bash_bin, script_path, env, "backup")
+        assert baseline_backup.returncode == 0, baseline_backup.stderr
+        baseline_snapshots = _assert_no_backup_orphans(backup_dir, expected_snapshots=1)
+
+        raw = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            raw.execute("PRAGMA foreign_keys = OFF")
+            raw.execute(
+                """
+                INSERT INTO chat_messages (
+                    chat_id, context_version, role, content, correlation_id, created_at
+                )
+                VALUES ('missing-chat-fk', 1, 'user', 'orphan row', 'corr-fk', '2026-11-27T10:05:00Z')
+                """
+            )
+            assert raw.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            assert len(raw.execute("PRAGMA foreign_key_check").fetchall()) == 1
+        finally:
+            raw.close()
+
+        failed_backup = _run_backup_cli(bash_bin, script_path, env, "backup")
+        assert failed_backup.returncode != 0, "backup must fail closed on foreign-key violation"
+        assert "ERROR:" in failed_backup.stderr
+        remaining_snapshots = _assert_no_backup_orphans(backup_dir, expected_snapshots=1)
+        assert remaining_snapshots == baseline_snapshots
+
+        empty_env = _backup_env(db_path, fresh_backup_dir, REPO_ROOT, max_count=4)
+        failed_empty = _run_backup_cli(bash_bin, script_path, empty_env, "backup")
+        assert failed_empty.returncode != 0
+        assert list(fresh_backup_dir.iterdir()) == []
+    finally:
+        store.close_all()
+
+
+def test_t_dep_04_state_cli_fail_closed_and_unavailable_fallback(tmp_path: Path) -> None:
+    """T-DEP-04: Detected state CLI failures fail closed; fallback runs only when CLI is unavailable."""
+    bash_bin, script_path = _prepare_backup_script(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "digital_mechanic.sqlite3"
+    _seed_state_store(db_path, keep_open=False)
+
+    # 1. Detected state.py returning non-zero must fail closed and clean staging/sidecar/inner temp artifacts.
+    failing_app = tmp_path / "failing_state_app"
+    (failing_app / "scripts").mkdir(parents=True)
+    marker = tmp_path / "failing_state_called.txt"
+    (failing_app / "scripts" / "state.py").write_text(
+        "\n".join(
+            [
+                "import argparse, sys",
+                "from pathlib import Path",
+                "parser = argparse.ArgumentParser()",
+                "sub = parser.add_subparsers(dest='cmd', required=True)",
+                "b = sub.add_parser('backup')",
+                "b.add_argument('--db', required=True)",
+                "b.add_argument('--output', required=True)",
+                "args = parser.parse_args()",
+                f"Path({marker.as_posix()!r}).write_text('called', encoding='utf-8')",
+                "out = Path(args.output)",
+                "out.write_bytes(b'partial-invalid-snapshot')",
+                "Path(f'{out}-wal').write_bytes(b'wal-fragment')",
+                "Path(f'{out}-shm').write_bytes(b'shm-fragment')",
+                "(out.parent / f'.{out.name}.inner.tmp').write_bytes(b'inner-temp')",
+                "sys.exit(1)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    failing_backups = tmp_path / "backups_fail"
+    fail_env = _backup_env(db_path, failing_backups, failing_app, max_count=4)
+    fail_proc = _run_backup_cli(bash_bin, script_path, fail_env, "backup")
+    assert fail_proc.returncode != 0
+    assert "exit code 1" in fail_proc.stderr
+    assert marker.read_text(encoding="utf-8") == "called"
+    assert list(failing_backups.iterdir()) == []
+
+    # 2. Absent scripts/state.py uses inline sqlite3 backup fallback cleanly.
+    no_cli_app = tmp_path / "app_without_state_cli"
+    no_cli_app.mkdir()
+    fallback_backups = tmp_path / "backups_no_cli"
+    no_cli_env = _backup_env(db_path, fallback_backups, no_cli_app, max_count=4)
+    no_cli_proc = _run_backup_cli(bash_bin, script_path, no_cli_env, "backup")
+    assert no_cli_proc.returncode == 0, no_cli_proc.stderr
+    _assert_no_backup_orphans(fallback_backups, expected_snapshots=1)
+
+    # 3. Unsupported scripts/state.py (lacking backup --db/--output) uses inline fallback cleanly.
+    unsupported_app = tmp_path / "app_unsupported_state_cli"
+    (unsupported_app / "scripts").mkdir(parents=True)
+    (unsupported_app / "scripts" / "state.py").write_text(
+        "import sys\nprint('utility without backup flags')\nsys.exit(2)\n",
+        encoding="utf-8",
+    )
+    unsupported_backups = tmp_path / "backups_unsupported_cli"
+    unsupported_env = _backup_env(db_path, unsupported_backups, unsupported_app, max_count=4)
+    unsupported_proc = _run_backup_cli(bash_bin, script_path, unsupported_env, "backup")
+    assert unsupported_proc.returncode == 0, unsupported_proc.stderr
+    _assert_no_backup_orphans(unsupported_backups, expected_snapshots=1)
+
+    # 4. Staged snapshot accompanied by a non-empty WAL is rejected and cleaned without promotion.
+    split_wal_app = tmp_path / "app_split_wal_cli"
+    (split_wal_app / "scripts").mkdir(parents=True)
+    (split_wal_app / "scripts" / "state.py").write_text(
+        "\n".join(
+            [
+                "import argparse, sqlite3",
+                "from pathlib import Path",
+                "parser = argparse.ArgumentParser()",
+                "sub = parser.add_subparsers(dest='cmd', required=True)",
+                "b = sub.add_parser('backup')",
+                "b.add_argument('--db', required=True)",
+                "b.add_argument('--output', required=True)",
+                "args = parser.parse_args()",
+                "src = sqlite3.connect(args.db, isolation_level=None)",
+                "dst = sqlite3.connect(args.output, isolation_level=None)",
+                "src.backup(dst); dst.close(); src.close()",
+                "Path(f'{args.output}-wal').write_bytes(b'non-empty-wal-bytes')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    split_backups = tmp_path / "backups_split_wal"
+    split_env = _backup_env(db_path, split_backups, split_wal_app, max_count=4)
+    split_proc = _run_backup_cli(bash_bin, script_path, split_env, "backup")
+    assert split_proc.returncode != 0
+    assert "not self-contained" in split_proc.stderr
+    assert list(split_backups.iterdir()) == []
+
+
+def test_t_dep_04_repeated_wal_cycles_zero_orphans_and_readonly_verify(tmp_path: Path) -> None:
+    """T-DEP-04: Repeated SQLiteStateStore WAL cycles leave zero orphans and support read-only verify."""
+    bash_bin, script_path = _prepare_backup_script(tmp_path)
+    state_dir = tmp_path / "state"
+    backup_dir = tmp_path / "backups"
+    state_dir.mkdir()
+    db_path = state_dir / "digital_mechanic.sqlite3"
+
+    store, seeded_chat_ids = _seed_state_store(db_path, keep_open=True)
+    assert store is not None
+    env = _backup_env(db_path, backup_dir, REPO_ROOT, max_count=6)
+    all_chat_ids = list(seeded_chat_ids)
+    latest_snapshot: Path | None = None
+
+    try:
+        for cycle in range(1, 4):
+            chat, _ = store.create_chat_session()
+            all_chat_ids.append(chat.chat_id)
+            store.append_message(
+                chat.chat_id,
+                ChatMessage(
+                    message_id=0,
+                    chat_id=chat.chat_id,
+                    context_version=chat.context_version,
+                    role="user",
+                    content=f"Цикл проверки WAL #{cycle}",
+                    correlation_id=f"corr-cycle-{cycle}",
+                    created_at=f"2026-11-27T10:1{cycle}:00Z",
+                ),
+            )
+            wal_file = Path(f"{db_path}-wal")
+            assert wal_file.is_file() and wal_file.stat().st_size > 0
+
+            time.sleep(0.05)
+            backup_proc = _run_backup_cli(bash_bin, script_path, env, "backup")
+            assert backup_proc.returncode == 0, f"cycle {cycle} backup failed:\n{backup_proc.stderr}"
+            snapshots = _assert_no_backup_orphans(backup_dir, expected_snapshots=cycle)
+            latest_snapshot = snapshots[-1]
+
+            # Confirm snapshot preserves WAL header bytes [18:20] == [2, 2].
+            assert latest_snapshot.read_bytes()[18:20] == b"\x02\x02"
+
+            for _ in range(2):
+                verify_proc = _run_backup_cli(bash_bin, script_path, env, "verify", latest_snapshot.as_posix())
+                assert verify_proc.returncode == 0, verify_proc.stderr
+                _assert_no_backup_orphans(backup_dir, expected_snapshots=cycle)
+    finally:
+        store.close_all()
+
+    assert latest_snapshot is not None
+
+    # Verify and restore directly from a read-only snapshot directory without creating sidecars.
+    ro_dir = tmp_path / "readonly_snapshots"
+    ro_dir.mkdir()
+    ro_snap = ro_dir / latest_snapshot.name
+    ro_sha = Path(f"{ro_snap}.sha256")
+    shutil.copy2(latest_snapshot, ro_snap)
+    shutil.copy2(Path(f"{latest_snapshot}.sha256"), ro_sha)
+    ro_restore_dir = tmp_path / "restored_from_ro"
+    ro_restore_target = ro_restore_dir / "digital_mechanic.sqlite3"
+
+    ro_snap.chmod(stat.S_IREAD)
+    ro_sha.chmod(stat.S_IREAD)
+    if os.name != "nt":
+        ro_dir.chmod(0o555)
+    try:
+        ro_verify = _run_backup_cli(bash_bin, script_path, env, "verify", ro_snap.as_posix())
+        assert ro_verify.returncode == 0, ro_verify.stderr
+        assert sorted(p.name for p in ro_dir.iterdir()) == sorted([ro_snap.name, ro_sha.name])
+
+        ro_restore = _run_backup_cli(
+            bash_bin,
+            script_path,
+            env,
+            "restore",
+            ro_snap.as_posix(),
+            ro_restore_target.as_posix(),
+        )
+        assert ro_restore.returncode == 0, ro_restore.stderr
+        assert sorted(p.name for p in ro_dir.iterdir()) == sorted([ro_snap.name, ro_sha.name])
+        assert sorted(p.name for p in ro_restore_dir.iterdir()) == [ro_restore_target.name]
+    finally:
+        if os.name != "nt":
+            ro_dir.chmod(0o755)
+        ro_snap.chmod(stat.S_IREAD | stat.S_IWRITE)
+        ro_sha.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    # Corrupt active DB, restore twice in a row, verify zero sidecars/temps and full data recovery.
+    db_path.write_bytes(b"corrupted-primary-database-bytes")
+    for _ in range(2):
+        restore_proc = _run_backup_cli(
+            bash_bin,
+            script_path,
+            env,
+            "restore",
+            latest_snapshot.as_posix(),
+            db_path.as_posix(),
+        )
+        assert restore_proc.returncode == 0, restore_proc.stderr
+        assert sorted(p.name for p in state_dir.iterdir()) == [db_path.name]
+        _assert_no_backup_orphans(backup_dir, expected_snapshots=3)
+
+    # Failed restore from FK-corrupt snapshot must not clobber target DB or leave restore temp/sidecar files.
+    fk_bad_snap = tmp_path / "fk_corrupt_snapshot.sqlite3"
+    shutil.copy2(latest_snapshot, fk_bad_snap)
+    fk_conn = sqlite3.connect(str(fk_bad_snap), isolation_level=None)
+    try:
+        fk_conn.execute("PRAGMA foreign_keys = OFF")
+        fk_conn.execute(
+            """
+            INSERT INTO chat_messages (
+                chat_id, context_version, role, content, correlation_id, created_at
+            )
+            VALUES ('ghost-chat', 1, 'user', 'bad fk', 'corr-bad', '2026-11-27T10:20:00Z')
+            """
+        )
+    finally:
+        fk_conn.close()
+    for suffix in ("-wal", "-shm", "-journal"):
+        Path(f"{fk_bad_snap}{suffix}").unlink(missing_ok=True)
+
+    failed_restore = _run_backup_cli(bash_bin, script_path, env, "restore", fk_bad_snap.as_posix(), db_path.as_posix())
+    assert failed_restore.returncode != 0
+    assert sorted(p.name for p in state_dir.iterdir()) == [db_path.name]
+
+    reopened = SQLiteStateStore(db_path)
+    try:
+        for cid in all_chat_ids:
+            assert reopened.get_chat_session(cid) is not None
+        assert len(all_chat_ids) == 5
+    finally:
+        reopened.close_all()
+
+
+def test_t_dep_04_verify_nonempty_wal_and_invalid_checksum_handling(tmp_path: Path) -> None:
+    """T-DEP-04: Verification reads non-empty WAL sidecars and fails closed cleanly on invalid checksums."""
+    bash_bin, script_path = _prepare_backup_script(tmp_path)
+    state_dir = tmp_path / "state"
+    backup_dir = tmp_path / "backups"
+    state_dir.mkdir()
+    db_path = state_dir / "digital_mechanic.sqlite3"
+
+    store, _ = _seed_state_store(db_path, keep_open=True)
+    assert store is not None
+    env = _backup_env(db_path, backup_dir, REPO_ROOT, max_count=4)
+    try:
+        backup_proc = _run_backup_cli(bash_bin, script_path, env, "backup")
+        assert backup_proc.returncode == 0, backup_proc.stderr
+        snap = _assert_no_backup_orphans(backup_dir, expected_snapshots=1)[0]
+
+        # Inject an FK violation exclusively into the uncheckpointed live WAL.
+        raw = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            raw.execute("PRAGMA foreign_keys = OFF")
+            raw.execute(
+                """
+                INSERT INTO chat_messages (
+                    chat_id, context_version, role, content, correlation_id, created_at
+                )
+                VALUES ('uncheckpointed-ghost', 1, 'user', 'wal-only fk', 'corr-wal', '2026-11-27T10:30:00Z')
+                """
+            )
+        finally:
+            raw.close()
+
+        wal_file = Path(f"{db_path}-wal")
+        assert wal_file.is_file() and wal_file.stat().st_size > 0
+        verify_live_wal = _run_backup_cli(bash_bin, script_path, env, "verify", db_path.as_posix())
+        assert verify_live_wal.returncode != 0
+        assert "foreign_key_check" in verify_live_wal.stderr
+    finally:
+        store.close_all()
+
+    sha_file = Path(f"{snap}.sha256")
+    restore_target = tmp_path / "tampered_restore_target.sqlite3"
+    for bad_checksum_content in ("", "   \n", "not-hex-digest  snap.sqlite3\n", f"{'0' * 64}  {snap.name}\n"):
+        sha_file.write_text(bad_checksum_content, encoding="utf-8")
+        bad_verify = _run_backup_cli(bash_bin, script_path, env, "verify", snap.as_posix())
+        assert bad_verify.returncode != 0
+        assert "ERROR:" in bad_verify.stderr
+        assert "Traceback" not in bad_verify.stderr
+    bad_restore = _run_backup_cli(bash_bin, script_path, env, "restore", snap.as_posix(), restore_target.as_posix())
+    assert bad_restore.returncode != 0
+    assert not restore_target.exists()
+
+
+def test_t_dep_04_prune_temp_remnants_preserves_active_db(tmp_path: Path) -> None:
+    """T-DEP-04: Pruning cleans stale staging and restore remnants without deleting the active database."""
+    bash_bin, script_path = _prepare_backup_script(tmp_path)
+    shared_dir = tmp_path / "shared_state_and_backups"
+    shared_dir.mkdir()
+    db_path = shared_dir / "digital_mechanic.sqlite3"
+
+    store, chat_ids = _seed_state_store(db_path, keep_open=True)
+    assert store is not None
+    try:
+        remnants = [
+            shared_dir / ".digital_mechanic_20260101T000000Z.sqlite3.tmp",
+            shared_dir / ".digital_mechanic_20260101T000000Z.sqlite3.tmp-wal",
+            shared_dir / ".digital_mechanic_20260101T000000Z.sqlite3.tmp-shm",
+            shared_dir / ".digital_mechanic_20260101T000000Z.sqlite3.tmp.sha256",
+            shared_dir / "..digital_mechanic_20260101T000000Z.sqlite3.tmp.deadbeef.tmp",
+            shared_dir / "digital_mechanic.sqlite3.restore.tmp.99999",
+            shared_dir / "digital_mechanic.sqlite3.restore.tmp.99999-shm",
+            shared_dir / "digital_mechanic_20250101T000000Z.sqlite3.sha256",
+        ]
+        for remnant in remnants:
+            remnant.write_bytes(b"stale-remnant")
+
+        env = _backup_env(db_path, shared_dir, REPO_ROOT, max_count=2)
+        backup_proc = _run_backup_cli(bash_bin, script_path, env, "backup")
+        assert backup_proc.returncode == 0, backup_proc.stderr
+
+        assert db_path.is_file()
+        assert store.get_chat_session(chat_ids[0]) is not None
+        assert store.get_chat_session(chat_ids[1]) is not None
+
+        for remnant in remnants:
+            assert not remnant.exists(), f"Stale remnant was not pruned: {remnant.name}"
+
+        snapshots = sorted(shared_dir.glob("digital_mechanic_*.sqlite3"))
+        assert len(snapshots) == 1
+        snap = snapshots[0]
+        assert Path(f"{snap}.sha256").is_file()
+    finally:
+        store.close_all()
+
+    restore_dir = tmp_path / "restore_target_dir"
+    restore_dir.mkdir()
+    restored_db = restore_dir / "digital_mechanic.sqlite3"
+    stale_restore_files = [
+        restore_dir / "digital_mechanic.sqlite3.restore.tmp.77777",
+        restore_dir / "digital_mechanic.sqlite3.restore.tmp.77777-wal",
+        restore_dir / "digital_mechanic.sqlite3.restore.tmp.77777-shm",
+    ]
+    for stale in stale_restore_files:
+        stale.write_bytes(b"stale-restore")
+
+    restore_env = _backup_env(restored_db, shared_dir, REPO_ROOT, max_count=2)
+    restore_proc = _run_backup_cli(
+        bash_bin,
+        script_path,
+        restore_env,
+        "restore",
+        snap.as_posix(),
+        restored_db.as_posix(),
+    )
+    assert restore_proc.returncode == 0, restore_proc.stderr
+    assert sorted(p.name for p in restore_dir.iterdir()) == [restored_db.name]
 
 
 def test_t_dep_03_customer_mock_healthcheck_fallback_probe() -> None:

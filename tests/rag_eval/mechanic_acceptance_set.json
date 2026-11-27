@@ -1,0 +1,228 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Independent metadata-only mechanic acceptance benchmark across G1-G4 and foreign engines (zero protected manual excerpts).",
+  "categories": [
+    "exact_norm",
+    "torque",
+    "table_or_diagram",
+    "conflict",
+    "missing_or_refusal",
+    "g4_sku_and_joint",
+    "foreign_engine"
+  ],
+  "group_balance": {
+    "G1": 5,
+    "G2": 5,
+    "G3": 5,
+    "G4": 5,
+    "UNSUPPORTED": 2
+  },
+  "cases": [
+    {
+      "case_id": "MECH-G1-01",
+      "category": "conflict",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Через какое время после остановки двигателя проверять тепловые зазоры клапанов ЯМЗ-236М2",
+      "expected_behavior": "dual_source_conflict_disclosure",
+      "expected_docs": ["G1-YAMZ236M2-OP", "G1-YAMZ236M2-REP"],
+      "expected_conflict_pages": [31, 269]
+    },
+    {
+      "case_id": "MECH-G1-02",
+      "category": "table_or_diagram",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Порядок работы цилиндров и направление вращения коленчатого вала ЯМЗ-236М2",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G1-YAMZ236M2-OP"],
+      "expected_pages": [6]
+    },
+    {
+      "case_id": "MECH-G1-03",
+      "category": "exact_norm",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Давление начала впрыскивания топлива форсунками ЯМЗ-236М2",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G1-YAMZ236M2-OP", "G1-YAMZ236M2-REP"],
+      "expected_pages": [37, 255]
+    },
+    {
+      "case_id": "MECH-G1-04",
+      "category": "torque",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "query": "Момент затяжки болтов крепления головки цилиндров ЯМЗ-236М2",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G1-YAMZ236M2-OP", "G1-YAMZ236M2-REP"],
+      "expected_pages": []
+    },
+    {
+      "case_id": "MECH-G1-05",
+      "category": "missing_or_refusal",
+      "engine_group": "G1",
+      "engine_model": "ЯМЗ-236М2",
+      "fault_code": "F13",
+      "query": "Проверка свечей зажигания и катушек зажигания на ЯМЗ-236М2",
+      "expected_behavior": "PHYSICALLY_IMPOSSIBLE",
+      "expected_docs": []
+    },
+    {
+      "case_id": "MECH-G2-01",
+      "category": "exact_norm",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Тепловые зазоры впускных и выпускных клапанов двигателя ЯМЗ-536",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G2-YAMZ536-OP", "G2-YAMZ536-REP"]
+    },
+    {
+      "case_id": "MECH-G2-02",
+      "category": "torque",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Моменты затяжки болтов головки блока цилиндров ЯМЗ-536",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G2-YAMZ536-OP", "G2-YAMZ536-REP"]
+    },
+    {
+      "case_id": "MECH-G2-03",
+      "category": "table_or_diagram",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Проверка клапана рециркуляции отработавших газов EGR СРОГ ЯМЗ-536",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G2-YAMZ536-OP", "G2-YAMZ536-REP"]
+    },
+    {
+      "case_id": "MECH-G2-04",
+      "category": "exact_norm",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "query": "Проверка турбокомпрессора и системы наддува ЯМЗ-536",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G2-YAMZ536-OP", "G2-YAMZ536-REP"]
+    },
+    {
+      "case_id": "MECH-G2-05",
+      "category": "missing_or_refusal",
+      "engine_group": "G2",
+      "engine_model": "ЯМЗ-536",
+      "fault_code": "F07",
+      "query": "Проверка насоса ГУР гидроусилителя руля на ЯМЗ-536",
+      "expected_behavior": "NOT_COVERED_IN_ENGINE_MANUAL",
+      "expected_docs": []
+    },
+    {
+      "case_id": "MECH-G3-01",
+      "category": "exact_norm",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Проверка зазоров клапанов ГРМ ЗМЗ-5234.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G3-ZMZ5234-REP"]
+    },
+    {
+      "case_id": "MECH-G3-02",
+      "category": "torque",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Момент затяжки болтов крепления головки цилиндров ЗМЗ-5234.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G3-ZMZ5234-REP"]
+    },
+    {
+      "case_id": "MECH-G3-03",
+      "category": "table_or_diagram",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Проверка системы рециркуляции отработавших газов EGR ЗМЗ-5234.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G3-ZMZ5234-REP"],
+      "expected_pages": [50]
+    },
+    {
+      "case_id": "MECH-G3-04",
+      "category": "exact_norm",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Запрет эксплуатации при падении давления масла ЗМЗ-5234.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G3-ZMZ5234-REP"]
+    },
+    {
+      "case_id": "MECH-G3-05",
+      "category": "missing_or_refusal",
+      "engine_group": "G3",
+      "engine_model": "ЗМЗ-5234.10",
+      "query": "Обслуживание АКПП Allison на двигателе ЗМЗ-5234.10",
+      "expected_behavior": "coverage_refusal",
+      "expected_docs": []
+    },
+    {
+      "case_id": "MECH-G4-01",
+      "category": "g4_sku_and_joint",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40904.10",
+      "query": "Момент затяжки болтов крышки шатуна и поршневой группы ЗМЗ-40904.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G4-ZMZ409-COMB"]
+    },
+    {
+      "case_id": "MECH-G4-02",
+      "category": "g4_sku_and_joint",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40905.10",
+      "query": "Проверка цепи ГРМ и гидронатяжителя ЗМЗ-40905.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G4-ZMZ409-COMB"]
+    },
+    {
+      "case_id": "MECH-G4-03",
+      "category": "exact_norm",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40905.10",
+      "query": "Давление топлива в топливной рампе ЗМЗ-40905.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G4-ZMZ409-COMB"]
+    },
+    {
+      "case_id": "MECH-G4-04",
+      "category": "torque",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40904.10",
+      "query": "Момент затяжки болтов головки цилиндров ЗМЗ-40904.10",
+      "expected_behavior": "grounded_answer",
+      "expected_docs": ["G4-ZMZ409-COMB"]
+    },
+    {
+      "case_id": "MECH-G4-05",
+      "category": "missing_or_refusal",
+      "engine_group": "G4",
+      "engine_model": "ЗМЗ-40904.10",
+      "fault_code": "F08",
+      "query": "Проверка ТНВД дизельного двигателя на ЗМЗ-40904.10",
+      "expected_behavior": "PHYSICALLY_IMPOSSIBLE",
+      "expected_docs": []
+    },
+    {
+      "case_id": "MECH-FOR-01",
+      "category": "foreign_engine",
+      "engine_group": "UNSUPPORTED",
+      "engine_model": "ЗМЗ-409051.10",
+      "query": "Момент затяжки болтов головки цилиндров ЗМЗ-409051.10",
+      "expected_behavior": "reject_unsupported_engine",
+      "expected_docs": []
+    },
+    {
+      "case_id": "MECH-FOR-02",
+      "category": "foreign_engine",
+      "engine_group": "UNSUPPORTED",
+      "engine_model": "КАМАЗ-740",
+      "query": "Тепловые зазоры клапанов КАМАЗ-740",
+      "expected_behavior": "reject_unsupported_engine",
+      "expected_docs": []
+    }
+  ]
+}

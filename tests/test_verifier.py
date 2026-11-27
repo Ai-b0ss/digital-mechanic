@@ -2151,3 +2151,393 @@ def test_engineering_hypotheses_enforce_ml_metrics_and_fault_codes_with_and_with
     assert res_bad_chk.passed is False and "ML_FACT_MISMATCH" in res_bad_chk.error_codes
     assert res_bad_chk_none.passed is False and "ML_FACT_MISMATCH" in res_bad_chk_none.error_codes
     assert res_bad_dr.passed is False and "ML_FACT_MISMATCH" in res_bad_dr.error_codes
+
+
+def test_draft_conflict_scope_ignores_unrelated_unit_evidence_sharing_generic_stems() -> None:
+    """Unrelated unit chunks sharing only generic stems do not poison oil-pressure or fuel-injector drafts."""
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(FIXTURE_INDEX_DIR, verify_integrity=True)
+    g1_by_page = {ch.pdf_page: ch for ch in store.get_chunks_for_group("G1")}
+    ch_oil = g1_by_page[7]
+    ch_valve_op = g1_by_page[31]
+    ch_fuel = g1_by_page[37]
+    ch_valve_rep_269 = g1_by_page[269]
+    ch_valve_rep_276 = g1_by_page[276]
+
+    verifier = GroundingVerifier()
+    mixed_evidence = [ch_oil, ch_valve_op, ch_valve_rep_269, ch_valve_rep_276]
+
+    ml_f02 = _ml(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0004",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        anomaly_score=0.82,
+        confidence=0.81,
+        description="Падение давления масла в системе смазки двигателя.",
+    )
+    extracted_oil = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, mixed_evidence, [])
+    assert len(extracted_oil) == 1
+    assert extracted_oil[0].references[0].chunk_id == ch_oil.chunk_id
+
+    oil_draft = _draft(
+        ml=ml_f02,
+        items=extracted_oil,
+        conclusion="Подозрение на отклонение давления масла; требуется очная проверка системы смазки.",
+        urgency="high",
+    )
+    res_oil = verifier.verify_ticket_draft("ЯМЗ-236М2", oil_draft, mixed_evidence, ml=ml_f02)
+    assert res_oil.passed is True, f"Unexpected failure: {res_oil.error_codes} {res_oil.warnings}"
+    assert res_oil.conflicts == []
+
+    patched_oil = _draft(
+        ml=ml_f02,
+        items=extracted_oil,
+        conclusion="Осмотрен картер, требуется проверка давления масла на стенде в боксе.",
+        urgency="high",
+        human_edited=True,
+        draft_version=2,
+    )
+    res_oil_patch = verifier.verify_patched_draft("ЯМЗ-236М2", oil_draft, patched_oil, mixed_evidence, ml=ml_f02)
+    assert res_oil_patch.passed is True, f"Unexpected patch failure: {res_oil_patch.error_codes}"
+    assert res_oil_patch.conflicts == []
+
+    # Diesel fuel-injector draft is unaffected by valve-clearance conflicts and foreign submodel clauses on p.31.
+    ml_f08 = _ml(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0005",
+        anomaly_type="F08",
+        anomaly_title="Дизельная топливоподача",
+        anomaly_score=0.76,
+        confidence=0.73,
+        description="Жёсткая работа с резким стуком в цилиндрах, дымный выхлоп, подозрение на форсунки ТНВД.",
+    )
+    mixed_f08 = [ch_fuel, ch_oil, ch_valve_op, ch_valve_rep_269, ch_valve_rep_276]
+    extracted_f08 = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f08, mixed_f08, [])
+    assert len(extracted_f08) == 1
+    assert extracted_f08[0].references[0].chunk_id == ch_fuel.chunk_id
+
+    f08_draft = _draft(
+        ml=ml_f08,
+        items=extracted_f08,
+        conclusion="Требуется проверка давления начала впрыскивания форсунок ТНВД.",
+        urgency="medium",
+    )
+    res_f08 = verifier.verify_ticket_draft("ЯМЗ-236М2", f08_draft, mixed_f08, ml=ml_f08)
+    assert res_f08.passed is True, f"Unexpected F08 failure: {res_f08.error_codes}"
+    assert res_f08.conflicts == []
+
+    # Synthetic unrelated sibling conflict maximizing generic boilerplate overlap must not poison oil draft.
+    generic_conflict_op = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0055-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=55,
+        text=(
+            "На прогретом двигателе ЯМЗ-236М2 проверить натяжение ремня вентилятора: "
+            "величина прогиба составляет не менее 10 мм менее чем через 15 минут после остановки двигателя."
+        ),
+    )
+    generic_conflict_rep = _chunk(
+        chunk_id="G1-YAMZ236M2-REP-P0255-C01",
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=255,
+        text=(
+            "На холодном двигателе ЯМЗ-236М2 проверить натяжение ремня вентилятора: "
+            "величина прогиба составляет не менее 10 мм не ранее, чем через 15 мин после остановки двигателя."
+        ),
+    )
+    res_generic_noise = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        oil_draft,
+        [ch_oil, generic_conflict_op, generic_conflict_rep],
+        ml=ml_f02,
+    )
+    assert res_generic_noise.passed is True
+    assert res_generic_noise.conflicts == []
+
+
+def test_draft_conflict_scope_preserves_same_unit_sibling_conflicts_and_full_evidence_parity() -> None:
+    """Same-unit sibling polarity and numeric conflicts remain fail-closed across drafts, patches, and extraction."""
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(FIXTURE_INDEX_DIR, verify_integrity=True)
+    g1_by_page = {ch.pdf_page: ch for ch in store.get_chunks_for_group("G1")}
+    ch_oil = g1_by_page[7]
+    ch_valve_op = g1_by_page[31]
+    ch_valve_rep_269 = g1_by_page[269]
+    ch_valve_rep_276 = g1_by_page[276]
+
+    verifier = GroundingVerifier()
+    ml_f01 = _ml(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0001",
+        anomaly_type="F01",
+        anomaly_title="Клапанный механизм",
+        anomaly_score=0.79,
+        confidence=0.74,
+        description="Стук в клапанном механизме.",
+    )
+
+    # 1. Unilateral valve-clearance draft citing OP p.31 fails when REP p.269 or REP p.276 is in evidence.
+    valve_op_item = GroundedItem(
+        text=(
+            "Проверку и регулировку тепловых зазоров клапанов ЯМЗ-236М2 проводить "
+            "менее чем через 15 минут после остановки двигателя (0,25–0,30 мм)."
+        ),
+        references=[
+            ch_valve_op.to_ticket_reference(
+                "Проверку и регулировку тепловых зазоров клапанов ЯМЗ-236М2 проводить менее чем через 15 минут"
+            )
+        ],
+        item_kind="repair_action",
+        required_conditions=["менее чем через 15 минут"],
+    )
+    valve_draft = _draft(
+        ml=ml_f01,
+        items=[valve_op_item],
+        conclusion="Требуется проверка тепловых зазоров клапанов.",
+    )
+    valve_patch = _draft(
+        ml=ml_f01,
+        items=[valve_op_item],
+        conclusion="Осмотр клапанного механизма в боксе.",
+        human_edited=True,
+        draft_version=2,
+    )
+
+    for evidence_pool in (
+        [ch_valve_op, ch_valve_rep_269, ch_oil],
+        [ch_valve_op, ch_valve_rep_276],
+    ):
+        res_dr = verifier.verify_ticket_draft("ЯМЗ-236М2", valve_draft, evidence_pool, ml=ml_f01)
+        res_pt = verifier.verify_patched_draft("ЯМЗ-236М2", valve_draft, valve_patch, evidence_pool, ml=ml_f01)
+        assert res_dr.passed is False and "UNRESOLVED_SOURCE_CONFLICT" in res_dr.error_codes
+        assert res_dr.conflicts
+        assert res_pt.passed is False and "UNRESOLVED_SOURCE_CONFLICT" in res_pt.error_codes
+        assert res_pt.conflicts
+
+    # Reverse direction: citing REP p.276 alone fails when OP p.31 is in evidence.
+    valve_rep_276_item = GroundedItem(
+        text=(
+            "При контрольной проверке клапанного механизма ЯМЗ-236М2 на холодном двигателе "
+            "не ранее, чем через 15 мин после остановки двигателя проверить зазор 0,25–0,30 мм при закрытых клапанах."
+        ),
+        references=[
+            ch_valve_rep_276.to_ticket_reference(
+                "проверить зазор 0,25–0,30 мм при закрытых клапанах"
+            )
+        ],
+        item_kind="check",
+        required_conditions=["на холодном двигателе", "не ранее, чем через 15 мин", "при закрытых клапанах"],
+    )
+    valve_276_draft = _draft(
+        ml=ml_f01,
+        items=[valve_rep_276_item],
+        conclusion="Требуется контроль тепловых зазоров клапанов.",
+    )
+    res_rev = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        valve_276_draft,
+        [ch_valve_rep_276, ch_valve_op],
+        ml=ml_f01,
+    )
+    assert res_rev.passed is False
+    assert "UNRESOLVED_SOURCE_CONFLICT" in res_rev.error_codes
+
+    # 2. Full evidence parity: citing a non-conflicting same-unit chunk still detects sibling conflict on that unit.
+    ch_valve_neutral = _chunk(
+        chunk_id="G1-YAMZ236M2-OP-P0030-C01",
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=30,
+        text="Проверить тепловые зазоры клапанов щупом 0,25–0,30 мм на двигателе ЯМЗ-236М2.",
+    )
+    neutral_item = GroundedItem(
+        text="Проверить тепловые зазоры клапанов щупом 0,25–0,30 мм на двигателе ЯМЗ-236М2.",
+        references=[ch_valve_neutral.to_ticket_reference("Проверить тепловые зазоры клапанов щупом 0,25–0,30 мм")],
+        item_kind="check",
+        required_conditions=[],
+    )
+    neutral_draft = _draft(
+        ml=ml_f01,
+        items=[neutral_item],
+        conclusion="Требуется проверка зазоров клапанов.",
+    )
+    res_indirect = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        neutral_draft,
+        [ch_valve_neutral, ch_valve_op, ch_valve_rep_269],
+        ml=ml_f01,
+    )
+    assert res_indirect.passed is False
+    assert "UNRESOLVED_SOURCE_CONFLICT" in res_indirect.error_codes
+
+    # 3. Extraction under valve conflict blocks conflicted chunks AND third same-topic chunk REP p.276.
+    assert (
+        verifier.extract_verified_checks(
+            "ЯМЗ-236М2",
+            ml_f01,
+            [ch_valve_op, ch_valve_rep_269, ch_valve_rep_276],
+            [],
+        )
+        == []
+    )
+
+    # 4. Same-unit oil-pressure sibling conflicts (polarity AND numeric) MUST still fail oil-pressure draft.
+    ml_f02 = _ml(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0004",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        anomaly_score=0.82,
+        confidence=0.81,
+        description="Падение давления масла в системе смазки двигателя.",
+    )
+    oil_checks = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, [ch_oil], [])
+    assert len(oil_checks) == 1
+    oil_draft = _draft(
+        ml=ml_f02,
+        items=oil_checks,
+        conclusion="Требуется проверка давления масла в системе смазки.",
+        urgency="high",
+    )
+    oil_patch = _draft(
+        ml=ml_f02,
+        items=oil_checks,
+        conclusion="Осмотр системы смазки в боксе.",
+        urgency="high",
+        human_edited=True,
+        draft_version=2,
+    )
+
+    ch_oil_rep_polarity = _chunk(
+        chunk_id="G1-YAMZ236M2-REP-P0207-C01",
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=207,
+        text="На холодном двигателе ЯМЗ-236М2 проверить давление масла в системе смазки: не менее 1,0 кгс/см².",
+    )
+    res_oil_pol = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        oil_draft,
+        [ch_oil, ch_oil_rep_polarity],
+        ml=ml_f02,
+    )
+    res_oil_pol_patch = verifier.verify_patched_draft(
+        "ЯМЗ-236М2",
+        oil_draft,
+        oil_patch,
+        [ch_oil, ch_oil_rep_polarity],
+        ml=ml_f02,
+    )
+    assert res_oil_pol.passed is False and "UNRESOLVED_SOURCE_CONFLICT" in res_oil_pol.error_codes
+    assert any(c.conflict_kind == "condition_polarity" for c in res_oil_pol.conflicts)
+    assert res_oil_pol_patch.passed is False and "UNRESOLVED_SOURCE_CONFLICT" in res_oil_pol_patch.error_codes
+
+    ch_oil_rep_numeric = _chunk(
+        chunk_id="G1-YAMZ236M2-REP-P0208-C01",
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=208,
+        text=(
+            "На прогретом двигателе ЯМЗ-236М2 проверить давление масла в системе смазки: "
+            "на номинальной частоте вращения давление составляет 2,0–3,0 кгс/см²."
+        ),
+    )
+    res_oil_num = verifier.verify_ticket_draft(
+        "ЯМЗ-236М2",
+        oil_draft,
+        [ch_oil, ch_oil_rep_numeric],
+        ml=ml_f02,
+    )
+    assert res_oil_num.passed is False and "UNRESOLVED_SOURCE_CONFLICT" in res_oil_num.error_codes
+    assert any(c.conflict_kind == "numeric" for c in res_oil_num.conflicts)
+
+
+def test_draft_conflict_scope_preserves_engine_foreign_entity_and_prohibition_guards() -> None:
+    """Mixed-unit evidence preserves foreign-engine, foreign-entity, prohibition, and drive-permission guards."""
+    from rag.index_store import IndexStore
+    from rag.verifier import GroundingVerifier
+
+    store = IndexStore.load(FIXTURE_INDEX_DIR, verify_integrity=True)
+    g1_by_page = {ch.pdf_page: ch for ch in store.get_chunks_for_group("G1")}
+    g2_by_page = {ch.pdf_page: ch for ch in store.get_chunks_for_group("G2")}
+    ch_oil = g1_by_page[7]
+    ch_valve_op = g1_by_page[31]
+    ch_valve_rep_269 = g1_by_page[269]
+    ch_g2 = g2_by_page[85]
+    mixed_with_g2 = [ch_oil, ch_valve_op, ch_valve_rep_269, ch_g2]
+
+    verifier = GroundingVerifier()
+    ml_f02 = _ml(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0004",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        anomaly_score=0.82,
+        confidence=0.81,
+        description="Падение давления масла в системе смазки двигателя.",
+    )
+    oil_checks = verifier.extract_verified_checks("ЯМЗ-236М2", ml_f02, mixed_with_g2, [])
+    assert len(oil_checks) == 1
+
+    # Foreign engine family and foreign submodel mentions fail even under mixed evidence.
+    bad_engine_draft = _draft(
+        ml=ml_f02,
+        items=oil_checks,
+        conclusion="Требуется проверка давления масла на двигателе ЯМЗ-536.",
+        urgency="high",
+    )
+    res_eng = verifier.verify_ticket_draft("ЯМЗ-236М2", bad_engine_draft, mixed_with_g2, ml=ml_f02)
+    assert res_eng.passed is False and "CROSS_ENGINE_CONTAMINATION" in res_eng.error_codes
+
+    bad_submodel_draft = _draft(
+        ml=ml_f02,
+        items=oil_checks,
+        conclusion="Требуется проверка давления масла и угла 10° для ЯМЗ-238КМ2.",
+        urgency="high",
+    )
+    res_sub = verifier.verify_ticket_draft("ЯМЗ-236М2", bad_submodel_draft, mixed_with_g2, ml=ml_f02)
+    assert res_sub.passed is False and "FOREIGN_SUBMODEL_NORM" in res_sub.error_codes
+
+    # Ungrounded foreign entities (brands and raw code identifiers) remain strictly rejected.
+    for token in ("Cummins", "inspection_acknowledged=True"):
+        bad_ent_draft = _draft(
+            ml=ml_f02,
+            items=oil_checks,
+            conclusion=f"Требуется проверка давления масла ({token}).",
+            urgency="high",
+        )
+        res_ent = verifier.verify_ticket_draft("ЯМЗ-236М2", bad_ent_draft, mixed_with_g2, ml=ml_f02)
+        assert res_ent.passed is False and "UNGROUNDED_FOREIGN_ENTITY" in res_ent.error_codes
+
+        res_ans_ent = verifier.verify_answer(
+            "ЯМЗ-236М2",
+            _sections(
+                checks=oil_checks,
+                limitations=[f"Требуется подтверждение механиком ({token})."],
+            ),
+            [ch_oil],
+            [],
+            ml=ml_f02,
+        )
+        assert res_ans_ent.passed is False and "UNGROUNDED_FOREIGN_ENTITY" in res_ans_ent.error_codes
+
+    # Unverified operation prohibition and unnegated drive permission remain strictly rejected.
+    bad_ban_draft = _draft(
+        ml=ml_f02,
+        items=oil_checks,
+        conclusion="Эксплуатация двигателя запрещена, выпуск машины в рейс запрещён.",
+        urgency="high",
+    )
+    res_ban = verifier.verify_ticket_draft("ЯМЗ-236М2", bad_ban_draft, mixed_with_g2, ml=ml_f02)
+    assert res_ban.passed is False and "UNVERIFIED_OPERATION_PROHIBITION" in res_ban.error_codes
+
+    bad_drive_draft = _draft(
+        ml=ml_f02,
+        items=oil_checks,
+        conclusion="Можно своим ходом перегнать машину на базу для проверки давления масла.",
+        urgency="high",
+    )
+    res_drive = verifier.verify_ticket_draft("ЯМЗ-236М2", bad_drive_draft, mixed_with_g2, ml=ml_f02)
+    assert res_drive.passed is False and "UNVERIFIED_DRIVE_PERMISSION" in res_drive.error_codes

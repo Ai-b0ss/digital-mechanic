@@ -31,6 +31,7 @@ from agent.llm_provider import (
 )
 from agent.orchestrator import (
     DiagnosticOrchestrator,
+    OrchestratorCancelledError,
     StaleContextError,
     build_verified_ticket_draft,
     has_inline_citation_leak,
@@ -65,6 +66,7 @@ from agent.prompts import (
     sanitize_breadcrumb_label,
 )
 from agent.tools import (
+    CHAT_ALLOWED_STATES,
     FORBIDDEN_WRITE_TOOL_NAMES,
     PinnedTurnContext,
     ToolAuthorizationError,
@@ -105,6 +107,7 @@ from contracts.models import (
     TicketDraft,
     VerificationResult,
     compute_ml_fact_hash,
+    is_transition_allowed,
 )
 from economics import (
     BudgetLimits,
@@ -3649,3 +3652,726 @@ def test_write_json_artifact_redacts_nested_secrets_and_preserves_fleet_and_ledg
     summary_path = write_json_artifact(summary, tmp_path / "summary_clean.json")
     loaded_summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert loaded_summary["tokens"] == summary["tokens"]
+
+
+def test_ack_warning_uses_pure_russian_prose_while_confirmation_guard_stays_strict() -> None:
+    """Mechanic-facing ack warnings avoid internal field syntax while confirmation validation stays strict."""
+    import re
+
+    latin_entity_re = re.compile(
+        r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9\-]+[A-Za-z0-9]|ZF|MAN|DAF|CAT|MTU)(?![A-Za-z0-9])"
+    )
+    allowed_latin = {
+        "ml",
+        "toir",
+        "bad",
+        "good",
+        "low",
+        "high",
+        "medium",
+        "normal",
+        "anomaly",
+        "warning",
+        "check",
+        "failed",
+        "model",
+        "score",
+        "confidence",
+        "status",
+        "signal",
+        "quality",
+        "mock",
+        "mock-v1",
+        "f01",
+        "f02",
+        "f03",
+        "f04",
+        "f05",
+        "f06",
+        "f07",
+        "f08",
+        "f09",
+        "f10",
+        "f11",
+        "f12",
+        "f13",
+        "f14",
+    }
+
+    class _StrictLatinLimitationsVerifier(FakeVerifier):
+        def verify_answer(
+            self,
+            engine_model: str,
+            sections: StructuredDiagnosticSections,
+            retrieved_chunks: list[EvidenceChunk],
+            conflicts: list[SourceConflict],
+            *,
+            ml: MLDiagnosis | None,
+        ) -> VerificationResult:
+            allowed = set(allowed_latin)
+            for ch in retrieved_chunks:
+                for m in latin_entity_re.finditer(f"{ch.chunk_id} {ch.document_id} {ch.manual} {ch.text}"):
+                    allowed.add(m.group(1).lower())
+            if ml is not None:
+                for fld in (ml.vehicle_id, ml.session_id, ml.model_version, ml.anomaly_type or ""):
+                    for m in latin_entity_re.finditer(fld):
+                        allowed.add(m.group(1).lower())
+            ungrounded: list[str] = []
+            for text in [*sections.limitations, *(item.text for item in sections.manual_checks)]:
+                for m in latin_entity_re.finditer(text):
+                    tok = m.group(1)
+                    if tok.lower() not in allowed and not re.fullmatch(r"[a-z]\d+", tok.lower()):
+                        ungrounded.append(tok)
+            if ungrounded:
+                return VerificationResult(
+                    passed=False,
+                    error_codes=["UNGROUNDED_FOREIGN_ENTITY"],
+                    warnings=[],
+                    conflicts=[],
+                    ungrounded_entities=ungrounded,
+                )
+            return super().verify_answer(engine_model, sections, retrieved_chunks, conflicts, ml=ml)
+
+    chunk = _make_chunk()
+    ack_cases = (
+        _make_ml(signal_quality="warning", confidence=0.75, anomaly_score=0.72),
+        _make_ml(signal_quality="good", confidence=0.56, anomaly_score=0.74),
+        _make_ml(signal_quality="good", confidence=0.80, anomaly_score=0.42),
+    )
+
+    for ml_case in ack_cases:
+        pol = assess_diagnosis_policy(ml_case, "ЯМЗ-236М2", capability_port=FakeCapabilityPort())
+        assert pol.requires_ack is True
+        assert pol.allow_draft is True
+        assert any("подтверждение предупреждения механиком" in w for w in pol.warnings)
+        assert all("inspection_acknowledged" not in w for w in pol.warnings)
+
+        diag_json = json.dumps(
+            {
+                "summary": "Зафиксировано подозрение на отклонение; требуется очная проверка по руководству.",
+                "engineering_hypotheses": [],
+                "manual_checks": [
+                    {
+                        "text": "Проверить зазоры клапанов на холодном двигателе: впускные 0,25 мм, выпускные 0,30 мм.",
+                        "chunk_ids": [chunk.chunk_id],
+                    }
+                ],
+                "manual_repair_actions": [],
+                "cited_chunk_ids": [chunk.chunk_id],
+                "limitations": [],
+            },
+            ensure_ascii=False,
+        )
+        orch, st, _, _, _, _ = _build_orchestrator(
+            ml=ml_case,
+            chunks=[chunk],
+            verifier=_StrictLatinLimitationsVerifier(),
+            llm=ScriptedLLMProvider([_llm_resp(diag_json)]),
+        )
+        out = orch.run_diagnosis(
+            "chat-1",
+            vehicle_id=ml_case.vehicle_id,
+            session_id=ml_case.session_id,
+            engine_model="ЯМЗ-236М2",
+        )
+        assert out.status == "completed"
+        assert out.final_state == SessionState.DIAGNOSED_ANOMALY
+        assert out.trace.llm_calls == 1
+        assert out.trace.fallback_used is False
+        assert out.sections.evidence_gap is None
+        assert st.get_chat_session("chat-1").state == SessionState.DIAGNOSED_ANOMALY  # type: ignore[union-attr]
+
+    # Chat tool flow invoking get_ml_diagnosis on a warning session also passes strict limitation verification.
+    ml_warn = ack_cases[0]
+    chat_llm = ScriptedLLMProvider(
+        [
+            _llm_resp("", tool_calls=[LLMToolCall(call_id="c1", name="get_ml_diagnosis", arguments={})]),
+            _llm_resp(
+                "",
+                tool_calls=[
+                    LLMToolCall(
+                        call_id="c2",
+                        name="search_manual_evidence",
+                        arguments={"query": "зазор клапанов", "fault_code": "F01", "top_k": 4},
+                    )
+                ],
+            ),
+            _llm_resp(
+                json.dumps(
+                    {
+                        "answer_summary": (
+                            "Проверить зазоры клапанов на холодном двигателе: "
+                            "впускные 0,25 мм, выпускные 0,30 мм."
+                        ),
+                        "details": "",
+                        "cited_chunk_ids": [chunk.chunk_id],
+                        "insufficient_evidence": False,
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+        ]
+    )
+    orch_chat, st_chat, _, _, _, _ = _build_orchestrator(
+        ml=ml_warn,
+        chunks=[chunk],
+        verifier=_StrictLatinLimitationsVerifier(),
+        llm=chat_llm,
+    )
+    out_chat = orch_chat.handle_message(
+        "chat-1",
+        "Проведи диагностику и укажи проверки по руководству.",
+        vehicle_id=ml_warn.vehicle_id,
+        session_id=ml_warn.session_id,
+        engine_model="ЯМЗ-236М2",
+    )
+    assert out_chat.status == "completed"
+    assert out_chat.final_state == SessionState.DIAGNOSED_ANOMALY
+    assert len(st_chat.list_messages("chat-1")) == 1
+
+    # Negative: confirmation guard remains strict and rejects unacknowledged confirmation requests.
+    draft_out = build_verified_ticket_draft(
+        chat_id="chat-1",
+        context_version=1,
+        engine_model="ЯМЗ-236М2",
+        ml=ml_warn,
+        retrieved_chunks=[chunk],
+        verifier=_StrictLatinLimitationsVerifier(),
+        capability_port=FakeCapabilityPort(),
+    )
+    assert draft_out.can_submit is True
+    assert draft_out.draft is not None
+    assert draft_out.draft.requires_ack is True
+
+    pol_warn = assess_diagnosis_policy(ml_warn, "ЯМЗ-236М2", capability_port=FakeCapabilityPort())
+    unacked = ConfirmDraftRequest(
+        draft_version=draft_out.draft.draft_version,
+        version_hash=draft_out.draft.version_hash,
+        inspection_acknowledged=False,
+    )
+    errs = validate_confirmation_policy(unacked, draft_out.draft, assessment=pol_warn)
+    assert errs
+    assert any("inspection_acknowledged" in e for e in errs)
+
+    acked = ConfirmDraftRequest.model_validate(
+        {
+            "draft_version": draft_out.draft.draft_version,
+            "version_hash": draft_out.draft.version_hash,
+            "warning_acknowledged": True,
+        }
+    )
+    assert validate_confirmation_policy(acked, draft_out.draft, assessment=pol_warn) == []
+
+    # Negative: genuinely ungrounded foreign brand token in LLM output is still rejected.
+    bad_brand_json = json.dumps(
+        {
+            "summary": "Рекомендуется замена узла Allison.",
+            "manual_checks": [{"text": "Проверить клапан Allison на стенде.", "chunk_ids": [chunk.chunk_id]}],
+            "cited_chunk_ids": [chunk.chunk_id],
+            "limitations": ["Требуется узел Allison."],
+        },
+        ensure_ascii=False,
+    )
+    orch_bad, _, _, _, _, _ = _build_orchestrator(
+        ml=ml_warn,
+        chunks=[chunk],
+        verifier=_StrictLatinLimitationsVerifier(),
+        llm=ScriptedLLMProvider([_llm_resp(bad_brand_json), _llm_resp(bad_brand_json)]),
+    )
+    out_bad = orch_bad.run_diagnosis(
+        "chat-1",
+        vehicle_id=ml_warn.vehicle_id,
+        session_id=ml_warn.session_id,
+        engine_model="ЯМЗ-236М2",
+    )
+    assert out_bad.trace.fallback_used is True
+
+
+def test_direct_draft_creation_enforces_deadline_cancel_and_ledger_finalization() -> None:
+    """Direct create_ticket_draft bounds draft/search deadlines, transitions on cancel, and finalizes ledger."""
+    chunk = _make_chunk()
+    ml = _make_ml()
+
+    def _track_ledgers(orch: DiagnosticOrchestrator) -> list[ScenarioLedger]:
+        created: list[ScenarioLedger] = []
+        orig_new = orch._new_ledger
+
+        def _wrapped(*args: Any, **kwargs: Any) -> ScenarioLedger:
+            led = orig_new(*args, **kwargs)
+            created.append(led)
+            return led
+
+        orch._new_ledger = _wrapped  # type: ignore[method-assign]
+        return created
+
+    # 1. Slow verifier exceeds draft timeout -> ToolTimeoutError, 0 drafts, state intact, ledger finalized.
+    ver_done = threading.Event()
+
+    class _SlowVerifier(FakeVerifier):
+        def extract_verified_checks(
+            self,
+            engine_model: str,
+            ml_arg: MLDiagnosis,
+            retrieved_chunks: list[EvidenceChunk],
+            conflicts: list[SourceConflict],
+        ) -> list[GroundedItem]:
+            time.sleep(0.30)
+            res = super().extract_verified_checks(engine_model, ml_arg, retrieved_chunks, conflicts)
+            ver_done.set()
+            return res
+
+    orch_tmo, st_tmo, _, _, _, _ = _build_orchestrator(
+        ml=ml,
+        chunks=[chunk],
+        verifier=_SlowVerifier(),
+        settings=Settings(_env_file=None, dm_draft_tool_timeout_seconds=0.05, dm_turn_timeout_seconds=0.5),
+    )
+    ledgers_tmo = _track_ledgers(orch_tmo)
+    st_tmo.seed_session("chat-1", state=SessionState.DIAGNOSED_ANOMALY)
+    t0 = time.monotonic()
+    with pytest.raises(ToolTimeoutError):
+        orch_tmo.create_ticket_draft(
+            "chat-1",
+            ml=ml,
+            engine_model="ЯМЗ-236М2",
+            retrieved_chunks=[chunk],
+            scenario_id="draft_tmo_verifier",
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.25
+    assert ver_done.wait(timeout=1.0)
+    time.sleep(0.03)
+    assert st_tmo.drafts == {}
+    assert st_tmo.get_chat_session("chat-1").state == SessionState.DIAGNOSED_ANOMALY  # type: ignore[union-attr]
+    assert len(ledgers_tmo) == 1 and ledgers_tmo[0].final_status == "timeout"
+    tmo_attempts = st_tmo.list_attempts("draft_tmo_verifier")
+    assert any(
+        a.step_kind == "ticket_drafting"
+        and not a.succeeded
+        and a.usage_source == "unknown_missing"
+        and not a.accounting_complete
+        and a.prompt_tokens is None
+        and a.llm_cost_usd is None
+        for a in tmo_attempts
+    )
+
+    # 2. Slow retriever with retrieved_chunks=None exceeds tool timeout -> ToolTimeoutError + finalized ledger.
+    class _SlowRetriever(FakeRetriever):
+        def search(
+            self,
+            engine_model: str,
+            query: str,
+            fault_code: str | None = None,
+            top_k: int = 6,
+        ) -> RetrievalResult:
+            time.sleep(0.30)
+            return super().search(engine_model, query, fault_code=fault_code, top_k=top_k)
+
+    orch_ret, st_ret, _, _, _, _ = _build_orchestrator(
+        ml=ml,
+        chunks=[chunk],
+        settings=Settings(_env_file=None, dm_tool_timeout_seconds=0.05, dm_draft_tool_timeout_seconds=0.5),
+    )
+    orch_ret.retriever = _SlowRetriever(chunks=[chunk])
+    ledgers_ret = _track_ledgers(orch_ret)
+    st_ret.seed_session("chat-1", state=SessionState.DIAGNOSED_ANOMALY)
+    with pytest.raises(ToolTimeoutError):
+        orch_ret.create_ticket_draft(
+            "chat-1",
+            ml=ml,
+            engine_model="ЯМЗ-236М2",
+            retrieved_chunks=None,
+            scenario_id="draft_tmo_retriever",
+        )
+    assert st_ret.drafts == {}
+    assert st_ret.get_chat_session("chat-1").state == SessionState.DIAGNOSED_ANOMALY  # type: ignore[union-attr]
+    assert len(ledgers_ret) == 1 and ledgers_ret[0].final_status == "timeout"
+
+    # 3. Direct cancel -> OrchestratorCancelledError, state CANCELLED, 0 drafts, ledger finalized.
+    orch_canc, st_canc, _, _, _, _ = _build_orchestrator(ml=ml, chunks=[chunk])
+    ledgers_canc = _track_ledgers(orch_canc)
+    st_canc.seed_session("chat-1", state=SessionState.DIAGNOSED_ANOMALY)
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(OrchestratorCancelledError):
+        orch_canc.create_ticket_draft(
+            "chat-1",
+            ml=ml,
+            engine_model="ЯМЗ-236М2",
+            retrieved_chunks=[chunk],
+            cancel_event=ev,
+            scenario_id="draft_cancel_preset",
+        )
+    assert st_canc.drafts == {}
+    assert st_canc.get_chat_session("chat-1").state == SessionState.CANCELLED  # type: ignore[union-attr]
+    assert len(ledgers_canc) == 1 and ledgers_canc[0].final_status == "cancelled"
+
+    # 3b. Mid-flight direct cancel while verifier is running -> OrchestratorCancelledError, CANCELLED, 0 drafts.
+    mid_started = threading.Event()
+    mid_finished = threading.Event()
+
+    class _MidCancelVerifier(FakeVerifier):
+        def extract_verified_checks(
+            self,
+            engine_model: str,
+            ml_arg: MLDiagnosis,
+            retrieved_chunks: list[EvidenceChunk],
+            conflicts: list[SourceConflict],
+        ) -> list[GroundedItem]:
+            mid_started.set()
+            time.sleep(0.25)
+            res = super().extract_verified_checks(engine_model, ml_arg, retrieved_chunks, conflicts)
+            mid_finished.set()
+            return res
+
+    orch_mid, st_mid, _, _, _, _ = _build_orchestrator(
+        ml=ml,
+        chunks=[chunk],
+        verifier=_MidCancelVerifier(),
+        settings=Settings(_env_file=None, dm_draft_tool_timeout_seconds=2.0, dm_turn_timeout_seconds=3.0),
+    )
+    ledgers_mid = _track_ledgers(orch_mid)
+    st_mid.seed_session("chat-1", state=SessionState.DIAGNOSED_ANOMALY)
+    mid_cancel = threading.Event()
+
+    def _trigger_cancel() -> None:
+        if mid_started.wait(timeout=1.0):
+            mid_cancel.set()
+
+    canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+    canceller.start()
+    with pytest.raises(OrchestratorCancelledError):
+        orch_mid.create_ticket_draft(
+            "chat-1",
+            ml=ml,
+            engine_model="ЯМЗ-236М2",
+            retrieved_chunks=[chunk],
+            cancel_event=mid_cancel,
+            scenario_id="draft_cancel_midflight",
+        )
+    canceller.join(timeout=1.0)
+    assert mid_finished.wait(timeout=1.0)
+    time.sleep(0.03)
+    assert st_mid.drafts == {}
+    assert st_mid.get_chat_session("chat-1").state == SessionState.CANCELLED  # type: ignore[union-attr]
+    assert len(ledgers_mid) == 1 and ledgers_mid[0].final_status == "cancelled"
+
+    # 4. Outer deadline wrapper timing out sets timed_out=True on local_cancel -> NEVER flips state to CANCELLED.
+    ver_started = threading.Event()
+    ver_finished = threading.Event()
+
+    class _BlockingVerifier(FakeVerifier):
+        def extract_verified_checks(
+            self,
+            engine_model: str,
+            ml_arg: MLDiagnosis,
+            retrieved_chunks: list[EvidenceChunk],
+            conflicts: list[SourceConflict],
+        ) -> list[GroundedItem]:
+            ver_started.set()
+            time.sleep(0.25)
+            res = super().extract_verified_checks(engine_model, ml_arg, retrieved_chunks, conflicts)
+            ver_finished.set()
+            return res
+
+    orch_outer, st_outer, _, _, _, _ = _build_orchestrator(
+        ml=ml,
+        chunks=[chunk],
+        verifier=_BlockingVerifier(),
+        settings=Settings(_env_file=None, dm_draft_tool_timeout_seconds=0.5, dm_turn_timeout_seconds=1.0),
+    )
+    st_outer.seed_session("chat-1", state=SessionState.DIAGNOSED_ANOMALY)
+    outer_cancel = threading.Event()
+    with pytest.raises(ToolTimeoutError):
+        execute_tool_with_deadline(
+            lambda local_cancel: orch_outer.create_ticket_draft(
+                "chat-1",
+                ml=ml,
+                engine_model="ЯМЗ-236М2",
+                retrieved_chunks=[chunk],
+                cancel_event=local_cancel,
+            ),
+            timeout_s=0.05,
+            cancel_event=outer_cancel,
+            tool_name="outer_draft_wrapper",
+        )
+    assert ver_started.is_set()
+    assert ver_finished.wait(timeout=1.0)
+    time.sleep(0.05)
+    assert st_outer.drafts == {}
+    assert st_outer.get_chat_session("chat-1").state == SessionState.DIAGNOSED_ANOMALY  # type: ignore[union-attr]
+
+
+def test_orchestrator_persists_pinned_ml_before_draft_and_stays_port_compatible() -> None:
+    """Orchestrator persists pinned ML before save_draft via optional store capability without breaking strict ports."""
+
+    class _DiagnosisPinningStateStore(FakeStateStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pinned_ml_by_chat: dict[str, MLDiagnosis] = {}
+            self.event_log: list[tuple[str, bool]] = []
+
+        def save_session_diagnosis(
+            self,
+            chat_id: str,
+            *,
+            expected_context_version: int,
+            diagnosis: MLDiagnosis,
+        ) -> None:
+            cur = self.sessions[chat_id]
+            if cur.context_version != expected_context_version:
+                raise ValueError("context_version conflict")
+            if cur.state in {SessionState.CANCELLED, SessionState.CLOSED}:
+                raise ValueError("cannot persist diagnosis in terminal/cancelled state")
+            self.pinned_ml_by_chat[chat_id] = diagnosis
+            self.event_log.append(("save_session_diagnosis", True))
+
+        def load_session_diagnosis(self, chat_id: str) -> MLDiagnosis | None:
+            return self.pinned_ml_by_chat.get(chat_id)
+
+        def save_draft(self, draft: TicketDraft) -> TicketDraft:
+            pinned = self.pinned_ml_by_chat.get(draft.chat_id)
+            self.event_log.append(("save_draft", pinned is not None))
+            if pinned is not None and draft.ml_fact_hash != compute_ml_fact_hash(pinned):
+                raise ValueError("draft ml_fact_hash mismatch against persisted diagnosis")
+            return super().save_draft(draft)
+
+    chunk = _make_chunk()
+    ml_true = _make_ml(anomaly_score=0.82, confidence=0.81)
+    ml_other = _make_ml(anomaly_score=0.95, confidence=0.94)
+
+    # 1. Direct run_diagnosis persists pinned ML immediately; mismatched draft is rejected at save_draft.
+    pin_store = _DiagnosisPinningStateStore()
+    pin_store.seed_session("chat-1", state=SessionState.SELECTED)
+    diag_json = json.dumps(
+        {
+            "summary": "Проверить зазоры клапанов на холодном двигателе.",
+            "manual_checks": [
+                {
+                    "text": "Проверить зазоры клапанов на холодном двигателе: впускные 0,25 мм, выпускные 0,30 мм.",
+                    "chunk_ids": [chunk.chunk_id],
+                }
+            ],
+            "cited_chunk_ids": [chunk.chunk_id],
+        },
+        ensure_ascii=False,
+    )
+    orch_dir, _, _, _, _, _ = _build_orchestrator(
+        store=pin_store,
+        ml=ml_true,
+        chunks=[chunk],
+        llm=ScriptedLLMProvider([_llm_resp(diag_json)]),
+    )
+    diag_out = orch_dir.run_diagnosis("chat-1", vehicle_id="V-001", session_id="S-0001", engine_model="ЯМЗ-236М2")
+    assert diag_out.status == "completed"
+    assert pin_store.load_session_diagnosis("chat-1") == ml_true
+
+    # Negative: create_ticket_draft with a mismatched ML MUST NOT overwrite pinned ML and fails at save_draft.
+    with pytest.raises(ValueError, match="ml_fact_hash mismatch"):
+        orch_dir.create_ticket_draft("chat-1", ml=ml_other, engine_model="ЯМЗ-236М2", retrieved_chunks=[chunk])
+    assert pin_store.load_session_diagnosis("chat-1") == ml_true
+    assert pin_store.drafts == {}
+
+    # Positive: create_ticket_draft with matching ML succeeds cleanly.
+    ok_draft = orch_dir.create_ticket_draft("chat-1", ml=ml_true, engine_model="ЯМЗ-236М2", retrieved_chunks=[chunk])
+    assert ok_draft.can_submit is True
+    assert len(pin_store.drafts) == 1
+
+    # 2. Single-turn F5 handle_message (get_ml_diagnosis -> search_manual_evidence -> prepare_ticket_draft):
+    #    pinned ML is persisted strictly BEFORE save_draft runs.
+    pin_f5 = _DiagnosisPinningStateStore()
+    pin_f5.seed_session("chat-1", state=SessionState.SELECTED)
+    f5_llm = ScriptedLLMProvider(
+        [
+            _llm_resp("", tool_calls=[LLMToolCall(call_id="c1", name="get_ml_diagnosis", arguments={})]),
+            _llm_resp(
+                "",
+                tool_calls=[
+                    LLMToolCall(
+                        call_id="c2",
+                        name="search_manual_evidence",
+                        arguments={"query": "зазор клапанов", "fault_code": "F01", "top_k": 4},
+                    )
+                ],
+            ),
+            _llm_resp(
+                "",
+                tool_calls=[
+                    LLMToolCall(
+                        call_id="c3",
+                        name="prepare_ticket_draft",
+                        arguments={"reason": "Подготовить черновик заявки"},
+                    )
+                ],
+            ),
+        ]
+    )
+    orch_f5, _, _, _, _, _ = _build_orchestrator(store=pin_f5, ml=ml_true, chunks=[chunk], llm=f5_llm)
+    f5_out = orch_f5.handle_message(
+        "chat-1",
+        "Выполни диагностику и сразу подготовь черновик заявки.",
+        vehicle_id="V-001",
+        session_id="S-0001",
+        engine_model="ЯМЗ-236М2",
+    )
+    assert f5_out.status == "completed"
+    assert f5_out.prepared_draft is not None
+    assert pin_f5.event_log == [("save_session_diagnosis", True), ("save_draft", True)]
+
+    # 3. Direct create_ticket_draft without prior run_diagnosis persists pinned ML before save_draft.
+    pin_direct = _DiagnosisPinningStateStore()
+    pin_direct.seed_session("chat-1", state=SessionState.DIAGNOSED_ANOMALY)
+    orch_direct_only, _, _, _, _, _ = _build_orchestrator(store=pin_direct, ml=ml_true, chunks=[chunk])
+    direct_out = orch_direct_only.create_ticket_draft(
+        "chat-1", ml=ml_true, engine_model="ЯМЗ-236М2", retrieved_chunks=[chunk]
+    )
+    assert direct_out.can_submit is True
+    assert pin_direct.event_log == [("save_session_diagnosis", True), ("save_draft", True)]
+
+    # 4. Strict StateStorePort-only store (without save_session_diagnosis) stays 100% compatible.
+    strict_store = FakeStateStore()
+    assert not hasattr(strict_store, "save_session_diagnosis")
+    strict_store.seed_session("chat-1", state=SessionState.SELECTED)
+    orch_strict, _, _, _, _, _ = _build_orchestrator(
+        store=strict_store,
+        ml=ml_true,
+        chunks=[chunk],
+        llm=ScriptedLLMProvider([_llm_resp(diag_json)]),
+    )
+    strict_diag = orch_strict.run_diagnosis("chat-1", vehicle_id="V-001", session_id="S-0001", engine_model="ЯМЗ-236М2")
+    assert strict_diag.status == "completed"
+    strict_draft = orch_strict.create_ticket_draft(
+        "chat-1", ml=ml_true, engine_model="ЯМЗ-236М2", retrieved_chunks=[chunk]
+    )
+    assert strict_draft.can_submit is True
+
+
+def test_non_chat_fsm_states_rejected_before_llm_with_consistent_authorized_tools() -> None:
+    """CANCELLED, SERVICE_ERROR, and other non-chat FSM states authorize zero tools and fail closed pre-LLM."""
+    chunk = _make_chunk()
+    ml = _make_ml()
+
+    # 1. Exact 16-state parity between CHAT_ALLOWED_STATES and FSM self-loops in ALLOWED_STATE_TRANSITIONS.
+    expected_chat_states = frozenset(st for st in SessionState if is_transition_allowed(st, st))
+    assert CHAT_ALLOWED_STATES == expected_chat_states
+
+    non_chat_states = (
+        SessionState.IDLE,
+        SessionState.FETCHING_DIAGNOSIS,
+        SessionState.SUBMITTING,
+        SessionState.CANCELLED,
+        SessionState.SERVICE_ERROR,
+        SessionState.CLOSED,
+    )
+    assert set(non_chat_states) == (set(SessionState) - CHAT_ALLOWED_STATES)
+
+    for state in non_chat_states:
+        for existing in (None, ml):
+            pinned = PinnedTurnContext(
+                chat_id="chat-1",
+                context_version=1,
+                vehicle_id="V-001",
+                session_id="S-0001",
+                engine_model="ЯМЗ-236М2",
+                engine_group="G1",
+                session_state=state,
+                existing_ml=existing,
+            )
+            assert authorized_tools_for_context(pinned) == ()
+
+    # Positive: SELECTED authorizes get_ml_diagnosis when no ML diagnosis is present yet.
+    pinned_sel = PinnedTurnContext(
+        chat_id="chat-1",
+        context_version=1,
+        vehicle_id="V-001",
+        session_id="S-0001",
+        engine_model="ЯМЗ-236М2",
+        engine_group="G1",
+        session_state=SessionState.SELECTED,
+        existing_ml=None,
+    )
+    assert ToolName.GET_ML_DIAGNOSIS in authorized_tools_for_context(pinned_sel)
+
+    # 2. Direct handle_message in CANCELLED, SERVICE_ERROR, and other non-chat states burns 0 LLM calls and
+    #    persists 0 assistant messages.
+    class _NeverCallLLM:
+        def complete_with_tools(self, *args: Any, **kwargs: Any) -> LLMResponse:
+            raise AssertionError("LLM must not be invoked in non-chat FSM states")
+
+        def provider_metadata(self) -> dict[str, Any]:
+            return {"provider": "never", "model": "never"}
+
+    for state in non_chat_states:
+        orch_blk, st_blk, _, _, _, _ = _build_orchestrator(chunks=[chunk], llm=_NeverCallLLM())
+        st_blk.seed_session("chat-1", state=state)
+        out_blk = orch_blk.handle_message(
+            "chat-1",
+            "Какие зазоры клапанов у двигателя ЯМЗ-236М2?",
+            vehicle_id="V-001",
+            session_id="S-0001",
+            engine_model="ЯМЗ-236М2",
+            existing_ml=ml if state == SessionState.CANCELLED else None,
+            existing_chunks=[chunk],
+        )
+        assert out_blk.status == "blocked_policy"
+        assert out_blk.final_state == state
+        assert out_blk.errors == ["invalid_chat_state"]
+        assert out_blk.trace.llm_calls == 0
+        assert out_blk.trace.tools_selected == []
+        assert out_blk.evidence_guard_triggered is True
+        assert out_blk.ledger_summary["final_status"] == "blocked_policy"
+        assert st_blk.list_messages("chat-1") == []
+
+    # 3. Intra-turn get_ml_diagnosis failure transitions SELECTED -> SERVICE_ERROR and exits immediately
+    #    without spending a second LLM round in SERVICE_ERROR.
+    fail_ml_llm = ScriptedLLMProvider(
+        [
+            _llm_resp("", tool_calls=[LLMToolCall(call_id="c1", name="get_ml_diagnosis", arguments={})]),
+            _llm_resp(json.dumps({"answer_summary": "should never run"}, ensure_ascii=False)),
+        ]
+    )
+    orch_err, st_err, _, _, _, _ = _build_orchestrator(
+        ml=lambda v, s: (_ for _ in ()).throw(RuntimeError("ML 503")),
+        chunks=[chunk],
+        llm=fail_ml_llm,
+    )
+    st_err.seed_session("chat-1", state=SessionState.SELECTED)
+    out_err = orch_err.handle_message(
+        "chat-1",
+        "Проведи диагностику.",
+        vehicle_id="V-001",
+        session_id="S-0001",
+        engine_model="ЯМЗ-236М2",
+        max_rounds=3,
+    )
+    assert out_err.status == "error"
+    assert out_err.final_state == SessionState.SERVICE_ERROR
+    assert out_err.trace.llm_calls == 1
+    assert len(fail_ml_llm.calls) == 1
+    assert st_err.list_messages("chat-1") == []
+
+    # 4. Positive recovery: run_diagnosis cleanly re-enters diagnosis from CANCELLED and SERVICE_ERROR.
+    diag_json = json.dumps(
+        {
+            "summary": "Проверить зазоры клапанов на холодном двигателе.",
+            "manual_checks": [
+                {
+                    "text": "Проверить зазоры клапанов на холодном двигателе: впускные 0,25 мм, выпускные 0,30 мм.",
+                    "chunk_ids": [chunk.chunk_id],
+                }
+            ],
+            "cited_chunk_ids": [chunk.chunk_id],
+        },
+        ensure_ascii=False,
+    )
+    for recover_state in (SessionState.CANCELLED, SessionState.SERVICE_ERROR):
+        orch_rec, st_rec, _, _, _, _ = _build_orchestrator(
+            ml=ml,
+            chunks=[chunk],
+            llm=ScriptedLLMProvider([_llm_resp(diag_json)]),
+        )
+        st_rec.seed_session("chat-1", state=recover_state)
+        out_rec = orch_rec.run_diagnosis("chat-1", vehicle_id="V-001", session_id="S-0001", engine_model="ЯМЗ-236М2")
+        assert out_rec.status == "completed"
+        assert out_rec.final_state == SessionState.DIAGNOSED_ANOMALY
+        assert st_rec.get_chat_session("chat-1").state == SessionState.DIAGNOSED_ANOMALY  # type: ignore[union-attr]

@@ -248,16 +248,21 @@ def test_t_ui_01_root_html_and_strict_csp_compliance() -> None:
 
 
 def test_t_ui_02_asset_budget_and_voice_input_seven_events() -> None:
-    """T-UI-02: Uncompressed static bundle stays under 70 KB and voice_input.js handles all 7 lifecycle events."""
+    """T-UI-02: Uncompressed static bundle stays under 70 KB (LF and CRLF) and voice_input.js handles 7+ events."""
     total_bytes = 0
+    total_crlf_bytes = 0
     for asset in STATIC_ASSET_PATHS:
         assert asset.is_file(), f"Missing web asset: {asset}"
         raw = asset.read_bytes()
         total_bytes += len(raw)
+        total_crlf_bytes += len(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
         assert b"data:font/" not in raw and b"base64," not in raw
 
     assert total_bytes < MAX_UNCOMPRESSED_BUNDLE_BYTES, (
         f"Uncompressed web asset bundle {total_bytes} bytes exceeds {MAX_UNCOMPRESSED_BUNDLE_BYTES} byte limit"
+    )
+    assert total_crlf_bytes < MAX_UNCOMPRESSED_BUNDLE_BYTES, (
+        f"CRLF-normalized web asset bundle {total_crlf_bytes} bytes exceeds {MAX_UNCOMPRESSED_BUNDLE_BYTES} byte limit"
     )
     assert [p.name for p in WEB_DIR.glob("*.html")] == ["index.html"]
 
@@ -468,10 +473,47 @@ def test_t_ui_04_explicit_confirm_drawer_and_504_unknown_outcome_lock() -> None:
         const gapBtn = bodyGap.find((n) => n.id === "btn-confirm-ticket");
         const gapCard = bodyGap.find((n) => Boolean(n.dataset.evidenceGap));
 
+        // Case 4: Untyped 504 on confirm locks retry; invalid 200 JSON/HTML on confirm is rejected.
+        const untyped504Api = createApiClient({
+          fetchImpl: async () => ({
+            ok: false, status: 504, headers: { get: () => "corr-gw" },
+            text: async () => "<html>Gateway Timeout</html>",
+          }),
+        });
+        let untyped504Err = null;
+        try { await untyped504Api.confirmTicketDraft("c-1", "d-1", confirmedPayload); } catch (e) { untyped504Err = e; }
+
+        const incomplete200Api = createApiClient({
+          fetchImpl: async () => ({
+            ok: true, status: 200, headers: { get: () => "corr-inc" },
+            text: async () => JSON.stringify({ status: "ok" }),
+          }),
+        });
+        let incomplete200Err = null;
+        try {
+          await incomplete200Api.confirmTicketDraft("c-1", "d-1", confirmedPayload);
+        } catch (e) {
+          incomplete200Err = e;
+        }
+
+        // Case 5: PATCH omits unmodified operations when only conclusion changes.
+        const bodyPatch = document.createElement("div");
+        let patchPayload = null;
+        renderTicketDrawer(bodyPatch, stReady, { onPatchDraft: (p) => { patchPayload = p; } });
+        const concEl = bodyPatch.find((n) => n.id === "draft-conclusion");
+        concEl.value = "Уточнённое заключение механика.";
+        concEl.dispatch("input");
+        const saveBtn = bodyPatch.find((n) => n.tagName === "BUTTON" && n.textContent === "Сохранить изменения");
+        saveBtn.dispatch("click");
+
         console.log(JSON.stringify({
           readyDisabled, confirmedPayload, apiCalls,
           err504Status: err504?.status, err504Code: err504?.code,
           err504Retryable: err504?.retryable, err504Msg: err504?.messageRu,
+          untyped504Retryable: untyped504Err?.retryable, untyped504Msg: untyped504Err?.messageRu || "",
+          incomplete200Code: incomplete200Err?.code || "",
+          patchHasOperations: Object.prototype.hasOwnProperty.call(patchPayload || {}, "operations"),
+          patchConclusion: patchPayload?.conclusion || "",
           unknownDisabled: unknownBtn.disabled, unknownText: unknownBanner?.textContent || "",
           gapDisabled: gapBtn.disabled, gapText: gapCard?.textContent || "",
         }));
@@ -489,6 +531,11 @@ def test_t_ui_04_explicit_confirm_drawer_and_504_unknown_outcome_lock() -> None:
     assert result["err504Code"] == "TOIR_OUTCOME_UNKNOWN"
     assert result["err504Retryable"] is False
     assert "Повторная отправка заблокирована" in result["err504Msg"]
+    assert result["untyped504Retryable"] is False
+    assert "Повторная отправка заблокирована" in result["untyped504Msg"]
+    assert result["incomplete200Code"] == "INVALID_RESPONSE"
+    assert result["patchHasOperations"] is False
+    assert result["patchConclusion"] == "Уточнённое заключение механика."
     assert result["unknownDisabled"] is True
     assert "Повторная отправка заблокирована" in result["unknownText"]
     assert result["gapDisabled"] is True
@@ -729,28 +776,75 @@ def test_t_ux_02_scannable_verdict_card_outcomes_and_state_parity() -> None:
 
 
 def test_t_ux_03_escape_closes_drawers_and_restores_focus() -> None:
-    """T-UX-03: Escape key and close buttons dismiss ticket/manual drawers and restore prior keyboard focus."""
+    """T-UX-03: Modal drawers trap focus, inert background, stack nested drawers, and restore opener focus."""
     main_js = (WEB_DIR / "static" / "js" / "main.js").read_text(encoding="utf-8")
-    assert 'e.key === "Escape"' in main_js
+    assert 'e.key==="Escape"' in main_js or 'e.key === "Escape"' in main_js
+    assert 'e.key==="Tab"' in main_js or 'e.key === "Tab"' in main_js
     assert "closeDrawers()" in main_js
-    assert "lastFocus?.focus?.()" in main_js
+    assert "inert" in main_js
     assert '"btn-close-ticket"' in main_js
     assert '"btn-close-manual"' in main_js
     assert '"drawer-backdrop"' in main_js
 
-
-def test_t_ux_04_structured_diagnostic_section_ordering_and_conditions() -> None:
-    """T-UX-04: Diagnostic sections render in strict order with required conditions and reference-bound links."""
     result = _run_node_module(
         """
-        const { createStore } = await import(JS_ROOT + "state.js");
+        const { createDrawerStack } = await import(JS_ROOT + "state.js");
+        const ds = createDrawerStack();
+        const pageOpener = { id: "btn-open-draft" };
+        const pillOpener = { id: "pill-37" };
+        const confirmBtn = { id: "btn-confirm-ticket" };
+
+        const openedTicket = ds.open("ticket", pageOpener);
+        // Re-opening already active drawer preserves original page opener.
+        const reopenedTicket = ds.open("ticket", confirmBtn);
+        // Nested manual drawer opened from inside ticket drawer.
+        const openedManual = ds.open("manual", pillOpener, { docId: "G1-YAMZ236M2-OP", page: 37 });
+        const depthNested = ds.depth();
+        const popManual = ds.close();
+        const afterPopManual = ds.current();
+        const popTicket = ds.close();
+        const afterPopTicket = ds.current();
+
+        console.log(JSON.stringify({
+          openedTicket,
+          reopenedTicket,
+          openedManual,
+          depthNested,
+          popManualNext: popManual?.next?.name || null,
+          popManualRef: popManual?.closed?.ref || null,
+          afterPopManual,
+          popTicketOpenerId: popTicket?.closed?.opener?.id || null,
+          afterPopTicket,
+        }));
+        """
+    )
+
+    assert result["openedTicket"] is True
+    assert result["reopenedTicket"] is False
+    assert result["openedManual"] is True
+    assert result["depthNested"] == 2
+    assert result["popManualNext"] == "ticket"
+    assert result["popManualRef"] == {"docId": "G1-YAMZ236M2-OP", "page": 37}
+    assert result["afterPopManual"] == "ticket"
+    assert result["popTicketOpenerId"] == "btn-open-draft"
+    assert result["afterPopTicket"] is None
+
+
+def test_t_ux_04_structured_diagnostic_section_ordering_and_conditions() -> None:
+    """T-UX-04: Diagnostic sections render in strict order from wrapped or top-level API payloads."""
+    result = _run_node_module(
+        """
+        const {
+          createStore, extractAssistantMessage, extractGap, resolveNextDraft,
+        } = await import(JS_ROOT + "state.js");
         const { renderChatTimeline } = await import(JS_ROOT + "components/chat_panel.js");
         const ref = {
           document_id: "G1-YAMZ236M2-OP", manual: "236-3902150-Б РЭ",
           pdf_page: 37, verbatim_quote: "Проверить форсунки.",
         };
-        const msg = {
-          message_id: 1, role: "assistant", content: "Сводка", created_at: "2026-11-20T08:05:00Z",
+        const topLevelResp = {
+          status: "completed", state: "DIAGNOSED_ANOMALY", context_version: 2,
+          content: "Сводка",
           sections: {
             observations: ["Зафиксирован код F08 (оценка 0.76)."],
             engineering_hypotheses: ["Вероятен износ распылителей форсунок."],
@@ -768,17 +862,35 @@ def test_t_ux_04_structured_diagnostic_section_ordering_and_conditions() -> None
             source_conflicts: [],
             evidence_gap: null,
           },
+          warnings: [],
         };
+        const msg = extractAssistantMessage(topLevelResp, 2);
         const box = document.createElement("div");
         let opened = null;
-        renderChatTimeline(box, createStore({ messages: [msg] }).getState(), {
+        renderChatTimeline(box, createStore({ cv: 2, messages: [msg] }).getState(), {
           onOpenManual: (docId, page, quote) => { opened = { docId, page, quote }; },
         });
         const sectionOrder = box.findAll((n) => Boolean(n.dataset.section)).map((n) => n.dataset.section);
         const pills = box.findAll((n) => n.className.includes("citation-pill"));
         pills[0].dispatch("click");
         const condTags = box.findAll((n) => n.className.includes("cond-tag")).map((n) => n.textContent);
-        console.log(JSON.stringify({ sectionOrder, pillCount: pills.length, opened, condTags }));
+
+        const gapResp = {
+          state: "INSUFFICIENT_EVIDENCE", content: "Нет оснований.",
+          sections: {
+            observations: ["Несовместимый код."],
+            evidence_gap: { reason_code: "PHYSICALLY_IMPOSSIBLE", recommendation_text: "Внепродуктовая дефектовка." },
+          },
+        };
+        const prevDraft = { draft_id: "d-old", version_hash: "0".repeat(64) };
+        console.log(JSON.stringify({
+          sectionOrder, pillCount: pills.length, opened, condTags,
+          extractedGapCode: extractGap(gapResp, null)?.reason_code || null,
+          clearedOnDraftNull: resolveNextDraft({ state: "INSUFFICIENT_EVIDENCE", draft: null }, prevDraft),
+          clearedOnPreparedNull: resolveNextDraft({ state: "INSUFFICIENT_EVIDENCE", prepared_draft: null }, prevDraft),
+          clearedOnActiveNull: resolveNextDraft({ state: "SELECTED", active_draft: null }, prevDraft),
+          keptWhenOmitted: resolveNextDraft({ state: "DRAFT_READY" }, prevDraft)?.draft_id || null,
+        }));
         """
     )
 
@@ -797,6 +909,11 @@ def test_t_ux_04_structured_diagnostic_section_ordering_and_conditions() -> None
         "quote": "Проверить форсунки.",
     }
     assert any("двигатель остановлен" in tag for tag in result["condTags"])
+    assert result["extractedGapCode"] == "PHYSICALLY_IMPOSSIBLE"
+    assert result["clearedOnDraftNull"] is None
+    assert result["clearedOnPreparedNull"] is None
+    assert result["clearedOnActiveNull"] is None
+    assert result["keptWhenOmitted"] == "d-old"
 
 
 def test_t_ux_05_clear_russian_error_states_and_manual_403_handling() -> None:
@@ -864,10 +981,11 @@ def test_t_ux_06_zero_raw_json_leaks_to_mechanic() -> None:
 
 
 def test_t_ux_07_zero_silent_failures_on_network_or_malformed_responses() -> None:
-    """T-UX-07: Network failures, malformed bodies, and aborts always raise explicit errors without silent hangs."""
+    """T-UX-07: Network drops, malformed 2xx/5xx bodies, and retryable non-TOiR 504 raise explicit errors."""
     result = _run_node_module(
         """
         const { createApiClient, ApiError } = await import(JS_ROOT + "api.js");
+        const { UNKNOWN_SUBMIT_TEXT } = await import(JS_ROOT + "state.js");
 
         const netApi = createApiClient({ fetchImpl: async () => { throw new TypeError("Failed to fetch"); } });
         let netErr = null;
@@ -890,13 +1008,48 @@ def test_t_ux_07_zero_silent_failures_on_network_or_malformed_responses() -> Non
           badErr = { isApi: e instanceof ApiError, status: e.status, msg: e.messageRu };
         }
 
+        const html200Api = createApiClient({
+          fetchImpl: async () => ({
+            ok: true, status: 200, headers: { get: () => "corr-html" },
+            text: async () => "<html><body>Maintenance</body></html>",
+          }),
+        });
+        let diagHtmlErr = null;
+        try { await html200Api.diagnose("c-1"); } catch (e) {
+          diagHtmlErr = { isApi: e instanceof ApiError, code: e.code, retryable: e.retryable, msg: e.messageRu };
+        }
+        let confirmHtmlErr = null;
+        try { await html200Api.confirmTicketDraft("c-1", "d-1", { draft_version: 1, version_hash: "a".repeat(64) }); }
+        catch (e) {
+          confirmHtmlErr = { isApi: e instanceof ApiError, code: e.code, retryable: e.retryable, msg: e.messageRu };
+        }
+
+        const turnTimeoutApi = createApiClient({
+          fetchImpl: async () => ({
+            ok: false, status: 504, headers: { get: () => "corr-to" },
+            text: async () => JSON.stringify({
+              code: "TURN_TIMEOUT",
+              message_ru: "Превышено время ожидания операции диагностики. Можно повторить запрос.",
+              retryable: true,
+              details: {},
+              correlation_id: "corr-to",
+            }),
+          }),
+        });
+        let turnTimeoutErr = null;
+        try { await turnTimeoutApi.diagnose("c-1"); } catch (e) {
+          turnTimeoutErr = {
+            code: e.code, retryable: e.retryable, msg: e.messageRu, isUnknownText: e.messageRu === UNKNOWN_SUBMIT_TEXT,
+          };
+        }
+
         const abortApi = createApiClient({
           fetchImpl: async () => { const err = new Error("Aborted"); err.name = "AbortError"; throw err; },
         });
         let abortName = "";
         try { await abortApi.diagnose("c-1"); } catch (e) { abortName = e.name; }
 
-        console.log(JSON.stringify({ netErr, badErr, abortName }));
+        console.log(JSON.stringify({ netErr, badErr, diagHtmlErr, confirmHtmlErr, turnTimeoutErr, abortName }));
         """
     )
 
@@ -907,6 +1060,16 @@ def test_t_ux_07_zero_silent_failures_on_network_or_malformed_responses() -> Non
     assert result["badErr"]["isApi"] is True
     assert result["badErr"]["status"] == 503
     assert "<html>" not in result["badErr"]["msg"]
+    assert result["diagHtmlErr"]["isApi"] is True
+    assert result["diagHtmlErr"]["code"] == "INVALID_RESPONSE"
+    assert result["diagHtmlErr"]["retryable"] is True
+    assert result["confirmHtmlErr"]["isApi"] is True
+    assert result["confirmHtmlErr"]["code"] == "INVALID_RESPONSE"
+    assert result["confirmHtmlErr"]["retryable"] is False
+    assert result["turnTimeoutErr"]["code"] == "TURN_TIMEOUT"
+    assert result["turnTimeoutErr"]["retryable"] is True
+    assert result["turnTimeoutErr"]["isUnknownText"] is False
+    assert "повторить" in result["turnTimeoutErr"]["msg"].lower()
     assert result["abortName"] == "AbortError"
 
 
@@ -973,7 +1136,7 @@ def test_t_ux_08_separated_hypothesis_badges_and_dual_source_conflict_card() -> 
 
 
 def test_t_mob_01_02_03_mobile_360px_wrapping_tap_targets_and_drawer() -> None:
-    """T-MOB-01..03: CSS enforces 360px zero-overflow wrapping, >=44px tap targets, and single-column drawers."""
+    """T-MOB-01..03: CSS enforces 320/360px zero-overflow wrapping, >=44px tap targets, and single-column drawers."""
     css = (WEB_DIR / "static" / "css" / "app.css").read_text(encoding="utf-8")
 
     # T-MOB-01: Long Cyrillic citations and dialog headings wrap without horizontal overflow.
@@ -981,6 +1144,7 @@ def test_t_mob_01_02_03_mobile_360px_wrapping_tap_targets_and_drawer() -> None:
     assert "word-break:break-word" in css
     assert "minmax(0,1fr)" in css
     assert ".citation-pill" in css and "white-space:normal" in css
+    assert "@media(max-width:359px)" in css and ".metric-label{font-size:10px" in css
 
     # T-MOB-02: Interactive controls enforce >= 44px touch targets.
     assert "min-height:44px" in css
@@ -1079,3 +1243,96 @@ def test_t_sec_05_xss_escaping_and_zero_unsafe_dom_sinks() -> None:
     assert result["xssFlag"] is None
     assert result["forbiddenTagCount"] == 0
     assert result["allContainLiteralPayload"] is True
+
+
+def test_submission_scoping_warning_scoping_and_action_state_guards() -> None:
+    """Submissions, timeline warnings, composer availability, and voice actions stay scoped to active state."""
+    result = _run_node_module(
+        """
+        const {
+          CHAT_ALLOWED_STATES, SESSION_STATES, canCancelTurn, canDiagnose,
+          canOpenDraft, canSendChat, createStore, selectActiveSubmission,
+        } = await import(JS_ROOT + "state.js");
+        const { renderChatTimeline } = await import(JS_ROOT + "components/chat_panel.js");
+
+        const submissions = [
+          {
+            status: "SUBMITTED", vehicle_id: "M333YK47", session_id: "S-0005",
+            draft_id: "d-a", ticket_id: "TKT-0001",
+          },
+        ];
+        const otherVehicleSub = selectActiveSubmission(submissions, null, {
+          vehicleId: "K484EP47", sessionId: "S-0178", draftId: "d-b", state: "NEEDS_ACK",
+        });
+        const sameVehicleOtherSessionSub = selectActiveSubmission(submissions, null, {
+          vehicleId: "M333YK47", sessionId: "S-0001", draftId: null, state: "NORMAL",
+        });
+        const activeVehicleSub = selectActiveSubmission(submissions, null, {
+          vehicleId: "M333YK47", sessionId: "S-0005", draftId: "d-a", state: "SUBMITTED",
+        });
+
+        // Confidence warnings apply only to messages in the active context_version or with explicit msg.warnings.
+        const box = document.createElement("div");
+        const stWarn = createStore({
+          state: SESSION_STATES.NEEDS_ACK,
+          cv: 4,
+          diagnosis: {
+            status: "anomaly", signal_quality: "warning", anomaly_score: 0.72,
+            confidence: 0.56, anomaly_type: "F03",
+          },
+          messages: [
+            {
+              message_id: 1, role: "assistant", context_version: 2, content: "Норма",
+              sections: { observations: ["Штатная работа."] },
+            },
+            {
+              message_id: 2, role: "assistant", context_version: 3, content: "Аномалия F08",
+              sections: { observations: ["Отклонение F08 (good)."] },
+            },
+            {
+              message_id: 3, role: "assistant", context_version: 4, content: "Предупреждение F03",
+              sections: { observations: ["Отклонение F03 (warning)."] },
+            },
+          ],
+        }).getState();
+        renderChatTimeline(box, stWarn, {});
+        const warnCount = box.findAll((n) => n.dataset.section === "warnings").length;
+
+        const base = { chatId: "c-1", vehicleId: "V1", sessionId: "S1", busy: false, draft: null, gap: null };
+        const chatBlocked = ["IDLE", "FETCHING_DIAGNOSIS", "SUBMITTING", "SERVICE_ERROR", "CANCELLED", "CLOSED"]
+          .map((s) => [s, canSendChat({ ...base, state: s })]);
+        const chatAllowed = [...CHAT_ALLOWED_STATES].map((s) => [s, canSendChat({ ...base, state: s })]);
+
+        console.log(JSON.stringify({
+          otherVehicleSub,
+          sameVehicleOtherSessionSub,
+          activeVehicleTicket: activeVehicleSub?.ticket_id || null,
+          warnCount,
+          chatBlocked: Object.fromEntries(chatBlocked),
+          chatAllowedAllTrue: chatAllowed.every(([, ok]) => ok),
+          chatAllowedCount: chatAllowed.length,
+          idleCancelDraftReady: canCancelTurn({ ...base, state: "DRAFT_READY", busy: false }, false),
+          busyCancelDraftReady: canCancelTurn({ ...base, state: "DRAFT_READY", busy: true }, true),
+          submittingCancel: canCancelTurn({ ...base, state: "SUBMITTING", busy: true }, true),
+          diagnoseWithoutSession: canDiagnose({ ...base, sessionId: null, state: "SELECTED" }),
+          diagnoseWhileSubmitting: canDiagnose({ ...base, state: "SUBMITTING" }),
+          openDraftInNormal: canOpenDraft({ ...base, state: "NORMAL" }),
+          openDraftInDiagnosed: canOpenDraft({ ...base, state: "DIAGNOSED_ANOMALY" }),
+        }));
+        """
+    )
+
+    assert result["otherVehicleSub"] is None
+    assert result["sameVehicleOtherSessionSub"] is None
+    assert result["activeVehicleTicket"] == "TKT-0001"
+    assert result["warnCount"] == 1
+    assert all(allowed is False for allowed in result["chatBlocked"].values())
+    assert result["chatAllowedCount"] == 10
+    assert result["chatAllowedAllTrue"] is True
+    assert result["idleCancelDraftReady"] is False
+    assert result["busyCancelDraftReady"] is True
+    assert result["submittingCancel"] is False
+    assert result["diagnoseWithoutSession"] is False
+    assert result["diagnoseWhileSubmitting"] is False
+    assert result["openDraftInNormal"] is False
+    assert result["openDraftInDiagnosed"] is True
