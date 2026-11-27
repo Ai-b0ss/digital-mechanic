@@ -11,9 +11,32 @@ from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.middleware import APIError, get_correlation_id, make_token_auth_dependency
+from contracts.models import SessionState, StructuredDiagnosticSections, TicketDraft, TicketReference
 from contracts.ports import EngineCapabilityPort, RetrieverPort, StateStorePort
 
 _SAFE_DOCUMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{1,63}$")
+_INACTIVE_SESSION_STATES: frozenset[SessionState] = frozenset({SessionState.CANCELLED, SessionState.CLOSED})
+
+
+def _collect_section_refs(sections: StructuredDiagnosticSections) -> list[TicketReference]:
+    refs: list[TicketReference] = list(sections.citations)
+    for item in sections.manual_checks:
+        refs.extend(item.references)
+    for item in sections.manual_repair_actions:
+        refs.extend(item.references)
+    for conflict in sections.source_conflicts:
+        refs.append(conflict.source_a)
+        refs.append(conflict.source_b)
+    return refs
+
+
+def _collect_draft_refs(draft: TicketDraft) -> list[TicketReference]:
+    refs: list[TicketReference] = list(draft.references)
+    for item in draft.operation_evidence:
+        refs.extend(item.references)
+    if draft.urgency_rationale.prohibition_reference is not None:
+        refs.append(draft.urgency_rationale.prohibition_reference)
+    return refs
 
 
 class ManualPageResponse(BaseModel):
@@ -66,13 +89,60 @@ def create_manual_pages_router(
                 details={"document_id": document_id, "pdf_page": pdf_page},
             )
 
-        is_cited = await anyio.to_thread.run_sync(
-            state_store.is_page_cited_in_chat,
-            chat_id,
-            clean_doc_id,
-            pdf_page,
-        )
-        if not is_cited:
+        def _authorize_and_load() -> tuple[str, Any, Any, str]:
+            session = state_store.get_chat_session(chat_id)
+            if session is None or session.state in _INACTIVE_SESSION_STATES:
+                return ("not_cited", None, None, "")
+
+            if session.engine_model:
+                try:
+                    allowed_docs = {
+                        m.document_id for m in capability_port.get_documents_for_engine(session.engine_model)
+                    }
+                except ValueError:
+                    return ("not_cited", None, None, "")
+                if clean_doc_id not in allowed_docs:
+                    return ("not_cited", None, None, "")
+
+            target_pair = (clean_doc_id, pdf_page)
+            cited_in_current_ctx = False
+            matching_refs: list[TicketReference] = []
+
+            for msg in state_store.list_messages(chat_id):
+                if msg.context_version != session.context_version:
+                    continue
+                if target_pair in msg.cited_pages:
+                    cited_in_current_ctx = True
+                if msg.sections is not None:
+                    for ref in _collect_section_refs(msg.sections):
+                        if (ref.document_id, ref.pdf_page) == target_pair:
+                            cited_in_current_ctx = True
+                            matching_refs.append(ref)
+
+            if session.active_draft_id:
+                active_draft = state_store.load_draft(chat_id, session.active_draft_id)
+                if active_draft is not None and active_draft.context_version == session.context_version:
+                    for ref in _collect_draft_refs(active_draft):
+                        if (ref.document_id, ref.pdf_page) == target_pair:
+                            cited_in_current_ctx = True
+                            matching_refs.append(ref)
+
+            if not cited_in_current_ctx:
+                return ("not_cited", None, None, "")
+
+            manifest = retriever.get_index_manifest()
+            active_index_version = manifest.index_version
+            if matching_refs and not any(ref.index_version == active_index_version for ref in matching_refs):
+                return ("stale_index", None, None, active_index_version)
+
+            page_obj = retriever.get_page_text(clean_doc_id, pdf_page)
+            manual_rec = capability_port.get_manual_record(clean_doc_id)
+            if page_obj is None:
+                return ("not_found", None, manual_rec, active_index_version)
+            return ("ok", page_obj, manual_rec, active_index_version)
+
+        status_tag, page, manual_record, index_version = await anyio.to_thread.run_sync(_authorize_and_load)
+        if status_tag == "not_cited":
             raise APIError(
                 status_code=403,
                 code="MANUAL_PAGE_NOT_CITED",
@@ -80,15 +150,22 @@ def create_manual_pages_router(
                 retryable=False,
                 details={"document_id": clean_doc_id, "pdf_page": pdf_page},
             )
-
-        def _load_page_bundle() -> tuple[Any, Any, str]:
-            page_obj = retriever.get_page_text(clean_doc_id, pdf_page)
-            manual_rec = capability_port.get_manual_record(clean_doc_id)
-            manifest = retriever.get_index_manifest()
-            return page_obj, manual_rec, manifest.index_version
-
-        page, manual_record, index_version = await anyio.to_thread.run_sync(_load_page_bundle)
-        if page is None:
+        if status_tag == "stale_index":
+            raise APIError(
+                status_code=409,
+                code="MANUAL_INDEX_VERSION_MISMATCH",
+                message_ru=(
+                    "Снимок индекса руководств обновился: "
+                    "повторите диагностику для получения актуального источника."
+                ),
+                retryable=True,
+                details={
+                    "document_id": clean_doc_id,
+                    "pdf_page": pdf_page,
+                    "active_index_version": index_version,
+                },
+            )
+        if status_tag == "not_found" or page is None:
             raise APIError(
                 status_code=404,
                 code="MANUAL_PAGE_NOT_FOUND",

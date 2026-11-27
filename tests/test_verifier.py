@@ -2725,3 +2725,323 @@ def test_sentence_scoped_preconditions_and_multi_check_chunk_ticket_draft_with_r
     assert out_two.draft is not None
     assert len(out_two.draft.operations) == 1
     assert out_two.draft.references == out_two.draft.operation_evidence[0].references
+
+
+def test_generalized_source_conflict_detection_positive_and_negative_invariants() -> None:
+    """Semantic conflict detection catches cross-manual and same-manual contradictions without false positives."""
+    from agent.orchestrator import build_verified_ticket_draft
+    from rag.text_norm import find_raw_source_conflicts
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+
+    # 1. Positive (cross-manual, header-inherited dual-unit spec table vs prose): genuine pressure conflict.
+    ch_op_tbl = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=7,
+        chunk_id="SYN-OIL-OP-P0007",
+        text=(
+            "Давление масла в системе смазки,\n"
+            "кПа (кгс/см2)\n"
+            "при номинальной частоте вращения\n"
+            "400-700 (4-7)\n"
+            "при минимальной частоте холостого хода, не менее\n"
+            "100 (1,0)"
+        ),
+    )
+    ch_rep_tbl = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=12,
+        chunk_id="SYN-OIL-REP-P0012",
+        text=(
+            "Давление масла в системе смазки, кПа (кгс/см2)\n"
+            "при номинальной частоте вращения\n"
+            "400-730 (4-7,3)\n"
+            "при минимальной частоте холостого хода, не менее\n"
+            "100 (1,0)"
+        ),
+    )
+    ch_op_prose = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=19,
+        chunk_id="SYN-OIL-OP-P0019",
+        text=(
+            "Давление масла в масляной магистрали прогретого двигателя\n"
+            "на номинальной частоте вращения составляет 400-700 кПа (4-7 кгс/см2)."
+        ),
+    )
+    oil_conflicts_tbl = verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_op_tbl, ch_rep_tbl])
+    assert len(oil_conflicts_tbl) == 1
+    assert oil_conflicts_tbl[0].conflict_kind == "numeric"
+    assert {
+        (oil_conflicts_tbl[0].source_a.document_id, oil_conflicts_tbl[0].source_a.pdf_page),
+        (oil_conflicts_tbl[0].source_b.document_id, oil_conflicts_tbl[0].source_b.pdf_page),
+    } == {("G1-YAMZ236M2-OP", 7), ("G1-YAMZ236M2-REP", 12)}
+
+    oil_conflicts_prose = verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_op_prose, ch_rep_tbl])
+    assert len(oil_conflicts_prose) == 1
+    assert oil_conflicts_prose[0].conflict_kind == "numeric"
+
+    # Cross-unit genuine conflict (0.4-0.7 MPa vs 400-730 kPa).
+    cross_unit_conflict = find_raw_source_conflicts(
+        [
+            ("G1-YAMZ236M2-OP", "G1", "Давление масла в системе смазки на номинальной частоте 0,4–0,7 МПа."),
+            ("G1-YAMZ236M2-REP", "G1", "Давление масла в системе смазки на номинальной частоте 400–730 кПа."),
+        ]
+    )
+    assert len(cross_unit_conflict) == 1
+    assert cross_unit_conflict[0].conflict_kind == "numeric"
+
+    # 2. Positive (same-manual, different pages): axial clearance AND tightening stages conflict,
+    #    while torque unit-conversion rounding (g=9.80665 vs g=10) does NOT conflict.
+    ch_rep_p41 = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=41,
+        chunk_id="SYN-MB-REP-P0041",
+        text=(
+            "Болты крепления крышек коренных подшипников затянуть в два приема "
+            "моментом 421–461 Н·м (43–47 кгс·м), а стяжных болтов 89–118 Н·м (9–12 кгс·м). "
+            "Осевой зазор упорного подшипника коленчатого вала должен быть 0,101–0,345 мм."
+        ),
+    )
+    ch_rep_p248 = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=248,
+        chunk_id="SYN-MB-REP-P0248",
+        text=(
+            "Затяжку болтов крепления крышек коренных подшипников производить не менее, чем в три приема "
+            "моментом 421–461 Н⋅м (42–46 кгс·м), а стяжных болтов 90–120 Н⋅м (9–12 кгс·м). "
+            "Осевой зазор упорного подшипника коленчатого вала должен быть\n"
+            "от 0,08 до 0,31 мм."
+        ),
+    )
+    mb_conflicts = verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_rep_p41, ch_rep_p248])
+    assert len(mb_conflicts) == 2
+    assert all(c.conflict_kind == "numeric" for c in mb_conflicts)
+    assert all(
+        {
+            (c.source_a.document_id, c.source_a.pdf_page),
+            (c.source_b.document_id, c.source_b.pdf_page),
+        }
+        == {("G1-YAMZ236M2-REP", 41), ("G1-YAMZ236M2-REP", 248)}
+        for c in mb_conflicts
+    )
+    mb_topics = {c.topic for c in mb_conflicts}
+    assert any("приёмов затяжки" in t for t in mb_topics)
+    assert any("зазора" in t for t in mb_topics)
+    assert not any("момента затяжки" in t for t in mb_topics)
+
+    # 3. Verification contract: honest disclosure PASSES; suppression fails CONFLICT_SILENTLY_SUPPRESSED;
+    #    unilateral conflicting instruction fails UNRESOLVED_SOURCE_CONFLICT; draft fails closed.
+    disclosed_mb = _sections(
+        citations=[mb_conflicts[0].source_a, mb_conflicts[0].source_b],
+        limitations=[
+            "Обнаружено противоречие между страницами 41 и 248 руководства: "
+            "уточнить действующую норму у профильного специалиста."
+        ],
+        conflicts=mb_conflicts,
+    )
+    res_ok = verifier.verify_answer("ЯМЗ-236М2", disclosed_mb, [ch_rep_p41, ch_rep_p248], mb_conflicts, ml=None)
+    assert res_ok.passed is True, res_ok.error_codes
+
+    suppressed_mb = _sections(
+        citations=[ch_rep_p41.to_ticket_reference(
+            'Осевой зазор упорного подшипника '
+            'коленчатого вала должен быть 0,101–0,345 мм'
+        )],
+    )
+    res_supp = verifier.verify_answer("ЯМЗ-236М2", suppressed_mb, [ch_rep_p41, ch_rep_p248], [], ml=None)
+    assert res_supp.passed is False
+    assert "CONFLICT_SILENTLY_SUPPRESSED" in res_supp.error_codes
+
+    unilateral_check = GroundedItem(
+        text="Установить осевой зазор упорного подшипника коленчатого вала 0,101–0,345 мм.",
+        references=[
+            ch_rep_p41.to_ticket_reference(
+                "Осевой зазор упорного подшипника коленчатого вала должен быть 0,101–0,345 мм"
+            )
+        ],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    unilateral_mb = _sections(
+        repairs=[unilateral_check],
+        citations=[mb_conflicts[0].source_a, mb_conflicts[0].source_b],
+        limitations=["Обнаружено противоречие между страницами 41 и 248: уточнить у специалиста."],
+        conflicts=mb_conflicts,
+    )
+    res_uni = verifier.verify_answer("ЯМЗ-236М2", unilateral_mb, [ch_rep_p41, ch_rep_p248], mb_conflicts, ml=None)
+    assert res_uni.passed is False
+    assert "UNRESOLVED_SOURCE_CONFLICT" in res_uni.error_codes
+
+    ml_oil = _ml(
+        vehicle_id="SYN-OIL-1",
+        session_id="SYN-S-OIL",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        description="Отклонение давления масла.",
+    )
+    draft_out = build_verified_ticket_draft(
+        chat_id="chat-conflict-oil",
+        context_version=1,
+        engine_model="ЯМЗ-236М2",
+        ml=ml_oil,
+        retrieved_chunks=[ch_op_tbl, ch_rep_tbl],
+        verifier=verifier,
+        conflicts=oil_conflicts_tbl,
+    )
+    assert draft_out.can_submit is False
+    assert draft_out.draft is None
+    assert len(draft_out.conflicts) >= 1
+    assert (
+        draft_out.verification is None
+        or "UNRESOLVED_SOURCE_CONFLICT" in draft_out.verification.error_codes
+    )
+
+    raw_draft = _draft(
+        ml=ml_oil,
+        items=[
+            GroundedItem(
+                text="Проверить давление масла в системе смазки (400–700 кПа).",
+                references=[oil_conflicts_tbl[0].source_a],
+                item_kind="check",
+                required_conditions=[],
+            )
+        ],
+        conclusion="Зафиксировано снижение давления масла в системе смазки.",
+        urgency="high",
+    )
+    ver_draft = verifier.verify_ticket_draft("ЯМЗ-236М2", raw_draft, [ch_op_tbl, ch_rep_tbl], ml=ml_oil)
+    assert ver_draft.passed is False
+    assert "UNRESOLVED_SOURCE_CONFLICT" in ver_draft.error_codes
+
+    # 4. Negative: equivalent unit conversions & rounding, identical ranges, angle tolerances.
+    equiv_pairs = [
+        (
+            "Давление масла в системе смазки на номинальной частоте 0,4–0,7 МПа.",
+            "Давление масла в системе смазки на номинальной частоте 400–700 кПа.",
+        ),
+        (
+            "Давление масла в системе смазки на номинальной частоте 4–7 бар.",
+            "Давление масла в системе смазки на номинальной частоте 4–7 кгс/см².",
+        ),
+        (
+            "Момент затяжки болтов крышек коренных подшипников 430–470 Н·м (43–47 кгс·м).",
+            "Момент затяжки болтов крышек коренных подшипников 421–461 Н·м (43–47 кгс·м).",
+        ),
+        (
+            "Тепловой зазор впускных клапанов составляет 0,25–0,30 мм.",
+            "Тепловой зазор впускных клапанов составляет 0,25–0,30 мм.",
+        ),
+        (
+            "Болты крепления головки цилиндров окончательно довернуть на угол 90°±5°.",
+            "Болты крепления головки цилиндров окончательно довернуть на угол 90°.",
+        ),
+    ]
+    for txt_a, txt_b in equiv_pairs:
+        assert (
+            find_raw_source_conflicts(
+                [("G1-YAMZ236M2-OP", "G1", txt_a), ("G1-YAMZ236M2-REP", "G1", txt_b)],
+                pages=[10, 20],
+            )
+            == []
+        )
+
+    # 5. Negative: distinct operating conditions, regimes, parts, variants, or tool sizes.
+    distinct_regime_pairs = [
+        # Nominal vs idle speed
+        (
+            "Давление масла в системе смазки на номинальной частоте 400–700 кПа.",
+            "Давление масла в системе смазки на минимальной частоте холостого хода не менее 100 кПа.",
+        ),
+        # Normal vs wear / prolonged service
+        (
+            "Давление масла в системе смазки на номинальной частоте 400–700 кПа.",
+            "После длительной эксплуатации допускается снижение давления масла в системе смазки до 300 кПа.",
+        ),
+        # Intake vs exhaust valve
+        (
+            "Тепловой зазор впускных клапанов на холодном двигателе 0,30–0,40 мм.",
+            "Тепловой зазор выпускных клапанов на холодном двигателе 0,40–0,50 мм.",
+        ),
+        # Preliminary vs final tightening stage
+        (
+            "Предварительный момент затяжки болтов головки цилиндров 100 Н·м.",
+            "Окончательный момент затяжки болтов головки цилиндров 220 Н·м.",
+        ),
+        # Nominal adjustment vs post-rotation check allowance
+        (
+            "Тепловые зазоры клапанов регулировать в пределах 0,25–0,30 мм.",
+            (
+                'После проворачивания коленчатого вала допускается изменение тепловых зазоров '
+                'клапанов в пределах 0,20–0,40 мм.'
+            ),
+        ),
+        # Cylinder head vs cylinder head cover tightening stages
+        (
+            "Болты крепления головки цилиндров затягивать в три приема.",
+            "Болты крепления крышки головки цилиндров затягивать в два приема.",
+        ),
+        # Base vs special variant / belt branch
+        (
+            "Ремень водяного насоса при нажатии на короткой ветви прогибается на 7–12 мм.",
+            (
+                'На ряде комплектаций применен водяной насос новой конструкции; ремень '
+                'водяного насоса на длинной ветви прогибается на 10–15 мм.'
+            ),
+        ),
+        # Wrench tool size vs mechanical clearance
+        (
+            "Болт крепления натяжителя ремня завернуть ключом Sвн=8 мм.",
+            "Прогиб ремня натяжителя при нажатии составляет 10–15 мм.",
+        ),
+    ]
+    for txt_a, txt_b in distinct_regime_pairs:
+        assert (
+            find_raw_source_conflicts(
+                [("G1-YAMZ236M2-OP", "G1", txt_a), ("G1-YAMZ236M2-REP", "G1", txt_b)],
+                pages=[10, 20],
+            )
+            == []
+        )
+
+    # 6. Negative: same-document same-page does not self-conflict.
+    ch_same_a = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=41,
+        chunk_id="SYN-SAME-P41-C01",
+        text="Осевой зазор упорного подшипника коленчатого вала 0,101–0,345 мм.",
+    )
+    ch_same_b = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=41,
+        chunk_id="SYN-SAME-P41-C02",
+        text="Осевой зазор упорного подшипника коленчатого вала 0,08–0,31 мм.",
+    )
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_same_a, ch_same_b]) == []
+
+    # 7. Negative: foreign engine group, foreign submodel, and numeric_norms_eligible=False OCR gate.
+    ch_foreign_group = _chunk(
+        document_id="G2-YAMZ536-OP",
+        pdf_page=15,
+        chunk_id="SYN-FG-G2",
+        text="Давление масла в системе смазки на номинальной частоте 350–550 кПа.",
+    )
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_op_tbl, ch_foreign_group]) == []
+
+    ch_foreign_sub = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=99,
+        chunk_id="SYN-FSUB-238",
+        text="Для двигателя ЯМЗ-238М2 осевой зазор упорного подшипника коленчатого вала 0,08–0,31 мм.",
+    )
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_rep_p41, ch_foreign_sub]) == []
+
+    ch_low_ocr = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=12,
+        chunk_id="SYN-LOWOCR-P12",
+        text=ch_rep_tbl.text,
+        numeric_norms_eligible=False,
+    )
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_op_tbl, ch_low_ocr]) == []

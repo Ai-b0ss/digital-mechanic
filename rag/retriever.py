@@ -28,6 +28,7 @@ from rag.text_norm import (
     expand_synonyms,
     find_raw_source_conflicts,
     normalize_for_matching,
+    partition_source_clauses_for_submodel,
     stem_word,
     strip_fault_codes,
     tokenize_and_stem,
@@ -299,13 +300,45 @@ def _build_concept_groups(query_text: str) -> list[set[str]]:
     return groups
 
 
-def _build_source_conflicts_from_chunks(chunks: Sequence[EvidenceChunk]) -> list[SourceConflict]:
-    raw_items = [(c.document_id, c.engine_group, c.text) for c in chunks]
-    raw_matches = find_raw_source_conflicts(raw_items)
+def _build_source_conflicts_from_chunks(
+    chunks: Sequence[EvidenceChunk],
+    *,
+    engine_model: str | None = None,
+) -> list[SourceConflict]:
+    eligible: list[EvidenceChunk] = []
+    raw_items: list[tuple[str, str, str]] = []
+    pages: list[int] = []
+    numeric_eligible: list[bool] = []
+    raw_texts: list[str] = []
+
+    for c in chunks:
+        if not (c.provenance_verified and c.citation_eligible):
+            continue
+        if engine_model is not None:
+            if c.engine_group == "G4" and check_g4_text_applicability(c.text, engine_model):
+                continue
+            allowed_text, _ = partition_source_clauses_for_submodel(c.text, engine_model, c.engine_group)
+            if not allowed_text.strip():
+                continue
+        else:
+            allowed_text = c.text
+        eligible.append(c)
+        raw_items.append((c.document_id, c.engine_group, allowed_text))
+        pages.append(c.pdf_page)
+        numeric_eligible.append(c.numeric_norms_eligible)
+        raw_texts.append(c.text)
+
+    raw_matches = find_raw_source_conflicts(
+        raw_items,
+        pages=pages,
+        numeric_eligible=numeric_eligible,
+        raw_texts=raw_texts,
+        engine_model=engine_model,
+    )
     conflicts: list[SourceConflict] = []
     for match in raw_matches:
-        ch_a = chunks[match.index_a]
-        ch_b = chunks[match.index_b]
+        ch_a = eligible[match.index_a]
+        ch_b = eligible[match.index_b]
         conflicts.append(
             SourceConflict(
                 conflict_kind="numeric" if match.conflict_kind == "numeric" else "condition_polarity",
@@ -673,7 +706,7 @@ class BM25ManualRetriever(RetrieverPort):
                             merged.append(ch)
                     selected = merged[:eff_top_k]
 
-        conflicts = _build_source_conflicts_from_chunks(selected)
+        conflicts = _build_source_conflicts_from_chunks(selected, engine_model=canonical_engine)
         return RetrievalResult(
             engine_model=canonical_engine,
             engine_group=engine_group,
