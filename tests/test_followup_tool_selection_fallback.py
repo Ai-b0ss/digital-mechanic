@@ -347,3 +347,56 @@ def test_hallucinated_norm_in_followup_still_hard_blocked(tmp_path: Path) -> Non
         assert body["status"] == "insufficient_evidence"
         assert "evidence_guard_rejected" in body["errors"]
         assert len(toir.payloads) == 0
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Какое давление нужно в шинах передней оси? Укажи источник.",
+        "Какой курс доллара? Укажи источник.",
+        "Что проверить при неисправности коробки передач по руководству?",
+        "Какой зазор в свечах зажигания? Укажи страницу руководства.",
+        "Что проверить по руководству для этой аномалии? И какой курс доллара?",
+        "Укажи источник.",
+    ],
+)
+def test_unrelated_or_mixed_followup_with_manual_keywords_is_not_completed(
+    tmp_path: Path, question: str
+) -> None:
+    responses = [_short_resp(content="{}"), _short_resp(content="{}")]
+    client, chat_id, headers, toir, _, _ = _setup_diagnosed_g1_f02_chat(tmp_path, responses)
+    with client:
+        response = client.post(
+            f"/api/v1/chats/{chat_id}/messages",
+            headers=headers,
+            json={"content": question},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] != "completed"
+        assert not body["trace"]["fallback_used"]
+        assert not body["sections"]["manual_checks"]
+        assert not toir.payloads
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Что проверить?",
+        "Какие проверки нужны по этой аномалии?",
+        "Перечисли проверки по руководству. Укажи источники.",
+    ],
+)
+def test_unambiguous_current_checks_followup_still_recovers(tmp_path: Path, question: str) -> None:
+    responses = [_short_resp(content="{}"), _short_resp(content="{}")]
+    client, chat_id, headers, toir, _, _ = _setup_diagnosed_g1_f02_chat(tmp_path, responses)
+    with client:
+        response = client.post(
+            f"/api/v1/chats/{chat_id}/messages", headers=headers, json={"content": question}
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "completed"
+        assert body["trace"]["fallback_used"]
+        assert body["sections"]["manual_checks"]
+        assert body["sections"]["citations"]
+        assert not toir.payloads
