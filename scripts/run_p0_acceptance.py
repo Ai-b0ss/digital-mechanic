@@ -53,11 +53,22 @@ def _git_sha() -> str:
         return "unknown"
 
 
+def _flush_report(report: dict[str, Any], output_json: Path | None) -> None:
+    """Atomically write the redacted JSON report so partial results are never lost."""
+    if output_json is None:
+        return
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_json.with_suffix(output_json.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(output_json)
+
+
 def run_acceptance(
     *,
     archive_path: Path | None = None,
     index_dir: Path | None = None,
     mode: str = "auto",
+    output_json: Path | None = None,
 ) -> dict[str, Any]:
     """Execute live local HTTP P0 acceptance checks and return a structured report dict."""
     resolved_archive = archive_path or discover_official_archive_path()
@@ -81,6 +92,7 @@ def run_acceptance(
                 "detail": "Set DM_OFFICIAL_ARCHIVE_PATH or DM_OFFICIAL_MOCK_DIR.",
             }
         )
+        _flush_report(report, output_json)
         return report
 
     try:
@@ -94,6 +106,7 @@ def run_acceptance(
                 "detail": str(exc),
             }
         )
+        _flush_report(report, output_json)
         return report
 
     report["effective_mode"] = effective_mode
@@ -251,8 +264,12 @@ def run_acceptance(
                         ),
                     }
                 )
+                # Persist full 195-pair summary immediately so later stage failures never lose it.
+                report["http_traces"] = list(recorder.entries)
+                _flush_report(report, output_json)
 
                 # 3. Sample full C1 trace (control good+0.85 -> 201 TKT-0001 -> duplicate 409)
+                # Guard every HTTP status and JSON key so missing draft / 409 records an explicit FAIL without crashing.
                 g1_pair = next(e for e in bundle.expectations if e.engine_group == "G1")
                 ml_spy.set_override(
                     g1_pair.vehicle_id,
@@ -270,9 +287,12 @@ def run_acceptance(
                         "model_version": "mock-v1",
                     },
                 )
-                c1_raw = recorder.request(client, "POST", "/api/v1/chats", label="c1_create_chat").json()
-                c1_id, c1_hdr = c1_raw["chat_id"], {"X-Chat-Token": c1_raw["chat_token"]}
-                recorder.request(
+                c1_chat_resp = recorder.request(client, "POST", "/api/v1/chats", label="c1_create_chat")
+                c1_raw = c1_chat_resp.json() if c1_chat_resp.status_code == 201 else {}
+                c1_id = str(c1_raw.get("chat_id", ""))
+                c1_hdr = {"X-Chat-Token": str(c1_raw.get("chat_token", ""))}
+
+                c1_sel_resp = recorder.request(
                     client,
                     "POST",
                     f"/api/v1/chats/{c1_id}/select",
@@ -280,65 +300,117 @@ def run_acceptance(
                     json_body={"vehicle_id": g1_pair.vehicle_id, "session_id": g1_pair.session_id},
                     headers=c1_hdr,
                 )
-                recorder.request(client, "POST", f"/api/v1/chats/{c1_id}/diagnose", label="c1_diagnose", headers=c1_hdr)
-                d_resp = recorder.request(
+                c1_diag_resp = recorder.request(
+                    client, "POST", f"/api/v1/chats/{c1_id}/diagnose", label="c1_diagnose", headers=c1_hdr
+                )
+                c1_diag_json = (
+                    c1_diag_resp.json()
+                    if c1_diag_resp.headers.get("content-type", "").startswith("application/json")
+                    else {}
+                )
+                c1_draft_resp = recorder.request(
                     client, "POST", f"/api/v1/chats/{c1_id}/ticket-drafts", label="c1_draft", headers=c1_hdr
-                ).json()
-                draft = d_resp["draft"]
-                posts_before = toir_spy.post_tickets_count
-                conf_resp = recorder.request(
-                    client,
-                    "POST",
-                    f"/api/v1/chats/{c1_id}/ticket-drafts/{draft['draft_id']}/confirm",
-                    label="c1_confirm_201",
-                    json_body={
-                        "draft_version": draft["draft_version"],
-                        "version_hash": draft["version_hash"],
-                        "inspection_acknowledged": True,
-                    },
-                    headers=c1_hdr,
                 )
-                posts_after_one = toir_spy.post_tickets_count
-                dup_resp = recorder.request(
-                    client,
-                    "POST",
-                    f"/api/v1/chats/{c1_id}/ticket-drafts/{draft['draft_id']}/confirm",
-                    label="c1_confirm_duplicate_409",
-                    json_body={
-                        "draft_version": draft["draft_version"],
-                        "version_hash": draft["version_hash"],
-                        "inspection_acknowledged": True,
-                    },
-                    headers=c1_hdr,
+                c1_draft_json = (
+                    c1_draft_resp.json()
+                    if c1_draft_resp.headers.get("content-type", "").startswith("application/json")
+                    else {}
                 )
-                posts_after_dup = toir_spy.post_tickets_count
-                wire = toir_spy.post_exchanges()[0].request_json if toir_spy.post_exchanges() else {}
-                wire_ok = set(wire.keys()) == EXACT_TOIR_WIRE_KEYS and all(
-                    set(r.keys()) == EXACT_TOIR_REFERENCE_KEYS for r in wire.get("references", [])
-                )
-                report["scenarios"].append(
-                    {
-                        "id": "P0-TOIR-WIRE",
-                        "name": "Exact 8-field TOiR JSON & physical POST counter (0 -> 1 -> 1)",
-                        "status": (
-                            "PASS"
-                            if (
-                                posts_before == 0
-                                and posts_after_one == 1
-                                and posts_after_dup == 1
-                                and conf_resp.status_code == 201
-                                and dup_resp.status_code == 409
-                                and wire_ok
-                            )
-                            else "FAIL"
-                        ),
-                        "detail": (
-                            f"posts={posts_before}->{posts_after_one}->{posts_after_dup}, "
-                            f"ticket_id={conf_resp.json().get('ticket_id')}, wire_8_fields={wire_ok}"
-                        ),
-                    }
-                )
-                report["toir_wire_sample"] = redact_secrets(wire)
+                draft = c1_draft_json.get("draft") if isinstance(c1_draft_json, dict) else None
+
+                if (
+                    c1_chat_resp.status_code != 201
+                    or c1_sel_resp.status_code != 200
+                    or c1_diag_resp.status_code != 200
+                    or c1_draft_resp.status_code != 200
+                    or not isinstance(draft, dict)
+                    or not draft.get("draft_id")
+                ):
+                    report["scenarios"].append(
+                        {
+                            "id": "P0-TOIR-WIRE",
+                            "name": "Exact 8-field TOiR JSON & physical POST counter (0 -> 1 -> 1)",
+                            "status": "FAIL",
+                            "detail": (
+                                f"C1 draft unavailable: select_http={c1_sel_resp.status_code}, "
+                                f"diagnose_http={c1_diag_resp.status_code}, "
+                                f"diagnose_state={c1_diag_json.get('state')}, "
+                                f"draft_http={c1_draft_resp.status_code}, "
+                                f"draft_error_code={c1_draft_json.get('code')}, "
+                                f"toir_posts={toir_spy.post_tickets_count}"
+                            ),
+                        }
+                    )
+                    report["toir_wire_sample"] = None
+                else:
+                    posts_before = toir_spy.post_tickets_count
+                    conf_resp = recorder.request(
+                        client,
+                        "POST",
+                        f"/api/v1/chats/{c1_id}/ticket-drafts/{draft['draft_id']}/confirm",
+                        label="c1_confirm_201",
+                        json_body={
+                            "draft_version": draft["draft_version"],
+                            "version_hash": draft["version_hash"],
+                            "inspection_acknowledged": True,
+                        },
+                        headers=c1_hdr,
+                    )
+                    posts_after_one = toir_spy.post_tickets_count
+                    dup_resp = recorder.request(
+                        client,
+                        "POST",
+                        f"/api/v1/chats/{c1_id}/ticket-drafts/{draft['draft_id']}/confirm",
+                        label="c1_confirm_duplicate_409",
+                        json_body={
+                            "draft_version": draft["draft_version"],
+                            "version_hash": draft["version_hash"],
+                            "inspection_acknowledged": True,
+                        },
+                        headers=c1_hdr,
+                    )
+                    posts_after_dup = toir_spy.post_tickets_count
+                    conf_json = (
+                        conf_resp.json()
+                        if conf_resp.headers.get("content-type", "").startswith("application/json")
+                        else {}
+                    )
+                    wire = toir_spy.post_exchanges()[0].request_json if toir_spy.post_exchanges() else {}
+                    wire_ok = (
+                        isinstance(wire, dict)
+                        and set(wire.keys()) == EXACT_TOIR_WIRE_KEYS
+                        and all(
+                            isinstance(r, dict) and set(r.keys()) == EXACT_TOIR_REFERENCE_KEYS
+                            for r in wire.get("references", [])
+                        )
+                    )
+                    report["scenarios"].append(
+                        {
+                            "id": "P0-TOIR-WIRE",
+                            "name": "Exact 8-field TOiR JSON & physical POST counter (0 -> 1 -> 1)",
+                            "status": (
+                                "PASS"
+                                if (
+                                    posts_before == 0
+                                    and posts_after_one == 1
+                                    and posts_after_dup == 1
+                                    and conf_resp.status_code == 201
+                                    and dup_resp.status_code == 409
+                                    and wire_ok
+                                )
+                                else "FAIL"
+                            ),
+                            "detail": (
+                                f"posts={posts_before}->{posts_after_one}->{posts_after_dup}, "
+                                f"confirm_http={conf_resp.status_code}, dup_http={dup_resp.status_code}, "
+                                f"ticket_id={conf_json.get('ticket_id')}, wire_8_fields={wire_ok}"
+                            ),
+                        }
+                    )
+                    report["toir_wire_sample"] = redact_secrets(wire)
+
+                report["http_traces"] = list(recorder.entries)
+                _flush_report(report, output_json)
 
                 # 4. B1-B3 internal HistoryReader verification (optional criteria)
                 cat = FleetCatalog(bundle.vehicles_path, bundle.fault_types_path)
@@ -356,6 +428,7 @@ def run_acceptance(
                 )
 
     report["http_traces"] = recorder.entries
+    _flush_report(report, output_json)
     return report
 
 
@@ -377,10 +450,12 @@ def main() -> int:
     parser.add_argument("--output-json", type=Path, default=None, help="Optional path to write redacted JSON report.")
     args = parser.parse_args()
 
-    result = run_acceptance(archive_path=args.archive, index_dir=args.index_dir, mode=args.mode)
-    if args.output_json is not None:
-        args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    result = run_acceptance(
+        archive_path=args.archive,
+        index_dir=args.index_dir,
+        mode=args.mode,
+        output_json=args.output_json,
+    )
 
     print(f"Git SHA: {result['git_sha']} | mode={result['effective_mode']}")
     for sc in result["scenarios"]:

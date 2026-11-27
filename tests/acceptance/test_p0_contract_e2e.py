@@ -1001,3 +1001,116 @@ def test_p0_08_b1_b2_b3_criteria_history_null_preservation_and_fleet_summary(tmp
         assert sum(summary["latest_status_counts"].values()) == 50
         assert set(summary["latest_status_counts"].keys()) == {"normal", "anomaly", "check_failed", "no_data"}
         store.close_all()
+
+
+def test_p0_09_fixture_controls_independent_of_official_index(tmp_path: Path) -> None:
+    """Dedicated fixture-only control run (explicitly pinned to fixtures/index; never substitutes for official).
+
+    Verifies contract controls (normal/good, bad/check_failed, incompatible engine/fault,
+    missing evidence, and good+0.85 C1 wire contract 0->1->1) deterministically against fixtures/index
+    even when DM_OFFICIAL_INDEX_DIR points at an official OCR index under investigation.
+    """
+    archive = _require_official_archive()
+    with load_official_mock_bundle(archive) as bundle:
+        g1_pair = next(e for e in bundle.expectations if e.engine_group == "G1")
+        normal_pair = next(
+            e
+            for e in bundle.expectations
+            if e.category == "normal" and (e.vehicle_id, e.session_id) != (g1_pair.vehicle_id, g1_pair.session_id)
+        )
+        bad_pair = next(e for e in bundle.expectations if e.category == "bad_or_check_failed")
+        incompat_pair = next(e for e in bundle.expectations if e.category == "physically_impossible")
+
+        ml_mod, toir_mod = load_official_mock_apps(bundle)
+        ml_spy = PhysicalMockMLWrapper(ml_mod.app)
+        toir_spy = PhysicalMockTOiRWrapper(toir_mod.app)
+
+        ml_spy.set_override(
+            g1_pair.vehicle_id,
+            g1_pair.session_id,
+            {
+                "vehicle_id": g1_pair.vehicle_id,
+                "session_id": g1_pair.session_id,
+                "status": "anomaly",
+                "anomaly_type": "F02",
+                "anomaly_title": "Низкое давление масла",
+                "anomaly_score": 0.78,
+                "confidence": 0.85,
+                "signal_quality": "good",
+                "description": "Признак снижения давления масла в системе смазки двигателя.",
+                "model_version": "mock-v1",
+            },
+        )
+
+        with (
+            run_local_uvicorn(ml_spy, health_path="/health") as ml_url,
+            run_local_uvicorn(toir_spy, health_path="/health") as toir_url,
+        ):
+            cfg = _make_settings(
+                tmp_dir=tmp_path,
+                bundle=bundle,
+                ml_url=ml_url,
+                toir_url=toir_url,
+                index_dir=DEFAULT_FIXTURE_INDEX_DIR,
+            )
+            app = create_app(settings=cfg)
+            with (
+                run_local_uvicorn(app, health_path="/api/v1/health") as app_url,
+                httpx.Client(base_url=app_url, timeout=20.0, trust_env=False) as client,
+            ):
+                # Controls: normal -> NORMAL, bad -> RECORDING_FAILURE, incompatible -> INSUFFICIENT_EVIDENCE
+                for pair, expected in (
+                    (normal_pair, "NORMAL"),
+                    (bad_pair, "RECORDING_FAILURE"),
+                    (incompat_pair, "INSUFFICIENT_EVIDENCE"),
+                ):
+                    cid, hdr = _start_chat(client)
+                    assert client.post(
+                        f"/api/v1/chats/{cid}/select",
+                        json={"vehicle_id": pair.vehicle_id, "session_id": pair.session_id},
+                        headers=hdr,
+                    ).status_code == 200
+                    d = client.post(f"/api/v1/chats/{cid}/diagnose", headers=hdr)
+                    assert d.status_code == 200 and d.json()["state"] == expected
+                    assert client.post(f"/api/v1/chats/{cid}/ticket-drafts", headers=hdr).status_code == 409
+
+                assert toir_spy.post_tickets_count == 0
+
+                # Fixture-backed C1 control: 0 -> 1 -> 1 physical POST /tickets + exact 8-field JSON
+                c1, h1 = _start_chat(client)
+                assert client.post(
+                    f"/api/v1/chats/{c1}/select",
+                    json={"vehicle_id": g1_pair.vehicle_id, "session_id": g1_pair.session_id},
+                    headers=h1,
+                ).status_code == 200
+                assert client.post(f"/api/v1/chats/{c1}/diagnose", headers=h1).json()["state"] == "DIAGNOSED_ANOMALY"
+                draft_resp = client.post(f"/api/v1/chats/{c1}/ticket-drafts", headers=h1)
+                assert draft_resp.status_code == 200, draft_resp.text
+                draft = draft_resp.json()["draft"]
+                assert toir_spy.post_tickets_count == 0
+
+                conf = client.post(
+                    f"/api/v1/chats/{c1}/ticket-drafts/{draft['draft_id']}/confirm",
+                    json={
+                        "draft_version": draft["draft_version"],
+                        "version_hash": draft["version_hash"],
+                        "inspection_acknowledged": True,
+                    },
+                    headers=h1,
+                )
+                assert conf.status_code == 201 and conf.json()["ticket_id"] == "TKT-0001"
+                assert toir_spy.post_tickets_count == 1
+                wire = toir_spy.post_exchanges()[0].request_json
+                assert set(wire.keys()) == EXACT_TOIR_WIRE_KEYS
+                assert all(set(r.keys()) == EXACT_TOIR_REFERENCE_KEYS for r in wire["references"])
+
+                dup = client.post(
+                    f"/api/v1/chats/{c1}/ticket-drafts/{draft['draft_id']}/confirm",
+                    json={
+                        "draft_version": draft["draft_version"],
+                        "version_hash": draft["version_hash"],
+                        "inspection_acknowledged": True,
+                    },
+                    headers=h1,
+                )
+                assert dup.status_code == 409 and toir_spy.post_tickets_count == 1
