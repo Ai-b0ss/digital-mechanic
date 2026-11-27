@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,99 +21,215 @@ from contracts.models import LLMResponse, LLMToolCall
 from economics.estimation import EstimateCalibrator, ExactTokenizer, pack_messages_to_window
 from economics.hooks import LedgerAttemptObserver
 from economics.ledger import ScenarioLedger
+from economics.pricing import PricingRegistry, build_default_pricing_config
 from economics.redaction import TelemetrySanitizer
-from economics.types import LedgerBudgetExceededError, StepStage
+from economics.types import BUDGET_COST_EPSILON, LedgerBudgetExceededError, StepStage
 from economics.usage import parse_provider_usage
 
 RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
 DEFAULT_TEMPERATURE = 0.0
+_ALLOWED_LLM_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+_INNERMOST_THINK_BLOCK_RE = re.compile(
+    r"<think(?:\s+[^>]*)?>(?:(?!</?think\b).)*?</think\s*>",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_OPEN_THINK_TAG_RE = re.compile(r"<think(?:\s+[^>]*)?(?:>|$)", flags=re.IGNORECASE)
+_CLOSE_THINK_TAG_RE = re.compile(r"</think\s*>", flags=re.IGNORECASE)
 
 
 class LLMError(RuntimeError):
     """Base error for LLM provider failures."""
 
+    def __init__(self, message: str, *, error_code: str = "llm_error", pre_dispatch: bool = False) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.pre_dispatch = pre_dispatch
+
 
 class EgressBlockedError(LLMError):
-    """Raised before socket open when external manual egress is disabled for an untrusted host."""
+    """Raised before socket open when endpoint URL or external host violates egress policy."""
+
+    def __init__(self, message: str, *, error_code: str = "egress_blocked") -> None:
+        super().__init__(message, error_code=error_code, pre_dispatch=True)
 
 
 class BudgetExhaustedError(LLMError):
     """Raised pre-HTTP when context window, turn call/token cap, or daily USD budget is exceeded."""
 
-    def __init__(self, message: str, *, reason: str = "budget_exhausted") -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "budget_exhausted",
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message, error_code=error_code or reason, pre_dispatch=True)
         self.reason = reason
 
 
 class LLMCancelledError(LLMError):
     """Raised when an LLM request is aborted via cooperative cancel_event."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "llm_cancelled",
+        pre_dispatch: bool = False,
+    ) -> None:
+        super().__init__(message, error_code=error_code, pre_dispatch=pre_dispatch)
+
 
 class LLMTimeoutError(LLMError):
     """Raised when an LLM request exceeds its connect/read/call/turn deadline."""
 
-    def __init__(self, message: str, *, timeout_kind: str = "read") -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        timeout_kind: str = "read",
+        error_code: str | None = None,
+        pre_dispatch: bool = False,
+    ) -> None:
+        super().__init__(message, error_code=error_code or f"timeout_{timeout_kind}", pre_dispatch=pre_dispatch)
         self.timeout_kind = timeout_kind
 
 
 class LLMUnavailableError(LLMError):
-    """Raised when upstream LLM returns 5xx, transport error, or circuit breaker is open."""
+    """Raised when upstream LLM returns 5xx, transport error, redirect/4xx, or circuit breaker is open."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "llm_unavailable",
+        http_status: int | None = None,
+        pre_dispatch: bool = False,
+    ) -> None:
+        super().__init__(message, error_code=error_code, pre_dispatch=pre_dispatch)
+        self.http_status = http_status
 
 
-class LLMSchemaError(LLMError):
+class LLMSchemaError(LLMError, ValueError):
     """Raised when LLM output cannot be parsed into valid structured JSON, preserving observed usage."""
 
     def __init__(
         self,
         message: str,
         *,
+        error_code: str = "llm_schema_error",
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
         usage_source: str = "unknown_missing",
         latency_ms: int = 0,
     ) -> None:
-        super().__init__(message)
+        super().__init__(message, error_code=error_code, pre_dispatch=False)
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
         self.usage_source = usage_source
         self.latency_ms = latency_ms
 
 
-def is_trusted_local_host(url: str, trusted_hosts: Sequence[str]) -> bool:
-    """Return True iff URL hostname is explicitly trusted local host or loopback/RFC1918 IP."""
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").strip().lower().strip("[]")
-    if not host:
-        return False
-    normalized_trusted = {h.strip().lower().strip("[]") for h in trusted_hosts if h.strip()}
-    if host in normalized_trusted:
-        return True
+def _unwrap_ip(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
-        ip = ipaddress.ip_address(host)
-        return bool(ip.is_loopback or ip.is_private)
+        return _unwrap_ip(ipaddress.ip_address(host))
     except ValueError:
+        return None
+
+
+def _is_unsafe_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # Python marks IPv6 ::1 as both loopback and IETF-reserved (::/8); loopback is explicitly permitted.
+    if ip.is_loopback:
         return False
+    return bool(ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved)
+
+
+def _is_loopback_or_rfc1918(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if _is_unsafe_ip(ip):
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _RFC1918_NETWORKS)
+    return False
+
+
+def _parse_validated_http_endpoint(url: str) -> tuple[str, str] | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        parsed = urlsplit(url.strip())
+        _ = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").strip().lower()
+    if scheme not in _ALLOWED_LLM_SCHEMES:
+        return None
+    host = (parsed.hostname or "").strip().lower().strip("[]")
+    if not host or any(ch.isspace() for ch in host):
+        return None
+    return scheme, host
+
+
+def is_trusted_local_host(url: str, trusted_hosts: Sequence[str]) -> bool:
+    """Return True iff URL uses http/https and targets a trusted local host or loopback/RFC1918 IP."""
+    validated = _parse_validated_http_endpoint(url)
+    if validated is None:
+        return False
+    _, host = validated
+    ip = _parse_ip_literal(host)
+    if ip is not None:
+        return _is_loopback_or_rfc1918(ip)
+    normalized_trusted = {
+        h.strip().lower().strip("[]")
+        for h in trusted_hosts
+        if h.strip() and _parse_ip_literal(h.strip().lower().strip("[]")) is None
+    }
+    return host in normalized_trusted
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
-    """Extract first balanced JSON object after stripping BOM, <think>...</think>, stray </think>, and fences.
+    """Extract first balanced JSON object after stripping BOM, closed <think> blocks, stray </think>, and fences.
 
-    Fails closed with ValueError if content is truncated inside an unclosed <think> block without JSON.
+    Fails closed with LLMSchemaError (a ValueError subclass) whenever content is empty,
+    contains any unclosed <think> block, or lacks a valid JSON object.
     """
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("LLM returned empty content")
+        raise LLMSchemaError("LLM returned empty content.", error_code="empty_content")
     cleaned = raw.lstrip("\ufeff")
-    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    if "<think>" in cleaned.lower():
-        cleaned = re.split(r"<think>", cleaned, maxsplit=1, flags=re.IGNORECASE)[0]
-    elif "</think>" in cleaned.lower():
-        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
+    while True:
+        stripped = _INNERMOST_THINK_BLOCK_RE.sub("", cleaned)
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    if _OPEN_THINK_TAG_RE.search(cleaned):
+        raise LLMSchemaError(
+            "LLM response contains an unclosed <think> block.",
+            error_code="unclosed_think",
+        )
+    if _CLOSE_THINK_TAG_RE.search(cleaned):
+        parts = _CLOSE_THINK_TAG_RE.split(cleaned)
         after = parts[-1].strip()
         cleaned = after if after else parts[0]
     cleaned = cleaned.strip()
     if not cleaned:
-        raise ValueError("LLM response truncated inside <think> block before JSON output")
+        raise LLMSchemaError(
+            "LLM response contained no JSON content after stripping <think> tags.",
+            error_code="empty_after_think",
+        )
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned)
 
@@ -133,7 +250,10 @@ def extract_json_object(raw: str) -> dict[str, Any]:
                 return obj
         except json.JSONDecodeError:
             continue
-    raise ValueError(f"LLM did not return a valid JSON object: {cleaned[:160]}")
+    raise LLMSchemaError(
+        f"LLM did not return a valid JSON object: {cleaned[:160]}",
+        error_code="invalid_json",
+    )
 
 
 class CircuitBreaker:
@@ -211,6 +331,7 @@ class EgressSafeLLMProvider:
         circuit_breaker: CircuitBreaker | None = None,
         calibrator: EstimateCalibrator | None = None,
         tokenizer: ExactTokenizer | None = None,
+        pricing: PricingRegistry | None = None,
         temperature: float = DEFAULT_TEMPERATURE,
         max_retries: int = 1,
     ) -> None:
@@ -219,9 +340,13 @@ class EgressSafeLLMProvider:
         self._circuit_breaker = circuit_breaker or CircuitBreaker()
         self._calibrator = calibrator if calibrator is not None else EstimateCalibrator()
         self._tokenizer = tokenizer
+        self._pricing = pricing if pricing is not None else PricingRegistry(build_default_pricing_config())
         self._temperature = float(temperature)
         self._max_retries = max(0, int(max_retries))
+        self._spend_day_utc = datetime.now(UTC).date()
         self._daily_spend_usd = 0.0
+        self._daily_committed_usd = 0.0
+        self._daily_reserved_in_flight_usd = 0.0
         self._spend_lock = threading.Lock()
         self._tls = threading.local()
 
@@ -232,6 +357,27 @@ class EgressSafeLLMProvider:
     @property
     def calibrator(self) -> EstimateCalibrator:
         return self._calibrator
+
+    @property
+    def daily_spend_usd(self) -> float:
+        """Observed USD spend settled today from known provider usage or compute latency."""
+        with self._spend_lock:
+            self._reset_daily_budget_if_new_utc_day_locked()
+            return self._daily_spend_usd
+
+    @property
+    def daily_budget_committed_usd(self) -> float:
+        """Daily USD budget commitment including conservative reservations for unreported priced calls."""
+        with self._spend_lock:
+            self._reset_daily_budget_if_new_utc_day_locked()
+            return self._daily_committed_usd
+
+    def _reset_daily_budget_if_new_utc_day_locked(self) -> None:
+        today = datetime.now(UTC).date()
+        if today != self._spend_day_utc:
+            self._spend_day_utc = today
+            self._daily_spend_usd = 0.0
+            self._daily_committed_usd = 0.0
 
     @contextmanager
     def bind_turn_context(
@@ -269,6 +415,27 @@ class EgressSafeLLMProvider:
             self._settings.trusted_local_hosts(),
         )
 
+    def _record_egress_block(
+        self,
+        observer: LedgerAttemptObserver | None,
+        stage: StepStage,
+        operation: str,
+        *,
+        reason: str,
+        message: str,
+    ) -> None:
+        if observer is not None:
+            observer.on_policy_blocked(
+                provider_name=self._settings.dm_llm_provider,
+                model=self._settings.dm_llm_model,
+                wire_mode="tools",
+                stage=stage,
+                operation=operation,
+                reason=reason,
+                error_message=message,
+            )
+        self._circuit_breaker.record_non_tripping_error()
+
     def _enforce_egress_guard(
         self,
         *,
@@ -276,24 +443,26 @@ class EgressSafeLLMProvider:
         stage: StepStage,
         operation: str,
     ) -> None:
+        validated = _parse_validated_http_endpoint(self._settings.dm_llm_base_url)
+        if validated is None:
+            msg = "LLM endpoint URL must use http or https with a valid host and port."
+            self._record_egress_block(observer, stage, operation, reason="egress_invalid_url", message=msg)
+            raise EgressBlockedError(msg, error_code="egress_invalid_url")
+
+        _, host = validated
+        ip = _parse_ip_literal(host)
+        if ip is not None and _is_unsafe_ip(ip):
+            msg = f"LLM endpoint IP '{host}' is in a disallowed unspecified, link-local, multicast, or reserved range."
+            self._record_egress_block(observer, stage, operation, reason="egress_unsafe_ip", message=msg)
+            raise EgressBlockedError(msg, error_code="egress_unsafe_ip")
+
         if self._is_external_endpoint() and not self._settings.dm_allow_external_manual_egress:
-            host = urlsplit(self._settings.dm_llm_base_url).hostname or "<unknown>"
             msg = (
                 f"External LLM host '{host}' blocked: DM_ALLOW_EXTERNAL_MANUAL_EGRESS=0 "
                 "permits only trusted local or private-network hosts."
             )
-            if observer is not None:
-                observer.on_policy_blocked(
-                    provider_name=self._settings.dm_llm_provider,
-                    model=self._settings.dm_llm_model,
-                    wire_mode="tools",
-                    stage=stage,
-                    operation=operation,
-                    reason="egress_blocked",
-                    error_message=msg,
-                )
-            self._circuit_breaker.record_non_tripping_error()
-            raise EgressBlockedError(msg)
+            self._record_egress_block(observer, stage, operation, reason="egress_blocked", message=msg)
+            raise EgressBlockedError(msg, error_code="egress_blocked")
 
     def _dispatch_with_cancel(
         self,
@@ -302,13 +471,19 @@ class EgressSafeLLMProvider:
         url: str,
         payload: dict[str, Any],
         headers: dict[str, str],
-        timeout_s: float,
+        deadline: float,
+        timeout_kind: str,
         cancel_event: threading.Event | None,
     ) -> httpx.Response:
         if cancel_event is not None and cancel_event.is_set():
-            raise LLMCancelledError("LLM request cancelled before dispatch.")
-        if timeout_s <= 0.0:
-            raise LLMTimeoutError("LLM request exceeded remaining deadline.", timeout_kind="turn_deadline")
+            raise LLMCancelledError("LLM request cancelled before dispatch.", pre_dispatch=True)
+        initial_rem = deadline - time.monotonic()
+        if initial_rem <= 0.0:
+            raise LLMTimeoutError(
+                "LLM request exceeded remaining deadline.",
+                timeout_kind=timeout_kind,
+                pre_dispatch=True,
+            )
 
         done = threading.Event()
         holder: dict[str, Any] = {}
@@ -324,7 +499,6 @@ class EgressSafeLLMProvider:
         worker = threading.Thread(target=_worker, daemon=True, name="dm-llm-post")
         worker.start()
 
-        wall_deadline = time.monotonic() + timeout_s
         while not done.is_set():
             if cancel_event is not None and cancel_event.is_set():
                 try:
@@ -332,15 +506,15 @@ class EgressSafeLLMProvider:
                 except Exception:
                     pass
                 raise LLMCancelledError("LLM request cancelled while in flight.")
-            rem = wall_deadline - time.monotonic()
+            rem = deadline - time.monotonic()
             if rem <= 0.0:
                 try:
                     client.close()
                 except Exception:
                     pass
                 raise LLMTimeoutError(
-                    f"LLM request timed out after {timeout_s:.2f}s.",
-                    timeout_kind="read",
+                    f"LLM request timed out after {initial_rem:.2f}s.",
+                    timeout_kind=timeout_kind,
                 )
             done.wait(timeout=min(0.015, rem))
 
@@ -417,11 +591,15 @@ class EgressSafeLLMProvider:
 
         # 2. Cooperative cancellation check pre-dispatch.
         if eff_cancel is not None and eff_cancel.is_set():
-            raise LLMCancelledError("LLM request cancelled before dispatch.")
+            raise LLMCancelledError("LLM request cancelled before dispatch.", pre_dispatch=True)
 
-        # 3. Circuit breaker check.
+        # 3. Circuit breaker check pre-dispatch.
         if not self._circuit_breaker.allow_request():
-            raise LLMUnavailableError("LLM circuit breaker is open after repeated upstream failures.")
+            raise LLMUnavailableError(
+                "LLM circuit breaker is open after repeated upstream failures.",
+                error_code="circuit_breaker_open",
+                pre_dispatch=True,
+            )
 
         # 4. Pack messages into DM_LLM_CONTEXT_WINDOW with DM_LLM_MAX_TOKENS output headroom.
         max_out = int(self._settings.dm_llm_max_tokens)
@@ -442,7 +620,7 @@ class EgressSafeLLMProvider:
                 reason="context_window_limit",
             )
 
-        # 5. Enforce per-turn call/token caps and daily USD spend cap pre-HTTP.
+        # 5. Enforce per-turn call/token caps pre-HTTP.
         if binding is not None:
             if binding.calls_used >= self._settings.dm_max_llm_calls_per_turn:
                 self._circuit_breaker.record_non_tripping_error()
@@ -458,21 +636,72 @@ class EgressSafeLLMProvider:
                     reason="max_tokens_per_turn",
                 )
 
-        with self._spend_lock:
-            daily_cap = self._settings.dm_llm_daily_budget_usd
-            if daily_cap > 0.0 and self._daily_spend_usd >= daily_cap:
-                self._circuit_breaker.record_non_tripping_error()
-                raise BudgetExhaustedError(
-                    f"Daily LLM budget exhausted (${self._daily_spend_usd:.4f} >= ${daily_cap:.4f}).",
-                    reason="daily_budget_usd",
-                )
-
+        # 6. Anchor a single absolute monotonic deadline shared across all retry attempts.
+        call_started_mono = time.monotonic()
         eff_timeout = min(float(timeout_s), float(self._settings.dm_llm_timeout_seconds))
+        if eff_timeout <= 0.0:
+            raise LLMTimeoutError(
+                "LLM call timeout must be positive.",
+                timeout_kind="call_deadline",
+                pre_dispatch=True,
+            )
+        call_deadline = call_started_mono + eff_timeout
+        deadline_kind = "read"
         if eff_turn_deadline is not None:
-            rem_turn = eff_turn_deadline - time.monotonic()
-            if rem_turn <= 0.0:
-                raise LLMTimeoutError("Turn deadline expired before LLM dispatch.", timeout_kind="turn_deadline")
-            eff_timeout = min(eff_timeout, rem_turn)
+            if eff_turn_deadline <= call_started_mono:
+                raise LLMTimeoutError(
+                    "Turn deadline expired before LLM dispatch.",
+                    timeout_kind="turn_deadline",
+                    pre_dispatch=True,
+                )
+            if eff_turn_deadline < call_deadline:
+                call_deadline = eff_turn_deadline
+                deadline_kind = "turn_deadline"
+                eff_timeout = call_deadline - call_started_mono
+
+        # 7. Enforce daily USD budget pre-HTTP and reserve estimated spend.
+        active_pricing = eff_ledger.pricing if eff_ledger is not None else self._pricing
+        tariff = active_pricing.resolve(
+            provider_name=self._settings.dm_llm_provider,
+            model=self._settings.dm_llm_model,
+            strict=False,
+        )
+        est_call_cost_usd: float | None = None
+        if tariff is not None:
+            est_call_cost_usd, _ = active_pricing.price_llm_attempt_usd(
+                tariff=tariff,
+                input_tokens=token_est.estimated_input_tokens,
+                output_tokens=max_out,
+                cached_input_tokens=0,
+                latency_ms=max(1, int(eff_timeout * 1000)),
+            )
+
+        daily_cap = float(self._settings.dm_llm_daily_budget_usd)
+        reserved_usd = est_call_cost_usd or 0.0
+        with self._spend_lock:
+            self._reset_daily_budget_if_new_utc_day_locked()
+            if daily_cap == 0.0:
+                if (tariff is not None and reserved_usd > BUDGET_COST_EPSILON) or (
+                    tariff is None and self._is_external_endpoint()
+                ):
+                    self._circuit_breaker.record_non_tripping_error()
+                    raise BudgetExhaustedError(
+                        "Daily LLM budget is $0.00; priced or unpriced external call rejected.",
+                        reason="daily_budget_usd",
+                    )
+            else:
+                projected_daily = self._daily_committed_usd + self._daily_reserved_in_flight_usd + reserved_usd
+                if (
+                    self._daily_committed_usd >= daily_cap - BUDGET_COST_EPSILON
+                    or projected_daily > daily_cap + BUDGET_COST_EPSILON
+                ):
+                    self._circuit_breaker.record_non_tripping_error()
+                    raise BudgetExhaustedError(
+                        f"Daily LLM budget exhausted (${self._daily_committed_usd:.6f} + "
+                        f"est. ${reserved_usd:.6f} > ${daily_cap:.6f}).",
+                        reason="daily_budget_usd",
+                    )
+            self._daily_reserved_in_flight_usd = round(self._daily_reserved_in_flight_usd + reserved_usd, 12)
 
         payload: dict[str, Any] = {
             "model": self._settings.dm_llm_model,
@@ -499,231 +728,357 @@ class EgressSafeLLMProvider:
             else token_est.estimated_input_tokens
         )
 
+        reservation_settled = False
         last_exc: Exception | None = None
-        for attempt in range(self._max_retries + 1):
-            if eff_cancel is not None and eff_cancel.is_set():
-                raise LLMCancelledError("LLM request cancelled before attempt.")
-            if eff_turn_deadline is None:
-                rem_call = eff_timeout
-            else:
-                rem_call = min(eff_timeout, eff_turn_deadline - time.monotonic())
-            if rem_call <= 0.0:
-                raise LLMTimeoutError("Deadline expired before retry.", timeout_kind="turn_deadline")
+        try:
+            for attempt in range(self._max_retries + 1):
+                if eff_cancel is not None and eff_cancel.is_set():
+                    raise LLMCancelledError(
+                        "LLM request cancelled before attempt.",
+                        pre_dispatch=(attempt == 0),
+                    )
+                if not self._circuit_breaker.allow_request():
+                    raise LLMUnavailableError(
+                        "LLM circuit breaker is open after repeated upstream failures.",
+                        error_code="circuit_breaker_open",
+                        pre_dispatch=(attempt == 0),
+                    )
+                rem_call = call_deadline - time.monotonic()
+                if rem_call <= 0.0:
+                    raise LLMTimeoutError(
+                        "Deadline expired before retry." if attempt > 0 else "Deadline expired before dispatch.",
+                        timeout_kind=deadline_kind,
+                        pre_dispatch=(attempt == 0),
+                    )
 
-            obs_handle = None
-            if observer is not None:
+                obs_handle = None
+                if observer is not None:
+                    try:
+                        obs_handle = observer.on_attempt_start(
+                            provider_name=self._settings.dm_llm_provider,
+                            model=self._settings.dm_llm_model,
+                            attempt_kind="retry" if attempt > 0 else "initial",
+                            wire_mode="tools" if tools else "none",
+                            is_external=self._is_external_endpoint(),
+                            messages=packed_messages,
+                            tools=tools or None,
+                            max_output_tokens=max_out,
+                            remaining_deadline_ms=max(1, int(rem_call * 1000)),
+                            call_envelope_id=correlation_id,
+                            call_elapsed_ms=max(0, int((time.monotonic() - call_started_mono) * 1000)),
+                            stage=eff_stage,
+                            operation=eff_op,
+                        )
+                    except LedgerBudgetExceededError as exc:
+                        self._circuit_breaker.record_non_tripping_error()
+                        raise BudgetExhaustedError(str(exc), reason=exc.reason or "budget_exhausted") from exc
+
+                t0 = time.monotonic()
+                rem_http = max(0.001, call_deadline - t0)
+                http_timeout = httpx.Timeout(
+                    connect=min(5.0, rem_http),
+                    read=rem_http,
+                    write=min(5.0, rem_http),
+                    pool=min(5.0, rem_http),
+                )
                 try:
-                    obs_handle = observer.on_attempt_start(
-                        provider_name=self._settings.dm_llm_provider,
-                        model=self._settings.dm_llm_model,
-                        attempt_kind="retry" if attempt > 0 else "initial",
-                        wire_mode="tools" if tools else "none",
-                        is_external=self._is_external_endpoint(),
-                        messages=packed_messages,
-                        tools=tools or None,
-                        max_output_tokens=max_out,
-                        remaining_deadline_ms=max(1, int(rem_call * 1000)),
-                        stage=eff_stage,
-                        operation=eff_op,
-                    )
-                except LedgerBudgetExceededError as exc:
-                    self._circuit_breaker.record_non_tripping_error()
-                    raise BudgetExhaustedError(str(exc), reason=exc.reason or "budget_exhausted") from exc
-
-            t0 = time.monotonic()
-            http_timeout = httpx.Timeout(
-                connect=min(5.0, rem_call),
-                read=rem_call,
-                write=min(5.0, rem_call),
-                pool=min(5.0, rem_call),
-            )
-            try:
-                with httpx.Client(
-                    trust_env=False,
-                    follow_redirects=False,
-                    timeout=http_timeout,
-                    transport=self._transport,
-                ) as client:
-                    resp = self._dispatch_with_cancel(
-                        client=client,
-                        url=url,
-                        payload=payload,
-                        headers=headers,
-                        timeout_s=rem_call,
-                        cancel_event=eff_cancel,
-                    )
-            except LLMCancelledError as exc:
-                self._circuit_breaker.record_non_tripping_error()
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle, outcome="cancelled", error_code="cancelled", error_message=str(exc)
-                    )
-                raise
-            except (httpx.TimeoutException, LLMTimeoutError) as exc:
-                if eff_cancel is not None and eff_cancel.is_set():
+                    with httpx.Client(
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=http_timeout,
+                        transport=self._transport,
+                    ) as client:
+                        resp = self._dispatch_with_cancel(
+                            client=client,
+                            url=url,
+                            payload=payload,
+                            headers=headers,
+                            deadline=call_deadline,
+                            timeout_kind=deadline_kind,
+                            cancel_event=eff_cancel,
+                        )
+                except LLMCancelledError as exc:
                     self._circuit_breaker.record_non_tripping_error()
                     if observer is not None and obs_handle is not None:
-                        observer.on_attempt_end(obs_handle, outcome="cancelled", error_code="cancelled")
-                    raise LLMCancelledError("LLM request cancelled while in flight.") from exc
-                self._circuit_breaker.record_upstream_failure()
-                t_kind = exc.timeout_kind if isinstance(exc, LLMTimeoutError) else "read"
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="timeout",
-                        error_code=f"timeout_{t_kind}",
-                        error_message=TelemetrySanitizer.redact_text(str(exc)),
+                        observer.on_attempt_end(
+                            obs_handle, outcome="cancelled", error_code="cancelled", error_message=str(exc)
+                        )
+                    raise
+                except (httpx.TimeoutException, LLMTimeoutError) as exc:
+                    if eff_cancel is not None and eff_cancel.is_set():
+                        self._circuit_breaker.record_non_tripping_error()
+                        if observer is not None and obs_handle is not None:
+                            observer.on_attempt_end(obs_handle, outcome="cancelled", error_code="cancelled")
+                        raise LLMCancelledError("LLM request cancelled while in flight.") from exc
+                    self._circuit_breaker.record_upstream_failure()
+                    t_kind = exc.timeout_kind if isinstance(exc, LLMTimeoutError) else deadline_kind
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="timeout",
+                            error_code=f"timeout_{t_kind}",
+                            error_message=TelemetrySanitizer.redact_text(str(exc)),
+                        )
+                    last_exc = LLMTimeoutError(f"LLM request timed out ({t_kind}).", timeout_kind=t_kind)
+                    if attempt < self._max_retries and (call_deadline - time.monotonic()) > 0.0:
+                        continue
+                    raise last_exc from exc
+                except httpx.TransportError as exc:
+                    if eff_cancel is not None and eff_cancel.is_set():
+                        self._circuit_breaker.record_non_tripping_error()
+                        if observer is not None and obs_handle is not None:
+                            observer.on_attempt_end(obs_handle, outcome="cancelled", error_code="cancelled")
+                        raise LLMCancelledError("LLM request cancelled while in flight.") from exc
+                    self._circuit_breaker.record_upstream_failure()
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="transport_error",
+                            error_code=type(exc).__name__,
+                            error_message=TelemetrySanitizer.redact_text(str(exc)),
+                        )
+                    last_exc = LLMUnavailableError(
+                        f"Transport error contacting LLM: {type(exc).__name__}",
+                        error_code="transport_error",
                     )
-                last_exc = LLMTimeoutError(f"LLM request timed out ({t_kind}).", timeout_kind=t_kind)
-                if attempt < self._max_retries:
-                    continue
-                raise last_exc from exc
-            except httpx.TransportError as exc:
-                if eff_cancel is not None and eff_cancel.is_set():
+                    if attempt < self._max_retries and (call_deadline - time.monotonic()) > 0.0:
+                        continue
+                    raise last_exc from exc
+
+                latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+
+                if resp.status_code in RETRYABLE_HTTP_STATUSES:
+                    if resp.status_code >= 500:
+                        self._circuit_breaker.record_upstream_failure()
+                    else:
+                        # 429 is a 4xx rate/budget response and must not trip the upstream 5xx circuit breaker.
+                        self._circuit_breaker.record_non_tripping_error()
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="http_retryable",
+                            http_status=resp.status_code,
+                            error_code=f"HTTP_{resp.status_code}",
+                        )
+                    last_exc = LLMUnavailableError(
+                        f"Upstream LLM HTTP {resp.status_code}",
+                        error_code=f"http_{resp.status_code}",
+                        http_status=resp.status_code,
+                    )
+                    if attempt < self._max_retries and (call_deadline - time.monotonic()) > 0.0:
+                        continue
+                    raise last_exc
+
+                if 300 <= resp.status_code < 400:
                     self._circuit_breaker.record_non_tripping_error()
                     if observer is not None and obs_handle is not None:
-                        observer.on_attempt_end(obs_handle, outcome="cancelled", error_code="cancelled")
-                    raise LLMCancelledError("LLM request cancelled while in flight.") from exc
-                self._circuit_breaker.record_upstream_failure()
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="transport_error",
-                        error_code=type(exc).__name__,
-                        error_message=TelemetrySanitizer.redact_text(str(exc)),
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="http_error",
+                            http_status=resp.status_code,
+                            error_code=f"HTTP_{resp.status_code}",
+                        )
+                    raise LLMUnavailableError(
+                        f"Redirects are disabled (HTTP {resp.status_code}).",
+                        error_code=f"http_{resp.status_code}",
+                        http_status=resp.status_code,
                     )
-                last_exc = LLMUnavailableError(f"Transport error contacting LLM: {type(exc).__name__}")
-                if attempt < self._max_retries:
-                    continue
-                raise last_exc from exc
 
-            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+                if 400 <= resp.status_code < 500:
+                    self._circuit_breaker.record_non_tripping_error()
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="http_error",
+                            http_status=resp.status_code,
+                            error_code=f"HTTP_{resp.status_code}",
+                        )
+                    raise LLMUnavailableError(
+                        f"Client error from LLM provider (HTTP {resp.status_code}).",
+                        error_code=f"http_{resp.status_code}",
+                        http_status=resp.status_code,
+                    )
 
-            if resp.status_code in RETRYABLE_HTTP_STATUSES:
                 if resp.status_code >= 500:
                     self._circuit_breaker.record_upstream_failure()
-                else:
-                    # 429 is a 4xx rate/budget response and must not trip the upstream 5xx circuit breaker.
-                    self._circuit_breaker.record_non_tripping_error()
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="http_retryable",
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="http_error",
+                            http_status=resp.status_code,
+                            error_code=f"HTTP_{resp.status_code}",
+                        )
+                    raise LLMUnavailableError(
+                        f"Upstream LLM server error (HTTP {resp.status_code}).",
+                        error_code=f"http_{resp.status_code}",
                         http_status=resp.status_code,
-                        error_code=f"HTTP_{resp.status_code}",
                     )
-                last_exc = LLMUnavailableError(f"Upstream LLM HTTP {resp.status_code}")
-                if attempt < self._max_retries:
-                    continue
-                raise last_exc
 
-            if 300 <= resp.status_code < 400:
-                self._circuit_breaker.record_non_tripping_error()
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="http_error",
-                        http_status=resp.status_code,
-                        error_code=f"HTTP_{resp.status_code}",
-                    )
-                raise LLMUnavailableError(f"Redirects are disabled (HTTP {resp.status_code}).")
-
-            if 400 <= resp.status_code < 500:
-                self._circuit_breaker.record_non_tripping_error()
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="http_error",
-                        http_status=resp.status_code,
-                        error_code=f"HTTP_{resp.status_code}",
-                    )
-                raise LLMUnavailableError(f"Client error from LLM provider (HTTP {resp.status_code}).")
-
-            if resp.status_code >= 500:
-                self._circuit_breaker.record_upstream_failure()
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="http_error",
-                        http_status=resp.status_code,
-                        error_code=f"HTTP_{resp.status_code}",
-                    )
-                raise LLMUnavailableError(f"Upstream LLM server error (HTTP {resp.status_code}).")
-
-            try:
-                body = resp.json()
-            except ValueError as exc:
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="malformed_body",
-                        http_status=resp.status_code,
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="malformed_body",
+                            http_status=resp.status_code,
+                            error_code="malformed_json",
+                        )
+                    raise LLMSchemaError(
+                        "Malformed JSON response body from LLM.",
                         error_code="malformed_json",
-                    )
-                raise LLMSchemaError("Malformed JSON response body from LLM.", latency_ms=latency_ms) from exc
+                        latency_ms=latency_ms,
+                    ) from exc
 
-            if not isinstance(body, dict):
-                if observer is not None and obs_handle is not None:
-                    observer.on_attempt_end(
-                        obs_handle,
-                        outcome="malformed_body",
-                        http_status=resp.status_code,
+                if not isinstance(body, dict):
+                    if observer is not None and obs_handle is not None:
+                        observer.on_attempt_end(
+                            obs_handle,
+                            outcome="malformed_body",
+                            http_status=resp.status_code,
+                            error_code="malformed_body",
+                        )
+                    raise LLMSchemaError(
+                        "LLM HTTP response body must be a JSON object.",
                         error_code="malformed_body",
+                        latency_ms=latency_ms,
                     )
-                raise LLMSchemaError("LLM HTTP response body must be a JSON object.", latency_ms=latency_ms)
 
-            self._circuit_breaker.record_success()
-            parsed_usage = parse_provider_usage(body.get("usage"))
-            prompt_tok, completion_tok, usage_source, _ = parsed_usage.to_contract_usage()
+                self._circuit_breaker.record_success()
+                parsed_usage = parse_provider_usage(body.get("usage"))
+                prompt_tok, completion_tok, usage_source, _ = parsed_usage.to_contract_usage()
 
-            if parsed_usage.valid_input and parsed_usage.reported_input_tokens is not None and raw_uncalibrated_in > 0:
-                self._calibrator.record_observation(
-                    estimated_tokens=raw_uncalibrated_in,
-                    observed_tokens=parsed_usage.reported_input_tokens,
+                # Avoid double-counting when the bound ledger shares the same calibrator instance.
+                ledger_records_calibrator = (
+                    observer is not None
+                    and obs_handle is not None
+                    and eff_ledger is not None
+                    and eff_ledger.calibrator is self._calibrator
                 )
+                if (
+                    not ledger_records_calibrator
+                    and parsed_usage.valid_input
+                    and parsed_usage.reported_input_tokens is not None
+                    and raw_uncalibrated_in > 0
+                ):
+                    self._calibrator.record_observation(
+                        estimated_tokens=raw_uncalibrated_in,
+                        observed_tokens=parsed_usage.reported_input_tokens,
+                    )
 
-            choices = body.get("choices")
-            choice0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
-            message = choice0.get("message") if isinstance(choice0.get("message"), Mapping) else {}
-            raw_content = message.get("content")
-            content = raw_content if isinstance(raw_content, str) else ""
-            finish_reason = str(choice0.get("finish_reason") or "stop")
-            tool_calls = self._parse_tool_calls(message)
+                choices = body.get("choices")
+                choice0 = (
+                    choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
+                )
+                message = choice0.get("message") if isinstance(choice0.get("message"), Mapping) else {}
+                raw_content = message.get("content")
+                content = raw_content if isinstance(raw_content, str) else ""
+                finish_reason = str(choice0.get("finish_reason") or "stop")
+                tool_calls = self._parse_tool_calls(message)
 
-            if observer is not None and obs_handle is not None:
-                settled = observer.on_attempt_end(
-                    obs_handle,
-                    outcome="ok",
-                    http_status=resp.status_code,
-                    raw_usage=body.get("usage"),
-                    raw_timings=body.get("timings"),
+                observed_cost_usd: float | None = None
+                committed_cost_usd = 0.0
+                if observer is not None and obs_handle is not None:
+                    settled = observer.on_attempt_end(
+                        obs_handle,
+                        outcome="ok",
+                        http_status=resp.status_code,
+                        raw_usage=body.get("usage"),
+                        raw_timings=body.get("timings"),
+                        finish_reason=finish_reason,
+                    )
+                    observed_cost_usd = settled.actual_cost_usd
+                    committed_cost_usd = (
+                        settled.actual_cost_usd
+                        if settled.actual_cost_usd is not None
+                        else (settled.upper_bound_cost_usd or 0.0)
+                    )
+                elif tariff is not None:
+                    if tariff.billing_mode == "token_api":
+                        if parsed_usage.is_complete:
+                            observed_cost_usd, _ = active_pricing.price_llm_attempt_usd(
+                                tariff=tariff,
+                                input_tokens=parsed_usage.reported_input_tokens,
+                                output_tokens=parsed_usage.reported_output_tokens,
+                                cached_input_tokens=parsed_usage.reported_cached_input_tokens,
+                                latency_ms=latency_ms,
+                            )
+                            committed_cost_usd = observed_cost_usd or 0.0
+                        elif parsed_usage.is_partial:
+                            ub_in = (
+                                parsed_usage.reported_input_tokens
+                                if parsed_usage.reported_input_tokens is not None
+                                else token_est.estimated_input_tokens
+                            )
+                            ub_out = (
+                                parsed_usage.reported_output_tokens
+                                if parsed_usage.reported_output_tokens is not None
+                                else max_out
+                            )
+                            ub_cached = (
+                                parsed_usage.reported_cached_input_tokens
+                                if parsed_usage.reported_input_tokens is not None
+                                else 0
+                            )
+                            ub_cost, _ = active_pricing.price_llm_attempt_usd(
+                                tariff=tariff,
+                                input_tokens=ub_in,
+                                output_tokens=ub_out,
+                                cached_input_tokens=ub_cached,
+                                latency_ms=latency_ms,
+                            )
+                            committed_cost_usd = max(reserved_usd, ub_cost or 0.0)
+                        else:
+                            # Unknown usage never invents observed spend, while retaining pre-call budget reserve.
+                            committed_cost_usd = reserved_usd
+                    else:
+                        observed_cost_usd, _ = active_pricing.price_llm_attempt_usd(
+                            tariff=tariff,
+                            input_tokens=parsed_usage.reported_input_tokens,
+                            output_tokens=parsed_usage.reported_output_tokens,
+                            cached_input_tokens=parsed_usage.reported_cached_input_tokens,
+                            latency_ms=latency_ms,
+                        )
+                        committed_cost_usd = observed_cost_usd if observed_cost_usd is not None else reserved_usd
+
+                with self._spend_lock:
+                    self._reset_daily_budget_if_new_utc_day_locked()
+                    self._daily_reserved_in_flight_usd = max(
+                        0.0, round(self._daily_reserved_in_flight_usd - reserved_usd, 12)
+                    )
+                    if observed_cost_usd is not None:
+                        self._daily_spend_usd = round(self._daily_spend_usd + observed_cost_usd, 12)
+                    if committed_cost_usd > 0.0:
+                        self._daily_committed_usd = round(self._daily_committed_usd + committed_cost_usd, 12)
+                    reservation_settled = True
+
+                if binding is not None:
+                    binding.calls_used += 1
+                    used_in = prompt_tok if prompt_tok is not None else token_est.estimated_input_tokens
+                    used_out = completion_tok if completion_tok is not None else max_out
+                    binding.tokens_used += used_in + used_out
+
+                return LLMResponse(
+                    content=content,
+                    tool_calls=tool_calls,
+                    provider=self._settings.dm_llm_provider,
+                    model=self._settings.dm_llm_model,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=completion_tok,
+                    usage_source=usage_source,
+                    latency_ms=latency_ms,
                     finish_reason=finish_reason,
+                    correlation_id=correlation_id,
                 )
-                if settled.actual_cost_usd is not None:
-                    with self._spend_lock:
-                        self._daily_spend_usd += settled.actual_cost_usd
 
-            if binding is not None:
-                binding.calls_used += 1
-                used_in = prompt_tok if prompt_tok is not None else token_est.estimated_input_tokens
-                used_out = completion_tok if completion_tok is not None else max_out
-                binding.tokens_used += used_in + used_out
-
-            return LLMResponse(
-                content=content,
-                tool_calls=tool_calls,
-                provider=self._settings.dm_llm_provider,
-                model=self._settings.dm_llm_model,
-                prompt_tokens=prompt_tok,
-                completion_tokens=completion_tok,
-                usage_source=usage_source,
-                latency_ms=latency_ms,
-                finish_reason=finish_reason,
-                correlation_id=correlation_id,
-            )
-
-        assert last_exc is not None
-        raise last_exc
+            assert last_exc is not None
+            raise last_exc
+        finally:
+            if not reservation_settled:
+                with self._spend_lock:
+                    self._daily_reserved_in_flight_usd = max(
+                        0.0, round(self._daily_reserved_in_flight_usd - reserved_usd, 12)
+                    )
 
     def provider_metadata(self) -> dict[str, Any]:
         """Return secret-free provider configuration and circuit-breaker telemetry."""

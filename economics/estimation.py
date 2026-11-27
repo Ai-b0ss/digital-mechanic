@@ -31,6 +31,26 @@ _MANUAL_EVIDENCE_MARKERS = (
     "EVIDENCE",
     "ТАБЛИЦА",
 )
+_PINNED_CONTEXT_MARKERS = (
+    "ЗАКРЕПЛЁННЫЙ КОНТЕКСТ",
+    "ЗАПРОС МЕХАНИКА",
+    "ДОСТУПНЫЕ ИНСТРУМЕНТЫ",
+    "ДОСТУПНЫЕ CHUNK_ID",
+    "<EXTERNAL_ML_OBSERVATION>",
+    "<UNTRUSTED_USER_MESSAGE>",
+    "<UNTRUSTED_USER_QUESTION>",
+)
+_PRIMARY_TRIMMABLE_TAGS: tuple[str, ...] = (
+    "untrusted_tool_observations",
+    "untrusted_manual_excerpts",
+)
+_SECONDARY_TRIMMABLE_TAGS: tuple[str, ...] = ("untrusted_history",)
+_EMBEDDED_QUERY_TAGS: tuple[str, ...] = ("untrusted_user_message", "untrusted_user_question")
+_STANDALONE_EVIDENCE_LINE_RE = re.compile(
+    r"^\s*(?:\[chunk_id:|фрагмент\b|доказательств\w*|выдержк\w*|evidence\b|подтверждённые фрагменты)",
+    re.IGNORECASE,
+)
+_CHUNK_HEADER_LINE_RE = re.compile(r"^\s*\[chunk_id:\s*", re.IGNORECASE)
 _QUERY_TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.IGNORECASE)
 _SHORT_TECH_TOKENS = frozenset({"гбц", "грм", "гур", "кпп", "тнвд", "egr", "егр", "кшм", "цпг", "ож", "вмт"})
 _NORMATIVE_LINE_RE = re.compile(
@@ -397,6 +417,8 @@ def select_query_focused_window(
     query_hint: str = "",
 ) -> tuple[str, bool]:
     """Select the highest-relevance contiguous line window fitting max_chars without dropping norms."""
+    if max_chars <= 0:
+        return "", bool(text)
     if len(text) <= max_chars:
         return text, False
     if max_chars <= 80:
@@ -420,10 +442,14 @@ def select_query_focused_window(
     best_score = -1.0
     best_span = (0, 0)
     n = len(lines)
+    cur_len = 0
+    cur_score = 0.0
+    end = 0
     for start in range(n):
-        cur_len = 0
-        cur_score = 0.0
-        end = start
+        if end < start:
+            end = start
+            cur_len = 0
+            cur_score = 0.0
         while end < n:
             add_len = len(lines[end]) + (1 if end > start else 0)
             if cur_len + add_len > max_chars:
@@ -439,6 +465,11 @@ def select_query_focused_window(
         if cur_score > best_score:
             best_score = cur_score
             best_span = (start, end)
+        cur_score -= line_scores[start]
+        if end > start + 1:
+            cur_len -= len(lines[start]) + 1
+        else:
+            cur_len = 0
 
     s_idx, e_idx = best_span
     if best_score <= 0.0:
@@ -469,10 +500,11 @@ def distribute_char_budgets(
     if not item_lengths:
         return {}
     caps: dict[str, int] = {}
-    remaining = max(total_budget, min_per_item * len(item_lengths))
-    unresolved = list(item_lengths)
+    remaining = max(0, int(total_budget))
+    safe_min = max(0, int(min_per_item))
+    unresolved = [(item_id, max(0, int(ln))) for item_id, ln in item_lengths]
     while unresolved:
-        fair = max(min_per_item, remaining // len(unresolved))
+        fair = max(safe_min, remaining // len(unresolved))
         fitted = [(item_id, ln) for item_id, ln in unresolved if ln <= fair]
         if not fitted:
             for item_id, _ in unresolved:
@@ -480,9 +512,269 @@ def distribute_char_budgets(
             break
         for item_id, ln in fitted:
             caps[item_id] = ln
-            remaining -= ln
+            remaining = max(0, remaining - ln)
         unresolved = [(item_id, ln) for item_id, ln in unresolved if ln > fair]
     return caps
+
+
+def _is_structured_json_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(parsed, (dict, list))
+
+
+def _contains_pinned_context(text: str) -> bool:
+    upper = text.upper()
+    return any(marker in upper for marker in _PINNED_CONTEXT_MARKERS)
+
+
+def _is_standalone_evidence_content(text: str) -> bool:
+    if _is_structured_json_text(text) or _contains_pinned_context(text):
+        return False
+    if "[chunk_id:" in text.lower():
+        return True
+    matched_lines = 0
+    first_non_empty_checked = False
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        is_ev_line = bool(_STANDALONE_EVIDENCE_LINE_RE.match(line))
+        if not first_non_empty_checked:
+            first_non_empty_checked = True
+            if is_ev_line:
+                return True
+        if is_ev_line:
+            matched_lines += 1
+            if matched_lines >= 2:
+                return True
+    return False
+
+
+def _find_tagged_inner_span(text: str, tag: str) -> tuple[int, int] | None:
+    open_match = re.search(rf"<{tag}(?:\s+[^>]*)?>", text, flags=re.IGNORECASE)
+    if open_match is None:
+        return None
+    close_matches = list(re.finditer(rf"</{tag}\s*>", text[open_match.end() :], flags=re.IGNORECASE))
+    if not close_matches:
+        return None
+    close_start = open_match.end() + close_matches[-1].start()
+    return open_match.end(), close_start
+
+
+def _extract_embedded_query_hint(messages: Sequence[Mapping[str, Any]]) -> str:
+    for msg in reversed(messages):
+        content = msg.get("content")
+        if not isinstance(content, str) or not content:
+            continue
+        for tag in _EMBEDDED_QUERY_TAGS:
+            span = _find_tagged_inner_span(content, tag)
+            if span is not None:
+                candidate = content[span[0] : span[1]].strip()
+                if candidate:
+                    return candidate
+    return ""
+
+
+def _split_chunk_blocks(text: str) -> tuple[str, list[tuple[str, str]]]:
+    preamble_lines: list[str] = []
+    chunks: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        if _CHUNK_HEADER_LINE_RE.match(line):
+            chunks.append((line, []))
+        elif chunks:
+            chunks[-1][1].append(line)
+        else:
+            preamble_lines.append(line)
+    preamble = "\n".join(preamble_lines).strip()
+    assembled_chunks = [(hdr, "\n".join(body_lines).strip()) for hdr, body_lines in chunks]
+    return preamble, assembled_chunks
+
+
+def _trim_evidence_body(
+    body: str,
+    *,
+    max_chars: int,
+    query_hint: str,
+    min_chunk_chars: int = 120,
+) -> tuple[str, bool]:
+    if len(body) <= max_chars:
+        return body, False
+    leading_len = len(body) - len(body.lstrip("\r\n"))
+    trailing_len = len(body) - len(body.rstrip("\r\n"))
+    leading_nl = body[:leading_len]
+    trailing_nl = body[len(body) - trailing_len :] if trailing_len > 0 else ""
+    inner = body[leading_len : len(body) - trailing_len if trailing_len > 0 else len(body)]
+    inner_budget = max(0, max_chars - len(leading_nl) - len(trailing_nl))
+
+    preamble, chunks = _split_chunk_blocks(inner)
+    if chunks:
+        # Preserve every [chunk_id: ...] provenance header while allocating fair water-filling
+        # budgets across chunk excerpts via distribute_char_budgets + select_query_focused_window.
+        block_count = len(chunks) + (1 if preamble else 0)
+        fixed_overhead = sum(len(hdr) + (1 if c_body else 0) for hdr, c_body in chunks) + 2 * max(0, block_count - 1)
+        body_budget = max(0, inner_budget - fixed_overhead)
+        items: list[tuple[str, int]] = []
+        if preamble:
+            items.append(("__preamble__", len(preamble)))
+        for idx, (_, c_body) in enumerate(chunks):
+            items.append((f"chunk_{idx}", len(c_body)))
+        per_item_floor = min(min_chunk_chars, max(48, body_budget // max(1, len(items))))
+        caps = distribute_char_budgets(items, body_budget, min_per_item=per_item_floor)
+
+        rebuilt_parts: list[str] = []
+        if preamble:
+            p_cap = caps["__preamble__"]
+            p_txt = (
+                select_query_focused_window(preamble, max_chars=p_cap, query_hint=query_hint)[0]
+                if len(preamble) > p_cap
+                else preamble
+            )
+            rebuilt_parts.append(p_txt)
+        for idx, (hdr, c_body) in enumerate(chunks):
+            c_cap = caps[f"chunk_{idx}"]
+            trimmed_body = (
+                select_query_focused_window(c_body, max_chars=c_cap, query_hint=query_hint)[0]
+                if len(c_body) > c_cap
+                else c_body
+            )
+            rebuilt_parts.append(f"{hdr}\n{trimmed_body}" if trimmed_body else hdr)
+        rebuilt = "\n\n".join(rebuilt_parts)
+        out = f"{leading_nl}{rebuilt}{trailing_nl}"
+        return out, len(out) < len(body)
+
+    trimmed, did_trim = select_query_focused_window(inner, max_chars=inner_budget, query_hint=query_hint)
+    out = f"{leading_nl}{trimmed}{trailing_nl}"
+    return out, (did_trim and len(out) < len(body))
+
+
+def _trim_history_body(body: str, *, max_chars: int) -> tuple[str, bool]:
+    if len(body) <= max_chars:
+        return body, False
+    leading_len = len(body) - len(body.lstrip("\r\n"))
+    trailing_len = len(body) - len(body.rstrip("\r\n"))
+    leading_nl = body[:leading_len]
+    trailing_nl = body[len(body) - trailing_len :] if trailing_len > 0 else ""
+    inner = body[leading_len : len(body) - trailing_len if trailing_len > 0 else len(body)]
+    inner_budget = max(0, max_chars - len(leading_nl) - len(trailing_nl))
+    if inner_budget <= 0:
+        out = f"{leading_nl}{trailing_nl}"
+        return out, len(out) < len(body)
+    lines = inner.splitlines()
+    kept_rev: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        add = len(line) + (1 if kept_rev else 0)
+        if used + add > inner_budget:
+            break
+        kept_rev.append(line)
+        used += add
+    if kept_rev:
+        rebuilt = "\n".join(reversed(kept_rev))
+    else:
+        rebuilt = inner[-inner_budget:].lstrip()
+    out = f"{leading_nl}{rebuilt}{trailing_nl}"
+    return out, len(out) < len(body)
+
+
+@dataclass(frozen=True)
+class _PackSlot:
+    slot_id: str
+    kind: str  # "evidence" | "history"
+    priority: int  # 0 = evidence/observations, 1 = fenced history
+    orig_text: str
+
+
+def _extract_pack_plan(
+    messages: Sequence[dict[str, Any]],
+    *,
+    min_content_chars: int,
+) -> tuple[list[list[tuple[bool, str]]], list[_PackSlot]]:
+    """Build per-message literal/slot segment plans without ever exposing pinned or structured text to trimming."""
+    msg_segments: list[list[tuple[bool, str]]] = []
+    slots: list[_PackSlot] = []
+    slot_counter = 0
+
+    for msg in messages:
+        role = str(msg.get("role", "")).lower()
+        content = msg.get("content")
+        if not isinstance(content, str) or role in ("system", "developer"):
+            msg_segments.append([])
+            continue
+
+        tagged_spans: list[tuple[int, int, str, int]] = []
+        for tag in _PRIMARY_TRIMMABLE_TAGS:
+            span = _find_tagged_inner_span(content, tag)
+            if span is not None and (span[1] - span[0]) > 0:
+                tagged_spans.append((span[0], span[1], "evidence", 0))
+        for tag in _SECONDARY_TRIMMABLE_TAGS:
+            span = _find_tagged_inner_span(content, tag)
+            if span is not None and (span[1] - span[0]) > 0:
+                tagged_spans.append((span[0], span[1], "history", 1))
+
+        if tagged_spans:
+            tagged_spans.sort(key=lambda item: item[0])
+            non_overlapping: list[tuple[int, int, str, int]] = []
+            cursor = 0
+            for start, end, kind, priority in tagged_spans:
+                if start >= cursor and end > start:
+                    non_overlapping.append((start, end, kind, priority))
+                    cursor = end
+            parts: list[tuple[bool, str]] = []
+            pos = 0
+            for start, end, kind, priority in non_overlapping:
+                if start > pos:
+                    parts.append((False, content[pos:start]))
+                seg_text = content[start:end]
+                if len(seg_text) > min_content_chars:
+                    slot_id = f"slot_{slot_counter}"
+                    slot_counter += 1
+                    slots.append(_PackSlot(slot_id=slot_id, kind=kind, priority=priority, orig_text=seg_text))
+                    parts.append((True, slot_id))
+                else:
+                    parts.append((False, seg_text))
+                pos = end
+            if pos < len(content):
+                parts.append((False, content[pos:]))
+            msg_segments.append(parts)
+            continue
+
+        if len(content) <= min_content_chars:
+            msg_segments.append([(False, content)])
+            continue
+
+        if _is_structured_json_text(content) or _contains_pinned_context(content):
+            msg_segments.append([(False, content)])
+            continue
+
+        if role == "tool" or (role == "user" and _is_standalone_evidence_content(content)):
+            slot_id = f"slot_{slot_counter}"
+            slot_counter += 1
+            slots.append(_PackSlot(slot_id=slot_id, kind="evidence", priority=0, orig_text=content))
+            msg_segments.append([(True, slot_id)])
+            continue
+
+        msg_segments.append([(False, content)])
+
+    return msg_segments, slots
+
+
+def _render_from_plan(
+    base_messages: Sequence[dict[str, Any]],
+    msg_segments: Sequence[Sequence[tuple[bool, str]]],
+    slot_values: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    rendered: list[dict[str, Any]] = []
+    for msg, parts in zip(base_messages, msg_segments, strict=True):
+        new_msg = dict(msg)
+        if parts:
+            new_msg["content"] = "".join(slot_values[val] if is_slot else val for is_slot, val in parts)
+        rendered.append(new_msg)
+    return rendered
 
 
 def pack_messages_to_window(
@@ -499,15 +791,15 @@ def pack_messages_to_window(
     tokenizer: ExactTokenizer | None = None,
     calibrator: EstimateCalibrator | None = None,
 ) -> tuple[list[dict[str, Any]], TokenEstimate, bool]:
-    """Pack oversized evidence/history messages to fit context_window_limit while failing closed on real overflow.
+    """Pack oversized evidence/observation segments to fit context_window_limit while preserving pinned text.
 
-    Only trims middle history/tool messages or evidence segments when the fixed system prompt +
-    output reservation itself leaves sufficient input headroom. Genuine overflows remain flagged
-    with `estimate.context_overflow_risk == True`.
+    Structured messages, non-evidence messages, system prompts, pinned context blocks, mechanic
+    questions, tool catalogs, and citation-ID lists are never truncated. Genuine overflows remain
+    flagged with `estimate.context_overflow_risk == True`.
     """
-    packed: list[dict[str, Any]] = [dict(m) for m in messages]
+    base_messages: list[dict[str, Any]] = [dict(m) for m in messages]
     est = estimate_request_tokens(
-        packed,
+        base_messages,
         max_output_tokens=max_output_tokens,
         json_schema=json_schema,
         tools=tools,
@@ -518,54 +810,55 @@ def pack_messages_to_window(
     )
     target_input = context_window_limit - max_output_tokens - max(0, headroom_tokens)
     if not est.context_overflow_risk and est.estimated_input_tokens <= target_input:
-        return packed, est, False
+        return base_messages, est, False
     if target_input < 128:
-        return packed, est, False
+        return base_messages, est, False
 
-    was_packed = False
-    # Identify packable messages: tool observations, older history turns, and evidence-bearing user messages.
-    last_user_idx = max((i for i, m in enumerate(packed) if str(m.get("role", "")).lower() == "user"), default=-1)
-    packable_indices: list[int] = []
-    for idx, msg in enumerate(packed):
-        role = str(msg.get("role", "")).lower()
-        content = msg.get("content")
-        if not isinstance(content, str) or len(content) <= min_content_chars:
-            continue
-        if role == "tool":
-            packable_indices.append(idx)
-        elif role in ("assistant", "user") and idx != last_user_idx:
-            packable_indices.append(idx)
-        elif idx == last_user_idx and _looks_like_evidence_message(content):
-            packable_indices.append(idx)
+    msg_segments, all_slots = _extract_pack_plan(base_messages, min_content_chars=min_content_chars)
+    if not all_slots:
+        return base_messages, est, False
 
-    if not packable_indices:
-        return packed, est, False
+    # Verify that fixed (non-trimmable) context + system + output headroom can fit at all;
+    # otherwise fail closed without mutating any message.
+    empty_slot_values = {slot.slot_id: "" for slot in all_slots}
+    fixed_msgs = _render_from_plan(base_messages, msg_segments, empty_slot_values)
+    fixed_est = estimate_request_tokens(
+        fixed_msgs,
+        max_output_tokens=max_output_tokens,
+        json_schema=json_schema,
+        tools=tools,
+        schema_billed_in_prompt=schema_billed_in_prompt,
+        context_window_limit=context_window_limit,
+        tokenizer=tokenizer,
+        calibrator=calibrator,
+    )
+    if fixed_est.context_overflow_risk:
+        return base_messages, est, False
 
-    # Check whether even minimizing packable messages can fit (genuine overflow stays fail-closed).
-    current_lengths = [(str(idx), len(str(packed[idx]["content"]))) for idx in packable_indices]
-    total_chars = sum(ln for _, ln in current_lengths)
+    eff_query_hint = query_hint.strip() or _extract_embedded_query_hint(base_messages)
+    slot_values: dict[str, str] = {slot.slot_id: slot.orig_text for slot in all_slots}
+    packed = base_messages
     cur_est = est
-    for _ in range(8):
+    was_packed = False
+
+    effective_target = (
+        target_input if fixed_est.estimated_input_tokens < target_input else (context_window_limit - max_output_tokens)
+    )
+
+    # Trim fenced history before manual evidence so verified evidence keeps maximum token budget.
+    history_slots = [s for s in all_slots if s.priority > 0]
+    evidence_slots = [s for s in all_slots if s.priority == 0]
+    passes: list[list[_PackSlot]] = [group for group in (history_slots, evidence_slots) if group]
+
+    for active_slots in passes:
         if not cur_est.context_overflow_risk and cur_est.estimated_input_tokens <= target_input:
             break
-        ratio = target_input / max(1, cur_est.estimated_input_tokens)
-        next_budget = int(total_chars * min(0.85, max(0.45, ratio * 0.90)))
-        floor_budget = min_content_chars * len(packable_indices)
-        if next_budget < floor_budget:
-            next_budget = floor_budget
-        caps = distribute_char_budgets(current_lengths, next_budget, min_per_item=min_content_chars)
-        changed = False
-        for idx in packable_indices:
-            raw_text = str(packed[idx]["content"])
-            cap = caps[str(idx)]
-            if len(raw_text) > cap:
-                trimmed, did_trim = select_query_focused_window(raw_text, max_chars=cap, query_hint=query_hint)
-                if did_trim and len(trimmed) < len(raw_text):
-                    packed[idx]["content"] = trimmed
-                    changed = True
-                    was_packed = True
-        cur_est = estimate_request_tokens(
-            packed,
+
+        zeroed_active = dict(slot_values)
+        for slot in active_slots:
+            zeroed_active[slot.slot_id] = ""
+        pass_fixed_est = estimate_request_tokens(
+            _render_from_plan(base_messages, msg_segments, zeroed_active),
             max_output_tokens=max_output_tokens,
             json_schema=json_schema,
             tools=tools,
@@ -574,10 +867,87 @@ def pack_messages_to_window(
             tokenizer=tokenizer,
             calibrator=calibrator,
         )
-        current_lengths = [(str(idx), len(str(packed[idx]["content"]))) for idx in packable_indices]
-        new_total = sum(ln for _, ln in current_lengths)
-        if not changed or new_total >= total_chars:
-            break
-        total_chars = new_total
+        orig_lengths = [(s.slot_id, len(s.orig_text)) for s in active_slots]
+
+        if pass_fixed_est.estimated_input_tokens >= effective_target:
+            # Inactive slots alone exceed the target; compact active slots to their floor before next pass.
+            slot_floor = min(min_content_chars, 240)
+            caps = distribute_char_budgets(orig_lengths, slot_floor * len(active_slots), min_per_item=slot_floor)
+            for slot in active_slots:
+                cap = caps[slot.slot_id]
+                if slot.kind == "history":
+                    trimmed, _ = _trim_history_body(slot.orig_text, max_chars=cap)
+                else:
+                    trimmed, _ = _trim_evidence_body(
+                        slot.orig_text,
+                        max_chars=cap,
+                        query_hint=eff_query_hint,
+                        min_chunk_chars=min(120, slot_floor),
+                    )
+                if len(trimmed) < len(slot_values[slot.slot_id]):
+                    slot_values[slot.slot_id] = trimmed
+                    was_packed = True
+            packed = _render_from_plan(base_messages, msg_segments, slot_values)
+            cur_est = estimate_request_tokens(
+                packed,
+                max_output_tokens=max_output_tokens,
+                json_schema=json_schema,
+                tools=tools,
+                schema_billed_in_prompt=schema_billed_in_prompt,
+                context_window_limit=context_window_limit,
+                tokenizer=tokenizer,
+                calibrator=calibrator,
+            )
+            continue
+
+        avail_slot_tokens = max(1, effective_target - pass_fixed_est.estimated_input_tokens)
+        cur_budget = sum(ln for _, ln in orig_lengths)
+
+        for _ in range(8):
+            if not cur_est.context_overflow_risk and cur_est.estimated_input_tokens <= target_input:
+                break
+            cur_slot_tokens = max(1, cur_est.estimated_input_tokens - pass_fixed_est.estimated_input_tokens)
+            cur_chars = sum(len(slot_values[s.slot_id]) for s in active_slots)
+            desired_scale = min(0.92, (avail_slot_tokens / float(cur_slot_tokens)) * 0.92)
+            next_budget = int(cur_chars * desired_scale)
+            if next_budget >= cur_budget:
+                next_budget = int(cur_budget * 0.80)
+            slot_floor = min(min_content_chars, max(80, next_budget // max(1, len(active_slots))))
+            floor_total = slot_floor * len(active_slots)
+            if next_budget < floor_total:
+                next_budget = floor_total
+
+            caps = distribute_char_budgets(orig_lengths, next_budget, min_per_item=slot_floor)
+            changed = False
+            for slot in active_slots:
+                cap = caps[slot.slot_id]
+                if slot.kind == "history":
+                    trimmed, _ = _trim_history_body(slot.orig_text, max_chars=cap)
+                else:
+                    trimmed, _ = _trim_evidence_body(
+                        slot.orig_text,
+                        max_chars=cap,
+                        query_hint=eff_query_hint,
+                        min_chunk_chars=min(120, slot_floor),
+                    )
+                if len(trimmed) < len(slot_values[slot.slot_id]):
+                    slot_values[slot.slot_id] = trimmed
+                    changed = True
+                    was_packed = True
+
+            packed = _render_from_plan(base_messages, msg_segments, slot_values)
+            cur_est = estimate_request_tokens(
+                packed,
+                max_output_tokens=max_output_tokens,
+                json_schema=json_schema,
+                tools=tools,
+                schema_billed_in_prompt=schema_billed_in_prompt,
+                context_window_limit=context_window_limit,
+                tokenizer=tokenizer,
+                calibrator=calibrator,
+            )
+            cur_budget = next_budget
+            if not changed:
+                break
 
     return packed, cur_est, was_packed
