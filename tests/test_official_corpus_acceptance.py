@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -20,10 +19,6 @@ from contracts.models import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ACCEPTANCE_SET_PATH = REPO_ROOT / "tests" / "rag_eval" / "mechanic_acceptance_set.json"
-_NUMERIC_NORM_RE = re.compile(
-    r"(?P<val>\d+(?:[.,]\d+)?(?:\s*[–-]\s*\d+(?:[.,]\d+)?)?)\s*(?P<unit>н·м|н\*м|мм|кпа|мпа|кгс/см²|мин)",
-    re.IGNORECASE,
-)
 
 
 def _load_official_store() -> Any:
@@ -159,31 +154,24 @@ def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() 
     retriever = BM25ManualRetriever(store)
     verifier = GroundingVerifier()
 
-    # 1. Exact numeric norm grounding: confirm real value + unit + condition from official corpus,
-    #    and reject mutated value (999) or mutated unit (бар).
-    torque_res = retriever.search(
-        engine_model="ЯМЗ-236М2",
-        query="Момент затяжки болтов крепления головки цилиндров ЯМЗ-236М2",
+    # 1. Exact numeric norm grounding (value + unit + condition) on deterministic G2-YAMZ536-OP p.173:
+    #    - Positive case with exact values, units, and cold-engine condition MUST pass (v_good_norm.passed == True).
+    #    - Mutated value (999 мм), mutated unit (бар), and inverted condition (на горячем двигателе) MUST fail.
+    g2_res = retriever.search(
+        engine_model="ЯМЗ-536",
+        query="Тепловые зазоры впускных и выпускных клапанов двигателя ЯМЗ-536",
         top_k=5,
     )
-    norm_chunk = None
-    norm_match = None
-    for ch in torque_res.chunks:
-        m = _NUMERIC_NORM_RE.search(ch.text)
-        if m is not None:
-            norm_chunk = ch
-            norm_match = m
-            break
-    assert norm_chunk is not None and norm_match is not None
+    norm_chunk = next(
+        (c for c in g2_res.chunks if c.document_id == "G2-YAMZ536-OP" and c.pdf_page == 173),
+        None,
+    )
+    assert norm_chunk is not None, "Expected G2-YAMZ536-OP p.173 in top-5 for ЯМЗ-536 valve clearance query"
 
-    norm_val = norm_match.group("val")
-    norm_unit = norm_match.group("unit")
-    norm_ref = norm_chunk.to_ticket_reference(verbatim_quote=norm_chunk.text[:160])
-
-    # Extract a short real sentence/clause containing the matched numeric norm to test exact value+unit+condition.
-    clause_start = max(0, norm_match.start() - 60)
-    clause_end = min(len(norm_chunk.text), norm_match.end() + 60)
-    grounded_clause = norm_chunk.text[clause_start:clause_end].replace("\n", " ").strip()
+    quote_start = norm_chunk.text.find("Регулировку тепловых зазоров")
+    assert quote_start >= 0, "Expected valve-clearance norm paragraph in G2-YAMZ536-OP p.173"
+    norm_quote = norm_chunk.text[quote_start : quote_start + 340].replace("\n", " ").strip()
+    norm_ref = norm_chunk.to_ticket_reference(verbatim_quote=norm_quote)
 
     good_norm_sections = StructuredDiagnosticSections(
         observations=[],
@@ -191,8 +179,11 @@ def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() 
         manual_checks=[
             GroundedItem(
                 item_kind="check",
-                text=f"Проверить по руководству: {grounded_clause}",
-                required_conditions=[],
+                text=(
+                    "Проверить тепловые зазоры клапанов на холодном двигателе "
+                    "(впускные 0,30–0,40 мм, выпускные 0,40–0,50 мм)."
+                ),
+                required_conditions=["на холодном двигателе"],
                 references=[norm_ref],
             )
         ],
@@ -202,23 +193,25 @@ def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() 
         source_conflicts=[],
     )
     v_good_norm = verifier.verify_answer(
-        "ЯМЗ-236М2",
+        "ЯМЗ-536",
         good_norm_sections,
-        torque_res.chunks,
-        torque_res.conflicts,
+        g2_res.chunks,
+        g2_res.conflicts,
         ml=None,
     )
-    assert "UNCITED_NUMERIC_NORM" not in v_good_norm.error_codes
+    assert v_good_norm.passed, (
+        f"Positive numeric norm+condition check failed: {v_good_norm.error_codes} {v_good_norm.warnings}"
+    )
 
-    # Mutate value -> 999 must be rejected with UNCITED_NUMERIC_NORM.
+    # Mutate value -> 999 мм must be rejected with UNCITED_NUMERIC_NORM.
     bad_val_sections = StructuredDiagnosticSections(
         observations=[],
         engineering_hypotheses=[],
         manual_checks=[
             GroundedItem(
                 item_kind="check",
-                text=f"Проверить момент затяжки 999 {norm_unit}.",
-                required_conditions=[],
+                text="Проверить тепловые зазоры клапанов на холодном двигателе: 999 мм.",
+                required_conditions=["на холодном двигателе"],
                 references=[norm_ref],
             )
         ],
@@ -227,26 +220,19 @@ def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() 
         limitations=[],
         source_conflicts=[],
     )
-    v_bad_val = verifier.verify_answer(
-        "ЯМЗ-236М2",
-        bad_val_sections,
-        torque_res.chunks,
-        torque_res.conflicts,
-        ml=None,
-    )
+    v_bad_val = verifier.verify_answer("ЯМЗ-536", bad_val_sections, g2_res.chunks, g2_res.conflicts, ml=None)
     assert not v_bad_val.passed
     assert "UNCITED_NUMERIC_NORM" in v_bad_val.error_codes
 
     # Mutate unit -> бар (wrong unit for same value) must be rejected with UNCITED_NUMERIC_NORM.
-    wrong_unit = "бар" if norm_unit.lower() != "бар" else "кПа"
     bad_unit_sections = StructuredDiagnosticSections(
         observations=[],
         engineering_hypotheses=[],
         manual_checks=[
             GroundedItem(
                 item_kind="check",
-                text=f"Проверить норму {norm_val} {wrong_unit}.",
-                required_conditions=[],
+                text="Проверить тепловые зазоры клапанов на холодном двигателе: 0,30–0,40 бар.",
+                required_conditions=["на холодном двигателе"],
                 references=[norm_ref],
             )
         ],
@@ -255,15 +241,36 @@ def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() 
         limitations=[],
         source_conflicts=[],
     )
-    v_bad_unit = verifier.verify_answer(
-        "ЯМЗ-236М2",
-        bad_unit_sections,
-        torque_res.chunks,
-        torque_res.conflicts,
-        ml=None,
-    )
+    v_bad_unit = verifier.verify_answer("ЯМЗ-536", bad_unit_sections, g2_res.chunks, g2_res.conflicts, ml=None)
     assert not v_bad_unit.passed
     assert "UNCITED_NUMERIC_NORM" in v_bad_unit.error_codes
+
+    # Mutate condition -> на горячем двигателе instead of на холодном двигателе must fail.
+    bad_cond_sections = StructuredDiagnosticSections(
+        observations=[],
+        engineering_hypotheses=[],
+        manual_checks=[
+            GroundedItem(
+                item_kind="check",
+                text=(
+                    "Проверить тепловые зазоры клапанов на горячем двигателе "
+                    "(впускные 0,30–0,40 мм, выпускные 0,40–0,50 мм)."
+                ),
+                required_conditions=["на холодном двигателе"],
+                references=[norm_ref],
+            )
+        ],
+        manual_repair_actions=[],
+        citations=[norm_ref],
+        limitations=[],
+        source_conflicts=[],
+    )
+    v_bad_cond = verifier.verify_answer("ЯМЗ-536", bad_cond_sections, g2_res.chunks, g2_res.conflicts, ml=None)
+    assert not v_bad_cond.passed
+    assert (
+        "CONDITION_POLARITY_INVERSION" in v_bad_cond.error_codes
+        or "MISSING_REQUIRED_CONDITION" in v_bad_cond.error_codes
+    )
 
     # 2. Ungrounded drive permission must be rejected.
     bad_drive = StructuredDiagnosticSections(
@@ -275,7 +282,7 @@ def test_official_corpus_g5_answer_grounding_and_refusals_when_index_provided() 
         limitations=["Можно спокойно ехать в рейс без ограничений."],
         source_conflicts=[],
     )
-    v_drive = verifier.verify_answer("ЯМЗ-236М2", bad_drive, torque_res.chunks, torque_res.conflicts, ml=None)
+    v_drive = verifier.verify_answer("ЯМЗ-536", bad_drive, g2_res.chunks, g2_res.conflicts, ml=None)
     assert not v_drive.passed
     assert "UNVERIFIED_DRIVE_PERMISSION" in v_drive.error_codes
 
