@@ -26,6 +26,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node.js 24
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "24"
+
       - name: Install runtime and test dependencies
         id: deps
         run: |
@@ -39,18 +44,23 @@ jobs:
         run: python -X utf8 -B -m ruff check .
 
       - name: Run progressive mypy checks
+        id: mypy
         run: |
+          set -o pipefail
           targets="config contracts scripts"
           for dir in backend rag agent economics; do
             if [ -d "$dir" ]; then
               targets="$targets $dir"
             fi
           done
-          python -X utf8 -B -m mypy $targets
+          python -X utf8 -B -m mypy $targets 2>&1 | tee "$RUNNER_TEMP/mypy.log"
 
       - name: Run unit and contract test suite
         if: ${{ (success() || failure()) && steps.deps.outcome == 'success' }}
-        run: python -X utf8 -B -m pytest -p no:cacheprovider -v -rs -m "not external_pdf and not live_llm"
+        run: |
+          # The same pytest browser case runs in browser-e2e with Chromium installed.
+          python -X utf8 -B -m pytest -p no:cacheprovider -v -rs -m "not external_pdf and not live_llm" \
+            --deselect=tests/test_economics_and_release.py::test_t_e2e_01_to_10_playwright_browser_local_loopback
 
       - name: Audit runtime dependencies
         if: ${{ (success() || failure()) && steps.deps.outcome == 'success' }}
@@ -59,14 +69,19 @@ jobs:
       - name: Validate deployment configuration when present
         id: compose
         if: ${{ !cancelled() && hashFiles('deploy/compose.yaml') != '' }}
-        run: |
-          if [ -f deploy/compose.yaml ]; then
-            docker compose -f deploy/compose.yaml config --quiet
-          fi
+        run: docker compose -f deploy/compose.yaml config --quiet
 
       - name: Build runtime from clean checkout
         if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
         run: docker compose -f deploy/compose.yaml build --pull --no-cache digital-mechanic
+
+      - name: Save mypy output
+        if: ${{ !cancelled() && (steps.mypy.outcome == 'success' || steps.mypy.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mypy
+          path: ${{ runner.temp }}/mypy.log
+          retention-days: 7
 
   browser-e2e:
     runs-on: ubuntu-24.04
@@ -90,25 +105,33 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install fixture server dependencies
+      - name: Install Python test dependencies
         id: server
-        run: python -m pip install -r requirements.txt
+        run: python -m pip install -r requirements-dev.in
 
       - name: Install locked Playwright dependencies
         id: playwright
         run: npm ci
-        working-directory: tests/browser
+        working-directory: tests/e2e_browser
 
       - name: Install Chromium and system dependencies
         id: chromium
-        run: npx playwright install --with-deps chromium
-        working-directory: tests/browser
+        run: npx --no-install playwright install --with-deps --only-shell chromium
+        working-directory: tests/e2e_browser
 
       - name: Run real browser against local fixture stack
         id: e2e
-        env:
-          DM_BROWSER_REPORT: ${{ runner.temp }}/browser-e2e.json
-        run: python -m scripts.browser_e2e
+        run: |
+          export DM_PYTHON_BIN="$(command -v python)"
+          mkdir -p "$RUNNER_TEMP/browser-pytest"
+          result=0
+          python -X utf8 -B -m pytest -p no:cacheprovider -v -rs --basetemp "$RUNNER_TEMP/browser-pytest" \
+            tests/test_economics_and_release.py::test_t_e2e_01_to_10_playwright_browser_local_loopback || result=$?
+          report=$(find "$RUNNER_TEMP/browser-pytest" -name playwright_e2e_result.json -type f -print -quit)
+          if [ -n "$report" ]; then
+            cp "$report" "$RUNNER_TEMP/browser-e2e.json"
+          fi
+          exit "$result"
 
       - name: Report browser result or reason it did not run
         if: always()
@@ -133,7 +156,15 @@ jobs:
                 ;;
             esac
             echo
-            echo 'Scope: bundled fixtures only. Official index and mocks, live LLM, history and fleet views, and microphone capture are outside this job.'
+            echo 'Scope: bundled fixtures. The official index, external mocks and live LLM belong to external acceptance.'
+            if [ -s "$RUNNER_TEMP/browser-e2e.json" ]; then
+              echo
+              node - "$RUNNER_TEMP/browser-e2e.json" <<'NODE'
+          const { readFileSync } = require("node:fs");
+          const { results } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          for (const { test_id, status } of results) console.log(`- ${test_id} — ${status}`);
+          NODE
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Save fixture browser report
