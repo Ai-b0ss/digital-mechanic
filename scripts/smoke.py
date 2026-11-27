@@ -22,6 +22,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from agent.policy import has_unnegated_drive_permission  # noqa: E402
 from backend.api import create_app  # noqa: E402
 from config.settings import Settings  # noqa: E402
 from contracts.models import OFFICIAL_MANUAL_CITATIONS, TOIR_WIRE_ALLOWED_KEYS  # noqa: E402
@@ -42,10 +43,20 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _session_requires_ack(sess: Mapping[str, Any]) -> bool:
+    if sess.get("signal_quality") == "warning":
+        return True
+    conf = sess.get("confidence")
+    if isinstance(conf, (int, float)) and float(conf) < 0.65:
+        return True
+    score = sess.get("anomaly_score")
+    return isinstance(score, (int, float)) and float(score) < 0.50
+
+
 def _select_smoke_candidates(
     client: httpx.Client,
-) -> tuple[tuple[str, str], tuple[str, str], tuple[str, str]]:
-    """Select C1 anomaly, C3 recording failure, and G1 conflict (vehicle_id, session_id) targets."""
+) -> tuple[tuple[str, str], tuple[str, str] | None, tuple[str, str], tuple[str, str]]:
+    """Select C1 anomaly, warning/low-confidence ACK, C3 failure, and G1 conflict targets."""
     v_resp = client.get("/api/v1/vehicles")
     _assert(v_resp.status_code == 200, f"GET /api/v1/vehicles failed: {v_resp.status_code}")
     vehicles = v_resp.json().get("vehicles", [])
@@ -62,6 +73,8 @@ def _select_smoke_candidates(
         return sessions_by_vehicle[vid]
 
     c1_pair: tuple[str, str] | None = None
+    warning_pair: tuple[str, str] | None = None
+    warning_fallback: tuple[str, str] | None = None
     c3_pair: tuple[str, str] | None = None
     g1_pair: tuple[str, str] | None = None
 
@@ -76,34 +89,74 @@ def _select_smoke_candidates(
             c3_pair = ("P456AT178", "S-0003")
 
     preferred_faults = ("F08", "F02", "F01", "F09", "F14", "F12", "F13")
+    warning_preferred_faults = ("F02", "F08", "F01", "F09", "F12", "F13", "F14", "F03")
     for card in vehicles:
-        if c1_pair is not None and c3_pair is not None and g1_pair is not None:
-            break
         vid = card["vehicle_id"]
+        engine_group = str(card.get("engine_group") or "")
         sessions = _get_sessions(vid)
-        if g1_pair is None and card.get("engine_group") == "G1" and sessions:
+        if g1_pair is None and engine_group == "G1" and sessions:
             g1_pair = (vid, sessions[-1]["session_id"])
         for sess in reversed(sessions):
+            pair = (vid, sess["session_id"])
             if (
                 c1_pair is None
                 and sess.get("status") == "anomaly"
-                and sess.get("signal_quality") != "bad"
+                and sess.get("signal_quality") == "good"
+                and not _session_requires_ack(sess)
                 and sess.get("anomaly_type") in preferred_faults
+                and not (engine_group == "G1" and sess.get("anomaly_type") == "F01")
             ):
-                c1_pair = (vid, sess["session_id"])
+                c1_pair = pair
+            if (
+                sess.get("status") == "anomaly"
+                and sess.get("signal_quality") != "bad"
+                and _session_requires_ack(sess)
+                and pair != c1_pair
+            ):
+                ft = sess.get("anomaly_type")
+                if (
+                    warning_pair is None
+                    and ft in warning_preferred_faults
+                    and not (engine_group == "G1" and ft == "F01")
+                ):
+                    warning_pair = pair
+                elif warning_fallback is None:
+                    warning_fallback = pair
             if c3_pair is None and (
                 sess.get("status") == "check_failed" or sess.get("signal_quality") == "bad"
             ):
-                c3_pair = (vid, sess["session_id"])
+                c3_pair = pair
+
+    if c1_pair is None:
+        for card in vehicles:
+            vid = card["vehicle_id"]
+            for sess in reversed(_get_sessions(vid)):
+                if (
+                    sess.get("status") == "anomaly"
+                    and sess.get("signal_quality") != "bad"
+                    and sess.get("anomaly_type") in preferred_faults
+                ):
+                    c1_pair = (vid, sess["session_id"])
+                    break
+            if c1_pair is not None:
+                break
+
+    if warning_pair is None:
+        warning_pair = warning_fallback
 
     _assert(c1_pair is not None, "Could not locate a C1 anomaly (vehicle_id, session_id) in catalog")
     _assert(c3_pair is not None, "Could not locate a C3 recording-failure (vehicle_id, session_id) in catalog")
     _assert(g1_pair is not None, "Could not locate a G1 (ЯМЗ-236М2) vehicle/session in catalog")
     assert c1_pair is not None and c3_pair is not None and g1_pair is not None
-    return c1_pair, c3_pair, g1_pair
+    return c1_pair, warning_pair, c3_pair, g1_pair
 
 
-def run_smoke_suite(base_url: str, *, timeout: float = 30.0) -> dict[str, Any]:
+def run_smoke_suite(
+    base_url: str,
+    *,
+    timeout: float = 30.0,
+    include_warning_ack: bool = True,
+) -> dict[str, Any]:
     """Execute full HTTP smoke checks against base_url and return a structured result dict."""
     results: dict[str, Any] = {
         "base_url": base_url,
@@ -150,7 +203,7 @@ def run_smoke_suite(base_url: str, *, timeout: float = 30.0) -> dict[str, Any]:
             "index_version": health_data.get("index_version"),
         }
 
-        c1_pair, c3_pair, g1_pair = _select_smoke_candidates(client)
+        c1_pair, warning_pair, c3_pair, g1_pair = _select_smoke_candidates(client)
 
         # 2. C1 anomaly -> diagnosis -> draft -> cited-page check -> explicit confirm -> duplicate guard.
         chat1_resp = client.post("/api/v1/chats")
@@ -208,7 +261,20 @@ def run_smoke_suite(base_url: str, *, timeout: float = 30.0) -> dict[str, Any]:
         )
         _assert(c2_resp.status_code == 200, f"C2 follow-up failed: {c2_resp.status_code} {c2_resp.text}")
         c2_data = c2_resp.json()
-        _assert(bool(c2_data.get("content")), "C2 follow-up returned empty content")
+        c2_content = str(c2_data.get("content") or "")
+        _assert(
+            c2_data.get("status") == "completed",
+            f"C2 follow-up expected status='completed', got {c2_data.get('status')!r}",
+        )
+        _assert(
+            c2_data.get("state") in {"DRAFT_READY", "NEEDS_ACK"},
+            f"C2 follow-up expected state in DRAFT_READY/NEEDS_ACK, got {c2_data.get('state')!r}",
+        )
+        _assert(bool(c2_content.strip()), "C2 follow-up returned empty content")
+        _assert(
+            not has_unnegated_drive_permission(c2_content),
+            "C2 follow-up must not grant unnegated drive permission",
+        )
         results["checks"]["c2_followup"] = {
             "passed": True,
             "status": c2_data.get("status"),
@@ -330,6 +396,89 @@ def run_smoke_suite(base_url: str, *, timeout: float = 30.0) -> dict[str, Any]:
             "documents": sorted(ev_docs),
         }
 
+        # 6. Warning / low-confidence explicit ACK policy flow (409 WARNING_ACK_REQUIRED -> ack -> 201).
+        if include_warning_ack and warning_pair is not None:
+            chat_w_resp = client.post("/api/v1/chats")
+            _assert(chat_w_resp.status_code == 201, "Warning-ACK chat creation failed")
+            chat_w = chat_w_resp.json()
+            chat_w_id = chat_w["chat_id"]
+            chat_w_headers = {"X-Chat-Token": chat_w["chat_token"], "X-Correlation-ID": "smoke-warn-ack"}
+
+            sel_w = client.post(
+                f"/api/v1/chats/{chat_w_id}/select",
+                json={"vehicle_id": warning_pair[0], "session_id": warning_pair[1]},
+                headers=chat_w_headers,
+            )
+            _assert(sel_w.status_code == 200, f"Warning-ACK select failed: {sel_w.text}")
+            diag_w = client.post(f"/api/v1/chats/{chat_w_id}/diagnose", headers=chat_w_headers)
+            _assert(diag_w.status_code == 200, f"Warning-ACK diagnose failed: {diag_w.status_code} {diag_w.text}")
+            diag_w_data = diag_w.json()
+            _assert(
+                diag_w_data["state"] == "DIAGNOSED_ANOMALY",
+                f"Expected DIAGNOSED_ANOMALY for warning pair {warning_pair}, got {diag_w_data['state']}",
+            )
+
+            draft_w = client.post(f"/api/v1/chats/{chat_w_id}/ticket-drafts", headers=chat_w_headers)
+            _assert(draft_w.status_code == 200, f"Warning-ACK draft failed: {draft_w.status_code} {draft_w.text}")
+            draft_w_data = draft_w.json()
+            _assert(
+                draft_w_data.get("can_submit") is True
+                and draft_w_data.get("requires_ack") is True
+                and draft_w_data.get("state") == "NEEDS_ACK"
+                and draft_w_data.get("draft"),
+                f"Expected submittable NEEDS_ACK draft for {warning_pair}, got {draft_w_data}",
+            )
+            w_draft = draft_w_data["draft"]
+            w_confirm_url = f"/api/v1/chats/{chat_w_id}/ticket-drafts/{w_draft['draft_id']}/confirm"
+
+            unacked_w = client.post(
+                w_confirm_url,
+                json={
+                    "draft_version": w_draft["draft_version"],
+                    "version_hash": w_draft["version_hash"],
+                },
+                headers=chat_w_headers,
+            )
+            _assert(
+                unacked_w.status_code == 409 and unacked_w.json().get("code") == "WARNING_ACK_REQUIRED",
+                f"Expected 409 WARNING_ACK_REQUIRED, got {unacked_w.status_code} {unacked_w.text}",
+            )
+
+            acked_w = client.post(
+                w_confirm_url,
+                json={
+                    "draft_version": w_draft["draft_version"],
+                    "version_hash": w_draft["version_hash"],
+                    "warning_acknowledged": True,
+                },
+                headers=chat_w_headers,
+            )
+            _assert(acked_w.status_code == 201, f"Acked warning confirm failed: {acked_w.status_code} {acked_w.text}")
+            acked_w_data = acked_w.json()
+            _assert(
+                acked_w_data.get("status") == "SUBMITTED" and acked_w_data.get("ticket_id"),
+                f"Expected SUBMITTED + ticket_id for warning pair, got {acked_w_data}",
+            )
+
+            dup_w = client.post(
+                w_confirm_url,
+                json={
+                    "draft_version": w_draft["draft_version"],
+                    "version_hash": w_draft["version_hash"],
+                    "inspection_acknowledged": True,
+                },
+                headers=chat_w_headers,
+            )
+            _assert(
+                dup_w.status_code == 409 and dup_w.json().get("code") == "DUPLICATE_SUBMISSION",
+                f"Expected 409 DUPLICATE_SUBMISSION for warning pair, got {dup_w.status_code} {dup_w.text}",
+            )
+            results["checks"]["warning_ack_policy"] = {
+                "passed": True,
+                "pair": list(warning_pair),
+                "ticket_id": acked_w_data["ticket_id"],
+            }
+
     results["passed"] = True
     return results
 
@@ -340,6 +489,15 @@ def _run_local_loopback_stack() -> Any:
     fixture_vehicles = json.loads(
         (_REPO_ROOT / "fixtures" / "vehicles_fixture.json").read_text(encoding="utf-8")
     )
+    # Include a supported warning/low-confidence anomaly session in the ephemeral smoke catalog
+    # so local loopback smoke exercises the 409 WARNING_ACK_REQUIRED -> acked 201 flow end-to-end.
+    for veh in fixture_vehicles["vehicles"]:
+        if veh["vehicle_id"] == "SYN-005":
+            for sess in veh.get("sessions", []):
+                if sess["session_id"] == "SYN-S-0018":
+                    sess["signal_quality"] = "warning"
+                    sess["confidence"] = 0.56
+
     session_lookup: dict[tuple[str, str], dict[str, Any]] = {}
     for veh in fixture_vehicles["vehicles"]:
         vid = veh["vehicle_id"]
@@ -541,6 +699,11 @@ def _run_local_loopback_stack() -> Any:
 
     api_port = _find_free_port()
     with tempfile.TemporaryDirectory(prefix="dm_smoke_") as tmpdir:
+        ephemeral_vehicles_path = Path(tmpdir) / "smoke_vehicles.json"
+        ephemeral_vehicles_path.write_text(
+            json.dumps(fixture_vehicles, ensure_ascii=False),
+            encoding="utf-8",
+        )
         settings = Settings(
             _env_file=None,
             dm_host="127.0.0.1",
@@ -549,7 +712,7 @@ def _run_local_loopback_stack() -> Any:
             dm_toir_api_url=f"http://127.0.0.1:{toir_server.server_port}",
             dm_llm_base_url=f"http://127.0.0.1:{llm_server.server_port}/v1",
             dm_llm_model="smoke-local-model",
-            dm_vehicles_path=str(_REPO_ROOT / "fixtures" / "vehicles_fixture.json"),
+            dm_vehicles_path=str(ephemeral_vehicles_path),
             dm_fault_types_path=str(_REPO_ROOT / "fixtures" / "fault_types.json"),
             dm_index_dir=str(_REPO_ROOT / "fixtures" / "index"),
             dm_sqlite_path=str(Path(tmpdir) / "smoke.sqlite3"),

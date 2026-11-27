@@ -1619,6 +1619,91 @@ _QUOTE_UNIT_ONLY_STEMS: frozenset[str] = frozenset(
     }
 )
 
+_CONFLICT_SCOPE_STOP_STEMS: frozenset[str] = (
+    _GENERIC_UNIT_STOP_STEMS
+    | _QUOTE_UNIT_ONLY_STEMS
+    | frozenset(
+        {
+            "236",
+            "236м2",
+            "236m2",
+            "536",
+            "5234",
+            "409",
+            "40904",
+            "40905",
+            "yamz",
+            "ymz",
+            "zmz",
+            "эксплуатац",
+            "ремонт",
+            "проверк",
+            "контрол",
+            "контрольн",
+            "провод",
+            "выполня",
+            "выполн",
+            "производ",
+            "осуществля",
+            "осуществл",
+            "осуществ",
+            "горяч",
+            "холодн",
+            "прогрет",
+            "остановк",
+            "остановлен",
+            "неработа",
+            "работа",
+            "минут",
+            "ран",
+            "мен",
+            "поздн",
+            "бол",
+            "услов",
+            "составля",
+            "величин",
+            "значен",
+            "норм",
+            "чем",
+            "ниж",
+            "выш",
+            "рав",
+            "равн",
+            "должн",
+            "необходим",
+            "след",
+            "осмотрет",
+            "осматрива",
+            "секунд",
+            "автомобил",
+            "машин",
+            "инструкц",
+            "техническ",
+        }
+    )
+)
+
+
+def _conflict_topic_stems(
+    text: str,
+    *,
+    engine_model: str,
+    engine_group: EngineGroup,
+) -> set[str]:
+    """Return domain-specific stems for conflict scoping, excluding generic unit, model, and condition stems."""
+    allowed_text, _ = _partition_source_clauses_for_submodel(text, engine_model, engine_group)
+    if not allowed_text.strip():
+        return set()
+    engine_stems = set(tokenize_and_stem(engine_model))
+    return {
+        stem
+        for stem in tokenize_and_stem(allowed_text)
+        if len(stem) >= 3
+        and any(ch.isalpha() for ch in stem)
+        and stem not in _CONFLICT_SCOPE_STOP_STEMS
+        and stem not in engine_stems
+    }
+
 
 def _quote_is_verbatim_and_topical(quote: str, claim_text: str, chunk_text: str) -> tuple[bool, bool]:
     """Check (is_verbatim_substring, is_topically_relevant) for a TicketReference.verbatim_quote."""
@@ -3015,18 +3100,26 @@ class GroundingVerifier(VerifierPort):
         if cited_chunks:
             cited_stems: set[str] = set()
             for ch in cited_chunks:
-                cited_stems.update(tokenize_and_stem(ch.text))
+                cited_stems.update(
+                    _conflict_topic_stems(ch.text, engine_model=canonical, engine_group=group)
+                )
             seen_ids = {ch.chunk_id for ch in cited_chunks}
-            for ch in retrieved_chunks:
-                if ch.chunk_id in seen_ids or ch.engine_group != group:
-                    continue
-                if not (ch.provenance_verified and ch.citation_eligible):
-                    continue
-                if group == "G4" and check_g4_text_applicability(ch.text, canonical):
-                    continue
-                if len(cited_stems & set(tokenize_and_stem(ch.text))) >= 2:
-                    conflict_scope.append(ch)
-                    seen_ids.add(ch.chunk_id)
+            if cited_stems:
+                for ch in retrieved_chunks:
+                    if ch.chunk_id in seen_ids or ch.engine_group != group:
+                        continue
+                    if not (ch.provenance_verified and ch.citation_eligible):
+                        continue
+                    if group == "G4" and check_g4_text_applicability(ch.text, canonical):
+                        continue
+                    cand_stems = _conflict_topic_stems(
+                        ch.text,
+                        engine_model=canonical,
+                        engine_group=group,
+                    )
+                    if len(cited_stems & cand_stems) >= 2:
+                        conflict_scope.append(ch)
+                        seen_ids.add(ch.chunk_id)
 
         conflicts = self.detect_source_conflicts(canonical, conflict_scope)
         if conflicts:
@@ -3231,13 +3324,21 @@ class GroundingVerifier(VerifierPort):
 
         all_conflicts = self._merge_conflicts(canonical, retrieved_chunks, conflicts)
         conflicted_chunk_ids: set[str] = set()
-        conflicted_topic_stems: set[str] = set()
+        conflicted_topic_stem_sets: list[set[str]] = []
         for conflict in all_conflicts:
             conflicted_chunk_ids.add(conflict.source_a.chunk_id)
             conflicted_chunk_ids.add(conflict.source_b.chunk_id)
-            conflicted_topic_stems.update(tokenize_and_stem(conflict.source_a.verbatim_quote))
-            conflicted_topic_stems.update(tokenize_and_stem(conflict.source_b.verbatim_quote))
-        conflicted_topic_stems -= _GENERIC_UNIT_STOP_STEMS
+            topic_stems = _conflict_topic_stems(
+                conflict.source_a.verbatim_quote,
+                engine_model=canonical,
+                engine_group=group,
+            ) | _conflict_topic_stems(
+                conflict.source_b.verbatim_quote,
+                engine_model=canonical,
+                engine_group=group,
+            )
+            if topic_stems:
+                conflicted_topic_stem_sets.append(topic_stems)
 
         unit_stems = _target_unit_stems(ml)
         candidates: list[tuple[int, int, GroundedItem]] = []
@@ -3322,7 +3423,12 @@ class GroundingVerifier(VerifierPort):
 
                 # Skip checks overlapping a conflicted topic from sibling manuals.
                 sent_stems = set(tokenize_and_stem(work_sent))
-                if conflicted_topic_stems and len(sent_stems & conflicted_topic_stems) >= 2:
+                sent_topic_stems = _conflict_topic_stems(
+                    work_sent,
+                    engine_model=canonical,
+                    engine_group=group,
+                )
+                if any(len(sent_topic_stems & c_stems) >= 2 for c_stems in conflicted_topic_stem_sets):
                     continue
 
                 # Require genuine topical relevance to the ML anomaly unit/subsystem.

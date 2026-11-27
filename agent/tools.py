@@ -278,24 +278,35 @@ class PinnedTurnContext(BaseModel):
         return self
 
 
+CHAT_ALLOWED_STATES: frozenset[SessionState] = frozenset(
+    {
+        SessionState.SELECTED,
+        SessionState.NORMAL,
+        SessionState.RECORDING_FAILURE,
+        SessionState.DIAGNOSED_ANOMALY,
+        SessionState.DRAFT_READY,
+        SessionState.NEEDS_ACK,
+        SessionState.INSUFFICIENT_EVIDENCE,
+        SessionState.SUBMITTED,
+        SessionState.SUBMIT_FAILED,
+        SessionState.SUBMIT_UNKNOWN,
+    }
+)
+
+
 def authorized_tools_for_context(
     pinned: PinnedTurnContext,
     *,
     ml_already_fetched: bool = False,
 ) -> tuple[ToolName, ...]:
     """Compute the exact authorized subset of the 5 non-committing tools for the current state."""
-    if pinned.session_state in {
-        SessionState.IDLE,
-        SessionState.CLOSED,
-        SessionState.SUBMITTING,
-        SessionState.FETCHING_DIAGNOSIS,
-    }:
+    if pinned.session_state not in CHAT_ALLOWED_STATES:
         return ()
 
     tools: list[ToolName] = []
-    # get_ml_diagnosis is genuinely reachable from chat in SELECTED (and retryable from CANCELLED/SERVICE_ERROR).
+    # get_ml_diagnosis is reachable from chat only in SELECTED before diagnosis has completed.
     if (
-        pinned.session_state in {SessionState.SELECTED, SessionState.CANCELLED, SessionState.SERVICE_ERROR}
+        pinned.session_state == SessionState.SELECTED
         and pinned.session_id is not None
         and not ml_already_fetched
         and pinned.existing_ml is None
@@ -426,6 +437,15 @@ def timeout_for_tool(
     return max(0.0, min(base, remaining))
 
 
+class _DeadlineCancelEvent(threading.Event):
+    """Cooperative cancellation event distinguishing deadline expiration from caller cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.timed_out: bool = False
+        self.outer_managed: bool = True
+
+
 def execute_tool_with_deadline[T](
     fn: Callable[[threading.Event], T],
     *,
@@ -435,11 +455,13 @@ def execute_tool_with_deadline[T](
 ) -> T:
     """Execute a synchronous tool bounded by timeout_s and cooperative cancel_event propagation."""
     if cancel_event.is_set():
+        if bool(getattr(cancel_event, "timed_out", False)):
+            raise ToolTimeoutError(f"Tool '{tool_name}' exceeded outer deadline before execution.", timeout_s=0.0)
         raise ToolCancelledError(f"Tool '{tool_name}' cancelled before execution.")
     if timeout_s <= 0.0:
         raise ToolTimeoutError(f"Tool '{tool_name}' exceeded remaining turn deadline.", timeout_s=0.0)
 
-    local_cancel = threading.Event()
+    local_cancel = _DeadlineCancelEvent()
     done = threading.Event()
     holder: dict[str, Any] = {}
 
@@ -457,10 +479,18 @@ def execute_tool_with_deadline[T](
     deadline = time.monotonic() + timeout_s
     while not done.is_set():
         if cancel_event.is_set():
+            if bool(getattr(cancel_event, "timed_out", False)):
+                local_cancel.timed_out = True
+                local_cancel.set()
+                raise ToolTimeoutError(
+                    f"Tool '{tool_name}' exceeded outer deadline while in flight.",
+                    timeout_s=timeout_s,
+                )
             local_cancel.set()
             raise ToolCancelledError(f"Tool '{tool_name}' cancelled while in flight.")
         rem = deadline - time.monotonic()
         if rem <= 0.0:
+            local_cancel.timed_out = True
             local_cancel.set()
             raise ToolTimeoutError(
                 f"Tool '{tool_name}' timed out after {timeout_s:.2f}s.",
@@ -469,6 +499,13 @@ def execute_tool_with_deadline[T](
         done.wait(timeout=min(0.015, rem))
 
     if cancel_event.is_set():
+        if bool(getattr(cancel_event, "timed_out", False)):
+            local_cancel.timed_out = True
+            local_cancel.set()
+            raise ToolTimeoutError(
+                f"Tool '{tool_name}' exceeded outer deadline upon completion.",
+                timeout_s=timeout_s,
+            )
         local_cancel.set()
         raise ToolCancelledError(f"Tool '{tool_name}' cancelled upon completion.")
     if "exc" in holder:

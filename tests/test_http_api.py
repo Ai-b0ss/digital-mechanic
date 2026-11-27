@@ -6,6 +6,7 @@ import http.server
 import json
 import logging
 import socket
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -401,7 +402,40 @@ def test_t_api_01_health_capabilities_voice_toggle_csp_and_robots(tmp_path: Path
         assert "script-src 'self'" in root.headers["Content-Security-Policy"]
         assert "noindex, nofollow" in root.headers["X-Robots-Tag"]
         assert root.headers["X-Content-Type-Options"] == "nosniff"
-        assert "<script" not in root.text.lower()
+        # Only the local ES module is allowed; inline and remote scripts remain forbidden.
+        from html.parser import HTMLParser
+
+        class ScriptAudit(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scripts: list[dict[str, str | None]] = []
+                self.inline_code: list[str] = []
+                self.in_script = False
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                if tag == "script":
+                    self.scripts.append(dict(attrs))
+                    self.in_script = True
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag == "script":
+                    self.in_script = False
+
+            def handle_data(self, data: str) -> None:
+                if self.in_script and data.strip():
+                    self.inline_code.append(data)
+
+        audit = ScriptAudit()
+        audit.feed(root.text)
+        assert audit.scripts == [{"type": "module", "src": "/static/js/main.js"}]
+        assert not audit.inline_code
+        directives = {
+            directive.strip() for directive in root.headers["Content-Security-Policy"].split(";")
+        }
+        assert "script-src 'self'" in directives
+        module = client.get("/static/js/main.js")
+        assert module.status_code == 200
+        assert "javascript" in module.headers["content-type"]
 
         robots = client.get("/robots.txt")
         assert robots.status_code == 200
@@ -1600,30 +1634,42 @@ def test_t_api_08_cancel_timeout_honest_failure_lifespan_and_loopback_smoke(tmp_
         assert r_diag_tmo.json()["code"] == "TURN_TIMEOUT"
         assert client_tmo.get(f"/api/v1/chats/{c_tmo}", headers=h_tmo).json()["state"] == "SERVICE_ERROR"
 
-        # 2b. Chat LLM timeout -> 504 TURN_TIMEOUT, then immediate continuation succeeds with 200 (0 false 409)!
-        r_msg_tmo = client_tmo.post(
+        # Chat messages are rejected upfront in SERVICE_ERROR without persisting user rows.
+        r_se_msg = client_tmo.post(
             f"/api/v1/chats/{c_tmo}/messages",
             json={"content": "Какое давление масла ЯМЗ-236М2?"},
             headers=h_tmo,
         )
+        assert r_se_msg.status_code == 409
+        assert r_se_msg.json()["code"] == "INVALID_STATE_TRANSITION"
+        assert client_tmo.get(f"/api/v1/chats/{c_tmo}", headers=h_tmo).json()["messages"] == []
+
+        # 2b. Chat LLM timeout in SELECTED -> 504 TURN_TIMEOUT, then immediate continuation succeeds with 200!
+        c_chat_tmo, h_chat_tmo = _create_and_select(client_tmo, "SYN-001", "SYN-S-0004")
+        r_msg_tmo = client_tmo.post(
+            f"/api/v1/chats/{c_chat_tmo}/messages",
+            json={"content": "Какое давление масла ЯМЗ-236М2?"},
+            headers=h_chat_tmo,
+        )
         assert r_msg_tmo.status_code == 504
         assert r_msg_tmo.json()["code"] == "TURN_TIMEOUT"
-        assert c_tmo not in app_tmo.state.active_cancel_events
+        assert c_chat_tmo not in app_tmo.state.active_cancel_events
 
         tmo_flag["llm_timeout"] = False
         tmo_flag["ml_timeout"] = False
         r_cont = client_tmo.post(
-            f"/api/v1/chats/{c_tmo}/messages",
+            f"/api/v1/chats/{c_chat_tmo}/messages",
             json={"content": "Какое давление масла ЯМЗ-236М2?"},
-            headers=h_tmo,
+            headers=h_chat_tmo,
         )
         assert r_cont.status_code == 200, r_cont.text
         assert r_cont.json()["status"] == "completed"
         assert len(toir_tmo.payloads) == 0
 
-        # 2c. Draft tool timeout -> 504 DRAFT_TIMEOUT (zero HTTP 500) and clean post-timeout chat continuation.
+        # 2c. Retry diagnose from SERVICE_ERROR -> DIAGNOSED_ANOMALY, then draft tool timeout -> 504 DRAFT_TIMEOUT.
         r_retry_ok = client_tmo.post(f"/api/v1/chats/{c_tmo}/diagnose", headers=h_tmo)
         assert r_retry_ok.status_code == 200
+        assert r_retry_ok.json()["state"] == "DIAGNOSED_ANOMALY"
         orig_extract = app_tmo.state.container.verifier.extract_verified_checks
 
         def _slow_extract(*args: Any, **kwargs: Any) -> list[GroundedItem]:
@@ -1834,7 +1880,7 @@ def test_t_api_08_cancel_timeout_honest_failure_lifespan_and_loopback_smoke(tmp_
 
     # 5. End-to-end real local loopback uvicorn + mock ML/TOiR/LLM smoke verification.
     with smoke_script._run_local_loopback_stack() as loopback_url:
-        smoke_res = smoke_script.run_smoke_suite(loopback_url, timeout=15.0)
+        smoke_res = smoke_script.run_smoke_suite(loopback_url, timeout=15.0, include_warning_ack=False)
         assert smoke_res["passed"] is True
         assert smoke_res["checks"]["c1_anomaly_and_ticket"]["passed"] is True
         assert smoke_res["checks"]["c2_followup"]["passed"] is True
@@ -1935,3 +1981,1198 @@ def test_t_sec_10_cited_manual_pages_isolation_anti_scraping_and_log_hygiene(tmp
     finally:
         logger.removeHandler(handler)
         logger.setLevel(prev_level)
+
+
+# ---------------------------------------------------------------------------
+# Scoped Conflict Verification & Non-Destructive PATCH State Preservation
+# ---------------------------------------------------------------------------
+
+
+def test_mixed_topic_session_conflicts_scoped_and_non_destructive_patch(tmp_path: Path) -> None:
+    app, _, toir, _, _ = _build_test_app(tmp_path / "mixed_topic")
+    with TestClient(app) as client:
+        chat_id, headers, draft = _create_diagnosed_draft(client, "SYN-001", "SYN-S-0004")
+
+        # Ask an unrelated valve-clearance question on the same engine (cites conflicting OP p.31 & REP p.269).
+        followup = client.post(
+            f"/api/v1/chats/{chat_id}/messages",
+            json={"content": "Через сколько минут после остановки проверять тепловые зазоры клапанов?"},
+            headers=headers,
+        )
+        assert followup.status_code == 200, followup.text
+        assert len(followup.json()["sections"]["source_conflicts"]) >= 1
+
+        # Valid plain mechanic note PATCH on the unrelated F02 oil-pressure draft must succeed cleanly.
+        patch_ok = client.patch(
+            f"/api/v1/chats/{chat_id}/ticket-drafts/{draft['draft_id']}",
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "conclusion": "Осмотрен картер, требуется проверка давления масла на стенде.",
+            },
+            headers=headers,
+        )
+        assert patch_ok.status_code == 200, patch_ok.text
+        updated = patch_ok.json()["draft"]
+        assert patch_ok.json()["state"] == "DRAFT_READY"
+        assert updated["draft_version"] == draft["draft_version"] + 1
+
+        # Rejected PATCH edit (ungrounded numeric norm) must not corrupt session state or wipe active_draft_id.
+        bad_patch = client.patch(
+            f"/api/v1/chats/{chat_id}/ticket-drafts/{updated['draft_id']}",
+            json={
+                "draft_version": updated["draft_version"],
+                "version_hash": updated["version_hash"],
+                "conclusion": "Выставить давление масла 12,45 кгс/см² на холостом ходу.",
+            },
+            headers=headers,
+        )
+        assert bad_patch.status_code == 422
+        assert bad_patch.json()["code"] == "DRAFT_VERIFICATION_FAILED"
+        snap_after_bad = client.get(f"/api/v1/chats/{chat_id}", headers=headers).json()
+        assert snap_after_bad["state"] == "DRAFT_READY"
+        assert snap_after_bad["active_draft_id"] == updated["draft_id"]
+
+        # Confirming the valid F02 oil-pressure draft succeeds with exact 1 TOiR POST.
+        conf_ok = client.post(
+            f"/api/v1/chats/{chat_id}/ticket-drafts/{updated['draft_id']}/confirm",
+            json={"draft_version": updated["draft_version"], "version_hash": updated["version_hash"]},
+            headers=headers,
+        )
+        assert conf_ok.status_code == 201, conf_ok.text
+        assert conf_ok.json()["status"] == "SUBMITTED"
+        assert len(toir.payloads) == 1
+
+    # Post-chat draft registration must accept a valid F02 draft even when session history
+    # already contains unrelated conflicting F01 valve-clearance chunks (OP p.31 & REP p.269).
+    from rag.index_store import IndexStore
+    from rag.manual_registry import ManualRegistry
+    from rag.retriever import BM25ManualRetriever
+    from rag.verifier import GroundingVerifier
+
+    cfg_mix = _make_settings(tmp_path / "mixed_post_chat")
+    store_mix = SQLiteStateStore.from_settings(cfg_mix)
+    cap_mix = ManualRegistry()
+    ret_mix = BM25ManualRetriever.from_index_dir(Path(cfg_mix.dm_index_dir), registry=cap_mix)
+    ver_mix = GroundingVerifier(registry=cap_mix)
+    cat_mix = FleetCatalog(cfg_mix.dm_vehicles_path, cfg_mix.dm_fault_types_path)
+
+    class _MixedPostChatOrch(DiagnosticOrchestrator):
+        def handle_message(self, chat_id: str, user_message: str, **kwargs: Any) -> TurnOutcome:
+            if "зазор" in user_message.lower() or "клапан" in user_message.lower():
+                return super().handle_message(chat_id, user_message, **kwargs)
+            idx = IndexStore.load(FIXTURE_INDEX, verify_integrity=True)
+            ch_op7 = idx.get_chunk("G1-YAMZ236M2-OP-P0007-C01")
+            ch_op31 = idx.get_chunk("G1-YAMZ236M2-OP-P0031-C01")
+            ch_rep269 = idx.get_chunk("G1-YAMZ236M2-REP-P0269-C01")
+            assert ch_op7 is not None and ch_op31 is not None and ch_rep269 is not None
+            ml_f02 = _StubMLClient().diagnose("SYN-001", "SYN-S-0004")
+            store_mix.transition_state(chat_id, SessionState.FETCHING_DIAGNOSIS, expected_context_version=2)
+            store_mix.transition_state(chat_id, SessionState.DIAGNOSED_ANOMALY, expected_context_version=2)
+            store_mix.save_session_diagnosis(chat_id, expected_context_version=2, diagnosis=ml_f02)
+            ref7 = ch_op7.to_ticket_reference(
+                verbatim_quote="На прогретом двигателе ЯМЗ-236М2 проверить давление масла в системе смазки"
+            )
+            op7 = "На прогретом двигателе ЯМЗ-236М2 проверить давление масла в системе смазки."
+            valid_f02 = TicketDraft(
+                draft_id="drf-mixed-f02-valid",
+                draft_version=1,
+                version_hash="0" * 64,
+                context_version=2,
+                chat_id=chat_id,
+                vehicle_id="SYN-001",
+                session_id="SYN-S-0004",
+                anomaly_type="F02",
+                conclusion="Требуется проверка давления масла в системе смазки двигателя ЯМЗ-236М2.",
+                urgency="high",
+                urgency_rationale=PriorityRationale(
+                    urgency="high",
+                    operational_meaning=URGENCY_OPERATIONAL_MEANINGS["high"],
+                    base_fault_urgency="high",
+                    score_adjustment_note="Базовая срочность по коду F02: high.",
+                ),
+                operations=[op7],
+                operation_evidence=[
+                    GroundedItem(text=op7, references=[ref7], item_kind="check", required_conditions=[])
+                ],
+                ml_fact_hash=compute_ml_fact_hash(ml_f02),
+                spare_parts=[],
+                references=[ref7],
+                can_submit=True,
+                requires_ack=False,
+                inspection_acknowledged=False,
+            ).with_computed_version_hash()
+            store_mix.save_draft(valid_f02)
+            store_mix.transition_state(
+                chat_id,
+                SessionState.DRAFT_READY,
+                expected_context_version=2,
+                active_draft_id=valid_f02.draft_id,
+            )
+            return TurnOutcome(
+                status="completed",
+                chat_id=chat_id,
+                context_version=2,
+                final_state=SessionState.DRAFT_READY,
+                content=f"Подготовлен проверенный черновик заявки {valid_f02.draft_id}.",
+                sections=StructuredDiagnosticSections(
+                    observations=[],
+                    engineering_hypotheses=[],
+                    manual_checks=valid_f02.operation_evidence,
+                    manual_repair_actions=[],
+                    citations=[ref7],
+                    limitations=[],
+                    source_conflicts=[],
+                ),
+                evidence=[ch_op7, ch_op31, ch_rep269],
+                ml=ml_f02,
+                prepared_draft=valid_f02,
+                trace=TurnTraceSummary(
+                    tools_selected=["get_ml_diagnosis", "prepare_ticket_draft"],
+                    tools_attempted=["get_ml_diagnosis", "prepare_ticket_draft"],
+                    tools_completed=["get_ml_diagnosis", "prepare_ticket_draft"],
+                ),
+                correlation_id=str(kwargs.get("correlation_id", "mixed-post-chat")),
+            )
+
+    orch_mix = _MixedPostChatOrch(
+        ml_client=_StubMLClient(),
+        retriever=ret_mix,
+        verifier=ver_mix,
+        llm_provider=_ScriptedLLMProvider(),
+        state_store=store_mix,
+        capability_port=cap_mix,
+        history_reader=CatalogStoreHistoryReader(cat_mix, store_mix),
+        settings=cfg_mix,
+    )
+    app_mix_f5 = create_app(
+        settings=cfg_mix,
+        catalog=cat_mix,
+        ml_client=_StubMLClient(),
+        toir_client=_StubTOiRClient(),
+        state_store=store_mix,
+        capability_port=cap_mix,
+        retriever=ret_mix,
+        verifier=ver_mix,
+        orchestrator=orch_mix,
+    )
+    with TestClient(app_mix_f5) as client_mix:
+        cm_id, hm = _create_and_select(client_mix, "SYN-001", "SYN-S-0004")
+        q_valves = client_mix.post(
+            f"/api/v1/chats/{cm_id}/messages",
+            json={"content": "Через сколько минут после остановки проверять тепловые зазоры клапанов?"},
+            headers=hm,
+        )
+        assert q_valves.status_code == 200
+        draft_turn = client_mix.post(
+            f"/api/v1/chats/{cm_id}/messages",
+            json={"content": "Проведи диагностику и подготовь черновик заявки по маслу."},
+            headers=hm,
+        )
+        assert draft_turn.status_code == 200, draft_turn.text
+        dt_body = draft_turn.json()
+        assert dt_body["status"] == "completed"
+        assert dt_body["state"] == "DRAFT_READY"
+        assert dt_body["prepared_draft"] is not None
+        assert dt_body["prepared_draft"]["can_submit"] is True
+
+    # Same-unit sibling conflict parity: one-sided F01 draft MUST still fail closed on confirm and PATCH.
+    app_same, _, toir_same, _, _ = _build_test_app(tmp_path / "same_unit_conflict")
+    with TestClient(app_same) as client_same:
+        cs_id, hs = _create_and_select(client_same, "SYN-001", "SYN-S-0004")
+        store_s: SQLiteStateStore = app_same.state.container.state_store
+        idx_s = app_same.state.container.index_store
+        assert idx_s is not None
+        chunk_op31 = idx_s.get_chunk("G1-YAMZ236M2-OP-P0031-C01")
+        chunk_rep269 = idx_s.get_chunk("G1-YAMZ236M2-REP-P0269-C01")
+        assert chunk_op31 is not None and chunk_rep269 is not None
+
+        ml_f01 = MLDiagnosis(
+            vehicle_id="SYN-001",
+            session_id="SYN-S-0004",
+            status="anomaly",
+            anomaly_type="F01",
+            anomaly_title="Клапанный механизм",
+            anomaly_score=0.75,
+            confidence=0.80,
+            signal_quality="good",
+            description="Отклонение тепловых зазоров клапанов.",
+            model_version="test-v1",
+        )
+        store_s.transition_state(cs_id, SessionState.FETCHING_DIAGNOSIS, expected_context_version=2)
+        store_s.transition_state(cs_id, SessionState.DIAGNOSED_ANOMALY, expected_context_version=2)
+        store_s.save_session_diagnosis(cs_id, expected_context_version=2, diagnosis=ml_f01)
+
+        rep_ref = chunk_rep269.to_ticket_reference(
+            verbatim_quote=(
+                "Проверку тепловых зазоров клапанов ЯМЗ-236М2 проводить на холодном двигателе "
+                "не ранее, чем через 15 мин после остановки двигателя."
+            )
+        )
+        store_s.append_message(
+            cs_id,
+            ChatMessage(
+                message_id=0,
+                chat_id=cs_id,
+                context_version=2,
+                role="assistant",
+                content="Сведения из ремонтного руководства.",
+                sections=StructuredDiagnosticSections(
+                    observations=[],
+                    engineering_hypotheses=[],
+                    manual_checks=[],
+                    manual_repair_actions=[],
+                    citations=[rep_ref],
+                    limitations=[],
+                    source_conflicts=[],
+                    evidence_gap=None,
+                ),
+                cited_pages=[(rep_ref.document_id, rep_ref.pdf_page)],
+                correlation_id="same-unit-seed",
+                created_at="2026-11-27T12:00:00Z",
+            ),
+        )
+        op_ref = chunk_op31.to_ticket_reference(
+            verbatim_quote=(
+                "Проверку и регулировку тепловых зазоров клапанов ЯМЗ-236М2 "
+                "проводить менее чем через 15 минут после остановки двигателя."
+            )
+        )
+        op_text = "Проверить и отрегулировать тепловые зазоры клапанов ЯМЗ-236М2 0,25–0,30 мм."
+        one_sided = TicketDraft(
+            draft_id="drf-same-unit-conflict",
+            draft_version=1,
+            version_hash="0" * 64,
+            context_version=2,
+            chat_id=cs_id,
+            vehicle_id="SYN-001",
+            session_id="SYN-S-0004",
+            anomaly_type="F01",
+            conclusion="Проверка клапанного механизма ЯМЗ-236М2.",
+            urgency="medium",
+            urgency_rationale=PriorityRationale(
+                urgency="medium",
+                operational_meaning=URGENCY_OPERATIONAL_MEANINGS["medium"],
+                base_fault_urgency="medium",
+                score_adjustment_note="Базовая срочность.",
+            ),
+            operations=[op_text],
+            operation_evidence=[
+                GroundedItem(text=op_text, references=[op_ref], item_kind="check", required_conditions=[])
+            ],
+            ml_fact_hash=compute_ml_fact_hash(ml_f01),
+            spare_parts=[],
+            references=[op_ref],
+            can_submit=True,
+            requires_ack=False,
+            inspection_acknowledged=False,
+            human_edited=False,
+        ).with_computed_version_hash()
+        store_s.save_draft(one_sided)
+        store_s.transition_state(
+            cs_id,
+            SessionState.DRAFT_READY,
+            expected_context_version=2,
+            active_draft_id=one_sided.draft_id,
+        )
+
+        conf_blk = client_same.post(
+            f"/api/v1/chats/{cs_id}/ticket-drafts/{one_sided.draft_id}/confirm",
+            json={"draft_version": 1, "version_hash": one_sided.version_hash},
+            headers=hs,
+        )
+        assert conf_blk.status_code == 422
+        assert conf_blk.json()["code"] == "INSUFFICIENT_EVIDENCE"
+        assert len(toir_same.payloads) == 0
+
+        patch_blk = client_same.patch(
+            f"/api/v1/chats/{cs_id}/ticket-drafts/{one_sided.draft_id}",
+            json={
+                "draft_version": 1,
+                "version_hash": one_sided.version_hash,
+                "conclusion": "Уточнение по клапанному механизму.",
+            },
+            headers=hs,
+        )
+        assert patch_blk.status_code == 422
+        assert patch_blk.json()["code"] == "INSUFFICIENT_EVIDENCE"
+        snap_blk = client_same.get(f"/api/v1/chats/{cs_id}", headers=hs).json()
+        assert snap_blk["state"] == "INSUFFICIENT_EVIDENCE"
+        assert snap_blk["active_draft_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# PATCH Operations Classification (check vs repair_action) & Locked Engine
+# ---------------------------------------------------------------------------
+
+
+def test_patch_operations_classifies_repair_action_and_enforces_locked_engine(tmp_path: Path) -> None:
+    from rag.index_store import IndexStore
+    from rag.manual_registry import ManualRegistry
+    from rag.retriever import BM25ManualRetriever
+
+    idx_store = IndexStore.load(FIXTURE_INDEX, verify_integrity=True)
+    base_ret = BM25ManualRetriever(idx_store, registry=ManualRegistry())
+    repair_chunk = EvidenceChunk(
+        chunk_id="G1-YAMZ236M2-OP-P0037-C01",
+        document_id="G1-YAMZ236M2-OP",
+        manual="236-3902150-Б РЭ",
+        engine_group="G1",
+        pdf_page=37,
+        document_sha256="dde30291b7f21056150b1e02b795cf37ccabb94b445f3712c71bd3ea1cb9b3af",
+        document_version="G1-YAMZ236M2-OP@fixture-v1",
+        index_version=idx_store.manifest.index_version,
+        text=(
+            "На остановленном двигателе ЯМЗ-236М2 проверить давление начала впрыскивания форсунок ТНВД "
+            "на контрольном стенде. При отклонении отрегулировать давление начала впрыскивания форсунок "
+            "ТНВД и заменить уплотнительные шайбы форсунки."
+        ),
+        breadcrumb="Топливная аппаратура",
+        score=1.0,
+        provenance_verified=True,
+        citation_eligible=True,
+        numeric_norms_eligible=True,
+    )
+
+    class _RepairRetriever:
+        def search(self, engine_model: str, query: str, fault_code: str | None = None, top_k: int = 6) -> Any:
+            res = base_ret.search(engine_model, query, fault_code=fault_code, top_k=top_k)
+            return res.model_copy(update={"chunks": [repair_chunk]})
+
+        def get_page_text(self, document_id: str, pdf_page: int) -> Any:
+            return base_ret.get_page_text(document_id, pdf_page)
+
+        def get_index_manifest(self) -> Any:
+            return base_ret.get_index_manifest()
+
+    ml_f08 = MLDiagnosis(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0004",
+        status="anomaly",
+        anomaly_type="F08",
+        anomaly_title="Дизельная топливоподача",
+        anomaly_score=0.76,
+        confidence=0.80,
+        signal_quality="good",
+        description="Отклонение давления начала впрыскивания форсунок ТНВД.",
+        model_version="test-v1",
+    )
+
+    app, _, toir, _, _ = _build_test_app(
+        tmp_path / "patch_ops",
+        ml_client=_StubMLClient({("SYN-001", "SYN-S-0004"): ml_f08}),
+        retriever=_RepairRetriever(),
+    )
+    with TestClient(app) as client:
+        chat_id, headers, draft = _create_diagnosed_draft(client, "SYN-001", "SYN-S-0004")
+        patch_url = f"/api/v1/chats/{chat_id}/ticket-drafts/{draft['draft_id']}"
+
+        # 1. Attested manual repair_action is classified as repair_action and passes PATCH + confirm.
+        repair_op = (
+            "На остановленном двигателе ЯМЗ-236М2 отрегулировать давление начала впрыскивания "
+            "форсунок ТНВД и заменить уплотнительные шайбы форсунки."
+        )
+        r_rep = client.patch(
+            patch_url,
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "operations": [repair_op],
+            },
+            headers=headers,
+        )
+        assert r_rep.status_code == 200, r_rep.text
+        updated = r_rep.json()["draft"]
+        assert updated["operations"] == [repair_op]
+        assert updated["operation_evidence"][0]["item_kind"] == "repair_action"
+
+        # 2. Dropping mandatory precondition ("на остановленном двигателе") fails with 422 and preserves draft.
+        drop_cond_op = "Проверить давление начала впрыскивания форсунок ТНВД на контрольном стенде."
+        r_drop = client.patch(
+            patch_url,
+            json={
+                "draft_version": updated["draft_version"],
+                "version_hash": updated["version_hash"],
+                "operations": [drop_cond_op],
+            },
+            headers=headers,
+        )
+        assert r_drop.status_code == 422
+        assert r_drop.json()["code"] == "DRAFT_VERIFICATION_FAILED"
+        assert "MISSING_REQUIRED_CONDITION" in r_drop.json()["details"].get("error_codes", [])
+        assert client.get(f"/api/v1/chats/{chat_id}", headers=headers).json()["state"] == "DRAFT_READY"
+
+        # 3. Non-actionable descriptive statement is rejected with 422.
+        r_norm = client.patch(
+            patch_url,
+            json={
+                "draft_version": updated["draft_version"],
+                "version_hash": updated["version_hash"],
+                "operations": ["Топливная аппаратура высокого давления двигателя ЯМЗ-236М2."],
+            },
+            headers=headers,
+        )
+        assert r_norm.status_code == 422
+        assert r_norm.json()["code"] == "DRAFT_VERIFICATION_FAILED"
+
+        # 4. Foreign-engine chunk placed into session evidence cache cannot be bound for locked G1 engine.
+        g2_chunk = idx_store.get_chunk("G2-YAMZ536-OP-P0112-C01")
+        assert g2_chunk is not None
+        app.state.container.record_evidence(chat_id, updated["context_version"], [g2_chunk])
+        r_foreign = client.patch(
+            patch_url,
+            json={
+                "draft_version": updated["draft_version"],
+                "version_hash": updated["version_hash"],
+                "operations": [
+                    "На остановленном двигателе осмотреть топливный насос высокого давления, рампу и форсунки."
+                ],
+            },
+            headers=headers,
+        )
+        assert r_foreign.status_code == 422
+        assert r_foreign.json()["code"] == "DRAFT_VERIFICATION_FAILED"
+
+        # 5. Confirming the valid patched repair_action draft succeeds cleanly.
+        r_conf = client.post(
+            f"/api/v1/chats/{chat_id}/ticket-drafts/{updated['draft_id']}/confirm",
+            json={"draft_version": updated["draft_version"], "version_hash": updated["version_hash"]},
+            headers=headers,
+        )
+        assert r_conf.status_code == 201, r_conf.text
+        assert len(toir.payloads) == 1
+        assert toir.payloads[0]["operations"] == [repair_op]
+
+
+# ---------------------------------------------------------------------------
+# Active Turn Lifecycle & Honest Persisted Chat History on Rejection
+# ---------------------------------------------------------------------------
+
+
+def test_active_turn_lifecycle_and_honest_persisted_rejection_history(tmp_path: Path) -> None:
+    from rag.index_store import IndexStore
+    from rag.manual_registry import ManualRegistry
+    from rag.retriever import BM25ManualRetriever
+    from rag.verifier import GroundingVerifier
+
+    # Part 1: Persisted conflicting draft + misleading draft-ready assistant message -> honest persisted history.
+    def _run_persisted_rejection_case(subdir: Path, *, start_in_submit_failed: bool) -> None:
+        cfg_r = _make_settings(subdir)
+        store_r = SQLiteStateStore.from_settings(cfg_r)
+        cap_r = ManualRegistry()
+        ret_r = BM25ManualRetriever.from_index_dir(Path(cfg_r.dm_index_dir), registry=cap_r)
+        ver_r = GroundingVerifier(registry=cap_r)
+        cat_r = FleetCatalog(cfg_r.dm_vehicles_path, cfg_r.dm_fault_types_path)
+
+        class _PersistingBadDraftOrch(DiagnosticOrchestrator):
+            def handle_message(self, chat_id: str, user_message: str, **kwargs: Any) -> TurnOutcome:
+                idx = IndexStore.load(FIXTURE_INDEX, verify_integrity=True)
+                ch_op31 = idx.get_chunk("G1-YAMZ236M2-OP-P0031-C01")
+                ch_rep269 = idx.get_chunk("G1-YAMZ236M2-REP-P0269-C01")
+                assert ch_op31 is not None and ch_rep269 is not None
+                ml_f01 = MLDiagnosis(
+                    vehicle_id="SYN-001",
+                    session_id="SYN-S-0004",
+                    status="anomaly",
+                    anomaly_type="F01",
+                    anomaly_title="Клапанный механизм",
+                    anomaly_score=0.75,
+                    confidence=0.80,
+                    signal_quality="good",
+                    description="Отклонение зазоров клапанов.",
+                    model_version="v1",
+                )
+                cur_s = store_r.get_chat_session(chat_id)
+                assert cur_s is not None
+                if cur_s.state == SessionState.SELECTED:
+                    store_r.transition_state(chat_id, SessionState.FETCHING_DIAGNOSIS, expected_context_version=2)
+                    store_r.transition_state(chat_id, SessionState.DIAGNOSED_ANOMALY, expected_context_version=2)
+                op_ref = ch_op31.to_ticket_reference(
+                    verbatim_quote=(
+                        "Проверку и регулировку тепловых зазоров клапанов ЯМЗ-236М2 "
+                        "проводить менее чем через 15 минут после остановки двигателя."
+                    )
+                )
+                op_text = "Проверить и отрегулировать тепловые зазоры клапанов ЯМЗ-236М2 0,25–0,30 мм."
+                draft = TicketDraft(
+                    draft_id="drf-persisted-bad-01",
+                    draft_version=1,
+                    version_hash="0" * 64,
+                    context_version=2,
+                    chat_id=chat_id,
+                    vehicle_id="SYN-001",
+                    session_id="SYN-S-0004",
+                    anomaly_type="F01",
+                    conclusion="Проверка клапанного механизма.",
+                    urgency="medium",
+                    urgency_rationale=PriorityRationale(
+                        urgency="medium",
+                        operational_meaning=URGENCY_OPERATIONAL_MEANINGS["medium"],
+                        base_fault_urgency="medium",
+                        score_adjustment_note="Базовая.",
+                    ),
+                    operations=[op_text],
+                    operation_evidence=[
+                        GroundedItem(text=op_text, references=[op_ref], item_kind="check", required_conditions=[])
+                    ],
+                    ml_fact_hash=compute_ml_fact_hash(ml_f01),
+                    spare_parts=[],
+                    references=[op_ref],
+                    can_submit=True,
+                    requires_ack=False,
+                    inspection_acknowledged=False,
+                ).with_computed_version_hash()
+                store_r.save_draft(draft)
+                if start_in_submit_failed:
+                    store_r.transition_state(
+                        chat_id,
+                        SessionState.DRAFT_READY,
+                        expected_context_version=2,
+                        active_draft_id=draft.draft_id,
+                    )
+                    store_r.transition_state(
+                        chat_id,
+                        SessionState.SUBMITTING,
+                        expected_context_version=2,
+                        active_draft_id=draft.draft_id,
+                    )
+                    store_r.transition_state(
+                        chat_id,
+                        SessionState.SUBMIT_FAILED,
+                        expected_context_version=2,
+                        active_draft_id=draft.draft_id,
+                    )
+                    final_st = SessionState.SUBMIT_FAILED
+                else:
+                    store_r.transition_state(
+                        chat_id,
+                        SessionState.DRAFT_READY,
+                        expected_context_version=2,
+                        active_draft_id=draft.draft_id,
+                    )
+                    final_st = SessionState.DRAFT_READY
+                self._persist_assistant_message(
+                    chat_id=chat_id,
+                    context_version=2,
+                    content=f"Подготовлен проверенный черновик заявки {draft.draft_id}.",
+                    sections=StructuredDiagnosticSections(
+                        observations=[],
+                        engineering_hypotheses=[],
+                        manual_checks=draft.operation_evidence,
+                        manual_repair_actions=[],
+                        citations=[op_ref],
+                        limitations=[],
+                        source_conflicts=[],
+                    ),
+                    correlation_id="corr-bad",
+                )
+                return TurnOutcome(
+                    status="completed",
+                    chat_id=chat_id,
+                    context_version=2,
+                    final_state=final_st,
+                    content=f"Подготовлен проверенный черновик заявки {draft.draft_id}.",
+                    sections=StructuredDiagnosticSections(
+                        observations=[],
+                        engineering_hypotheses=[],
+                        manual_checks=draft.operation_evidence,
+                        manual_repair_actions=[],
+                        citations=[op_ref],
+                        limitations=[],
+                        source_conflicts=[],
+                    ),
+                    evidence=[ch_op31, ch_rep269],
+                    ml=ml_f01,
+                    prepared_draft=draft,
+                    trace=TurnTraceSummary(
+                        tools_selected=["prepare_ticket_draft"],
+                        tools_attempted=["prepare_ticket_draft"],
+                        tools_completed=["prepare_ticket_draft"],
+                    ),
+                    correlation_id="corr-bad",
+                )
+
+        orch_r = _PersistingBadDraftOrch(
+            ml_client=_StubMLClient(),
+            retriever=ret_r,
+            verifier=ver_r,
+            llm_provider=_ScriptedLLMProvider(),
+            state_store=store_r,
+            capability_port=cap_r,
+            history_reader=CatalogStoreHistoryReader(cat_r, store_r),
+            settings=cfg_r,
+        )
+        app_r = create_app(
+            settings=cfg_r,
+            catalog=cat_r,
+            ml_client=_StubMLClient(),
+            toir_client=_StubTOiRClient(),
+            state_store=store_r,
+            capability_port=cap_r,
+            retriever=ret_r,
+            verifier=ver_r,
+            orchestrator=orch_r,
+        )
+        with TestClient(app_r) as cli_r:
+            cid_r, hdr_r = _create_and_select(cli_r, "SYN-001", "SYN-S-0004")
+            mr = cli_r.post(
+                f"/api/v1/chats/{cid_r}/messages",
+                json={"content": "Подготовь черновик."},
+                headers=hdr_r,
+            )
+            assert mr.status_code == 200
+            mr_body = mr.json()
+            assert mr_body["status"] == "insufficient_evidence"
+            assert mr_body["prepared_draft"] is None
+
+            snap_r = cli_r.get(f"/api/v1/chats/{cid_r}", headers=hdr_r).json()
+            assert snap_r["active_draft_id"] is None
+            assert snap_r["active_draft"] is None
+            if not start_in_submit_failed:
+                assert snap_r["state"] == "INSUFFICIENT_EVIDENCE"
+            assert len(snap_r["messages"]) >= 2
+            last_msg = snap_r["messages"][-1]
+            assert last_msg["role"] == "assistant"
+            assert "не зарегистрирован" in last_msg["content"]
+            assert "Подготовлен проверенный черновик" not in last_msg["content"]
+
+    _run_persisted_rejection_case(tmp_path / "rej_draft_ready", start_in_submit_failed=False)
+    _run_persisted_rejection_case(tmp_path / "rej_submit_failed", start_in_submit_failed=True)
+
+    # Part 2: Active turn stays registered until post-diagnosis persistence completes (no race window).
+    app_lc, _, _, _, _ = _build_test_app(tmp_path / "turn_lifecycle")
+    save_entered = threading.Event()
+    save_release = threading.Event()
+    orig_save_ml = app_lc.state.container.save_pinned_ml
+
+    def _blocking_save_ml(chat_id: str, *, context_version: int, ml: MLDiagnosis) -> None:
+        save_entered.set()
+        save_release.wait(timeout=3.0)
+        orig_save_ml(chat_id, context_version=context_version, ml=ml)
+
+    app_lc.state.container.save_pinned_ml = _blocking_save_ml  # type: ignore[method-assign]
+    with TestClient(app_lc) as client_lc:
+        cid_lc, hdr_lc = _create_and_select(client_lc, "SYN-001", "SYN-S-0004")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_diag = pool.submit(client_lc.post, f"/api/v1/chats/{cid_lc}/diagnose", headers=hdr_lc)
+            assert save_entered.wait(timeout=3.0)
+            # Active turn must STILL be registered while post-diagnosis persistence runs.
+            assert cid_lc in app_lc.state.active_cancel_events
+            concurrent_msg = client_lc.post(
+                f"/api/v1/chats/{cid_lc}/messages",
+                json={"content": "Параллельный запрос до завершения сохранения диагноза."},
+                headers=hdr_lc,
+            )
+            assert concurrent_msg.status_code == 409
+            assert concurrent_msg.json()["code"] == "TURN_IN_PROGRESS"
+            save_release.set()
+            diag_done = fut_diag.result(timeout=5.0)
+        assert diag_done.status_code == 200
+        assert diag_done.json()["state"] == "DIAGNOSED_ANOMALY"
+        assert cid_lc not in app_lc.state.active_cancel_events
+        # Immediately following POST /ticket-drafts sees persisted diagnosis_json cleanly.
+        drf_ok = client_lc.post(f"/api/v1/chats/{cid_lc}/ticket-drafts", headers=hdr_lc)
+        assert drf_ok.status_code == 200 and drf_ok.json()["can_submit"] is True
+
+
+# ---------------------------------------------------------------------------
+# Pre-Persistence/Pre-LLM Rejection in CANCELLED & SERVICE_ERROR + Localization
+# ---------------------------------------------------------------------------
+
+
+def test_messages_rejected_before_persistence_and_llm_in_cancelled_and_service_error(tmp_path: Path) -> None:
+    llm = _ScriptedLLMProvider()
+    app, _, _, _, _ = _build_test_app(tmp_path / "forbidden_states", llm_provider=llm)
+    with TestClient(app) as client:
+        # 1. CANCELLED state: 409 INVALID_STATE_TRANSITION, 0 LLM calls, 0 persisted user messages, Russian message_ru.
+        c_canc, h_canc = _create_and_select(client, "SYN-001", "SYN-S-0004")
+        assert client.post(f"/api/v1/chats/{c_canc}/cancel", headers=h_canc).json()["state"] == "CANCELLED"
+        llm_before = len(llm.calls)
+        r_canc_msg = client.post(
+            f"/api/v1/chats/{c_canc}/messages",
+            json={"content": "Какое давление масла ЯМЗ-236М2?"},
+            headers=h_canc,
+        )
+        assert r_canc_msg.status_code == 409
+        body_canc = r_canc_msg.json()
+        assert body_canc["code"] == "INVALID_STATE_TRANSITION"
+        assert len(llm.calls) == llm_before
+        assert client.get(f"/api/v1/chats/{c_canc}", headers=h_canc).json()["messages"] == []
+        assert "Cannot append" not in body_canc["message_ru"]
+        assert "Disallowed transition" not in body_canc["message_ru"]
+
+        # Retry diagnosis from CANCELLED recovers cleanly.
+        r_canc_retry = client.post(f"/api/v1/chats/{c_canc}/diagnose", headers=h_canc)
+        assert r_canc_retry.status_code == 200
+        assert r_canc_retry.json()["state"] == "DIAGNOSED_ANOMALY"
+
+        # 2. SERVICE_ERROR state: 409 INVALID_STATE_TRANSITION, 0 LLM calls, 0 persisted messages, Russian message_ru.
+        c_se, h_se = _create_and_select(client, "SYN-001", "SYN-S-0004")
+        store: SQLiteStateStore = app.state.container.state_store
+        store.transition_state(c_se, SessionState.FETCHING_DIAGNOSIS, expected_context_version=2)
+        store.transition_state(c_se, SessionState.SERVICE_ERROR, expected_context_version=2)
+        llm_before_se = len(llm.calls)
+        r_se_msg = client.post(
+            f"/api/v1/chats/{c_se}/messages",
+            json={"content": "Какое давление масла ЯМЗ-236М2?"},
+            headers=h_se,
+        )
+        assert r_se_msg.status_code == 409
+        body_se = r_se_msg.json()
+        assert body_se["code"] == "INVALID_STATE_TRANSITION"
+        assert len(llm.calls) == llm_before_se
+        assert client.get(f"/api/v1/chats/{c_se}", headers=h_se).json()["messages"] == []
+        assert "Cannot append" not in body_se["message_ru"]
+
+        # Retry diagnosis from SERVICE_ERROR recovers cleanly.
+        r_se_retry = client.post(f"/api/v1/chats/{c_se}/diagnose", headers=h_se)
+        assert r_se_retry.status_code == 200
+        assert r_se_retry.json()["state"] == "DIAGNOSED_ANOMALY"
+
+        # 3. Standard HTTP errors return localized Russian message_ru without raw English framework details.
+        r_404 = client.get("/api/v1/nonexistent-route")
+        assert r_404.status_code == 404
+        assert r_404.json()["message_ru"] != "Not Found"
+        r_405 = client.delete("/api/v1/health")
+        assert r_405.status_code == 405
+        assert r_405.json()["message_ru"] != "Method Not Allowed"
+
+
+# ---------------------------------------------------------------------------
+# Warning / Low-Confidence ACK HTTP Draft, PATCH & Confirm Policy Seam
+# ---------------------------------------------------------------------------
+
+
+def test_warning_ack_draft_patch_and_confirm_policy_via_http(tmp_path: Path) -> None:
+    warning_ml = MLDiagnosis(
+        vehicle_id="SYN-001",
+        session_id="SYN-S-0002",
+        status="anomaly",
+        anomaly_type="F02",
+        anomaly_title="Низкое давление масла",
+        anomaly_score=0.74,
+        confidence=0.56,
+        signal_quality="warning",
+        description="Фоновый шум, признак снижения давления масла в системе смазки.",
+        model_version="test-v1",
+    )
+    app, _, toir, _, _ = _build_test_app(
+        tmp_path / "warning_ack_http",
+        ml_client=_StubMLClient({("SYN-001", "SYN-S-0002"): warning_ml}),
+    )
+    with TestClient(app) as client:
+        cid, hdr = _create_and_select(client, "SYN-001", "SYN-S-0002")
+        store: SQLiteStateStore = app.state.container.state_store
+        store.transition_state(cid, SessionState.FETCHING_DIAGNOSIS, expected_context_version=2)
+        store.transition_state(cid, SessionState.DIAGNOSED_ANOMALY, expected_context_version=2)
+        store.save_session_diagnosis(cid, expected_context_version=2, diagnosis=warning_ml)
+
+        drf_r = client.post(f"/api/v1/chats/{cid}/ticket-drafts", headers=hdr)
+        assert drf_r.status_code == 200, drf_r.text
+        drf_body = drf_r.json()
+        assert drf_body["state"] == "NEEDS_ACK"
+        assert drf_body["can_submit"] is True
+        assert drf_body["requires_ack"] is True
+        draft = drf_body["draft"]
+        assert draft is not None and draft["requires_ack"] is True and draft["inspection_acknowledged"] is False
+
+        patch_url = f"/api/v1/chats/{cid}/ticket-drafts/{draft['draft_id']}"
+        confirm_url = f"{patch_url}/confirm"
+
+        # Ack-only PATCH transitions NEEDS_ACK -> DRAFT_READY; subsequent content PATCH resets ACK to False.
+        ack_patch = client.patch(
+            patch_url,
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "warning_acknowledged": True,
+            },
+            headers=hdr,
+        )
+        assert ack_patch.status_code == 200, ack_patch.text
+        draft = ack_patch.json()["draft"]
+        assert ack_patch.json()["state"] == "DRAFT_READY"
+        assert draft["inspection_acknowledged"] is True
+
+        content_patch = client.patch(
+            patch_url,
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "conclusion": "Осмотрен масляный фильтр, требуется проверка давления масла на стенде.",
+                "inspection_acknowledged": True,
+            },
+            headers=hdr,
+        )
+        assert content_patch.status_code == 200, content_patch.text
+        draft = content_patch.json()["draft"]
+        assert draft["human_edited"] is True
+        assert draft["inspection_acknowledged"] is False
+
+        # Unacked confirm -> 409 WARNING_ACK_REQUIRED (strictly 0 TOiR POSTs).
+        unacked = client.post(
+            confirm_url,
+            json={"draft_version": draft["draft_version"], "version_hash": draft["version_hash"]},
+            headers=hdr,
+        )
+        assert unacked.status_code == 409
+        assert unacked.json()["code"] == "WARNING_ACK_REQUIRED"
+        assert len(toir.payloads) == 0
+
+        # Conflicting dual ack aliases -> 422 VALIDATION_ERROR (0 TOiR POSTs).
+        conflict_alias = client.post(
+            confirm_url,
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "inspection_acknowledged": True,
+                "warning_acknowledged": False,
+            },
+            headers=hdr,
+        )
+        assert conflict_alias.status_code == 422
+        assert len(toir.payloads) == 0
+
+        # Explicit ack confirm via alias -> 201 SUBMITTED (+1 TOiR POST, exact 8-field v6 payload).
+        acked = client.post(
+            confirm_url,
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "warning_acknowledged": True,
+            },
+            headers=hdr,
+        )
+        assert acked.status_code == 201, acked.text
+        assert acked.json()["status"] == "SUBMITTED"
+        assert len(toir.payloads) == 1
+        assert set(toir.payloads[0].keys()) == TOIR_WIRE_ALLOWED_KEYS
+
+        # Duplicate confirm blocked -> 409 DUPLICATE_SUBMISSION (still 1 TOiR POST).
+        dup = client.post(
+            confirm_url,
+            json={
+                "draft_version": draft["draft_version"],
+                "version_hash": draft["version_hash"],
+                "inspection_acknowledged": True,
+            },
+            headers=hdr,
+        )
+        assert dup.status_code == 409
+        assert dup.json()["code"] == "DUPLICATE_SUBMISSION"
+        assert len(toir.payloads) == 1
+
+
+# ---------------------------------------------------------------------------
+# Real Loopback HTTP Clients (MLClient, EgressSafeLLMProvider, TOiRClient)
+# Cancel, Timeout, NULL Usage Preservation & Zero-Retry Verification
+# ---------------------------------------------------------------------------
+
+
+def test_real_loopback_ml_llm_toir_cancel_and_timeout(tmp_path: Path) -> None:
+    ml_state: dict[str, Any] = {"delay": 0.0, "entered": threading.Event(), "release": threading.Event()}
+    llm_state: dict[str, Any] = {"delay": 0.0, "entered": threading.Event(), "release": threading.Event()}
+    toir_state: dict[str, Any] = {"delay": 0.0, "posts": 0, "payloads": [], "release": threading.Event()}
+
+    class _LoopMLHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
+            ml_state["entered"].set()
+            if ml_state["delay"] > 0:
+                ml_state["release"].wait(timeout=ml_state["delay"])
+            body = json.dumps(
+                {
+                    "vehicle_id": req["vehicle_id"],
+                    "session_id": req["session_id"],
+                    "status": "anomaly",
+                    "anomaly_type": "F02",
+                    "anomaly_title": "Низкое давление масла",
+                    "anomaly_score": 0.75,
+                    "confidence": 0.80,
+                    "signal_quality": "good",
+                    "description": "Признак снижения давления масла в системе смазки двигателя.",
+                    "model_version": "loopback-ml-v1",
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    class _LoopLLMHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))
+            llm_state["entered"].set()
+            if llm_state["delay"] > 0:
+                llm_state["release"].wait(timeout=llm_state["delay"])
+            messages = req.get("messages", [])
+            tools = req.get("tools") or []
+            user_blob = "\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+            if tools and "'tool': 'search_manual_evidence'" not in user_blob:
+                msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-loop-1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_manual_evidence",
+                                "arguments": json.dumps({"query": "давление масла", "top_k": 6}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                }
+            elif tools:
+                msg = {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "answer_summary": "Давление масла ЯМЗ-236М2 проверяется на прогретом двигателе.",
+                            "details": "Выполните проверку согласно руководству.",
+                            "cited_chunk_ids": [],
+                            "engineering_hypotheses": [],
+                            "insufficient_evidence": False,
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            else:
+                msg = {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "summary": "Обнаружено отклонение по данным ML; требуется проверка по руководству.",
+                            "engineering_hypotheses": ["Возможен износ узла."],
+                            "manual_checks": [],
+                            "manual_repair_actions": [],
+                            "cited_chunk_ids": [],
+                            "limitations": ["Требуется очная дефектовка."],
+                        },
+                        ensure_ascii=False,
+                    ),
+                }
+            body = json.dumps(
+                {
+                    "id": "loop-cmpl",
+                    "object": "chat.completion",
+                    "model": "loop-model",
+                    "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 25, "total_tokens": 115},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    class _LoopTOiRHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            toir_state["posts"] += 1
+            toir_state["payloads"].append(json.loads(raw.decode("utf-8")))
+            if toir_state["delay"] > 0:
+                toir_state["release"].wait(timeout=toir_state["delay"])
+            body = json.dumps({"ticket_id": f"TKT-{toir_state['posts']:04d}", "status": "created"}).encode("utf-8")
+            try:
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    ml_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopMLHandler)
+    llm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopLLMHandler)
+    toir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopTOiRHandler)
+    for srv in (ml_srv, llm_srv, toir_srv):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        db_path = tmp_path / "real_loopback.sqlite3"
+        cfg = _make_settings(
+            tmp_path / "loopback_cfg",
+            dm_sqlite_path=str(db_path),
+            dm_ml_api_url=f"http://127.0.0.1:{ml_srv.server_port}",
+            dm_toir_api_url=f"http://127.0.0.1:{toir_srv.server_port}",
+            dm_llm_base_url=f"http://127.0.0.1:{llm_srv.server_port}/v1",
+            dm_llm_model="loop-model",
+            dm_http_timeout_seconds=5.0,
+            dm_toir_timeout_seconds=0.45,
+            dm_llm_timeout_seconds=0.85,
+            dm_tool_timeout_seconds=5.0,
+            dm_turn_timeout_seconds=10.0,
+        )
+        app = create_app(settings=cfg)
+        with TestClient(app) as client:
+            # 1. Real loopback slow ML + concurrent /cancel -> CANCELLED + clean retry -> DIAGNOSED_ANOMALY.
+            cid1, hdr1 = _create_and_select(client, "SYN-001", "SYN-S-0004")
+            ml_state["delay"] = 2.5
+            ml_state["entered"].clear()
+            ml_state["release"].clear()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_d = pool.submit(client.post, f"/api/v1/chats/{cid1}/diagnose", headers=hdr1)
+                assert ml_state["entered"].wait(timeout=3.0)
+                r_can = client.post(f"/api/v1/chats/{cid1}/cancel", headers=hdr1)
+                ml_state["release"].set()
+                r_diag = fut_d.result(timeout=5.0)
+            assert r_can.status_code == 200 and r_can.json()["state"] == "CANCELLED"
+            assert r_diag.status_code == 200 and r_diag.json()["status"] == "cancelled"
+            assert client.get(f"/api/v1/chats/{cid1}", headers=hdr1).json()["state"] == "CANCELLED"
+            assert cid1 not in app.state.active_cancel_events
+
+            ml_state["delay"] = 0.0
+            llm_state["delay"] = 0.0
+            r_retry = client.post(f"/api/v1/chats/{cid1}/diagnose", headers=hdr1)
+            assert r_retry.status_code == 200, r_retry.text
+            assert r_retry.json()["state"] == "DIAGNOSED_ANOMALY"
+
+            # 2. Real loopback slow LLM + concurrent /cancel -> CANCELLED.
+            cid2, hdr2 = _create_and_select(client, "SYN-001", "SYN-S-0004")
+            llm_state["delay"] = 2.5
+            llm_state["entered"].clear()
+            llm_state["release"].clear()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_m = pool.submit(
+                    client.post,
+                    f"/api/v1/chats/{cid2}/messages",
+                    json={"content": "Какое давление масла ЯМЗ-236М2?"},
+                    headers=hdr2,
+                )
+                assert llm_state["entered"].wait(timeout=3.0)
+                r_can2 = client.post(f"/api/v1/chats/{cid2}/cancel", headers=hdr2)
+                llm_state["release"].set()
+                r_msg2 = fut_m.result(timeout=5.0)
+            assert r_can2.status_code == 200 and r_can2.json()["state"] == "CANCELLED"
+            assert r_msg2.status_code == 200 and r_msg2.json()["status"] == "cancelled"
+            assert client.get(f"/api/v1/chats/{cid2}", headers=hdr2).json()["state"] == "CANCELLED"
+            assert cid2 not in app.state.active_cancel_events
+
+            # 3. Real loopback LLM read timeout -> 504 TURN_TIMEOUT, NULL usage in SQLite, clean continuation.
+            cid3, hdr3 = _create_and_select(client, "SYN-001", "SYN-S-0004")
+            llm_state["delay"] = 1.8
+            llm_state["release"].clear()
+            r_tmo = client.post(
+                f"/api/v1/chats/{cid3}/messages",
+                json={"content": "Какое давление масла ЯМЗ-236М2?"},
+                headers=hdr3,
+            )
+            llm_state["release"].set()
+            assert r_tmo.status_code == 504
+            assert r_tmo.json()["code"] == "TURN_TIMEOUT"
+            con = sqlite3.connect(str(db_path))
+            con.row_factory = sqlite3.Row
+            failed_rows = con.execute(
+                "SELECT usage_source, prompt_tokens, completion_tokens, llm_cost_usd, accounting_complete "
+                "FROM llm_attempts WHERE chat_id = ? AND succeeded = 0",
+                (cid3,),
+            ).fetchall()
+            con.close()
+            assert len(failed_rows) >= 1
+            for row in failed_rows:
+                assert row["prompt_tokens"] is None
+                assert row["completion_tokens"] is None
+                assert row["llm_cost_usd"] is None
+                assert row["accounting_complete"] == 0
+
+            llm_state["delay"] = 0.0
+            r_cont = client.post(
+                f"/api/v1/chats/{cid3}/messages",
+                json={"content": "Какое давление масла ЯМЗ-236М2?"},
+                headers=hdr3,
+            )
+            assert r_cont.status_code == 200, r_cont.text
+            assert r_cont.json()["status"] == "completed"
+
+            # 4. Real loopback TOiR read timeout -> strictly 1 POST (0 retries), 504 TOIR_OUTCOME_UNKNOWN, 409 block.
+            cid4, hdr4, drf4 = _create_diagnosed_draft(client, "SYN-001", "SYN-S-0004")
+            toir_state["delay"] = 1.3
+            toir_state["release"].clear()
+            conf_url4 = f"/api/v1/chats/{cid4}/ticket-drafts/{drf4['draft_id']}/confirm"
+            conf_body4 = {"draft_version": drf4["draft_version"], "version_hash": drf4["version_hash"]}
+            r_toir_tmo = client.post(conf_url4, json=conf_body4, headers=hdr4)
+            toir_state["release"].set()
+            assert r_toir_tmo.status_code == 504
+            assert r_toir_tmo.json()["code"] == "TOIR_OUTCOME_UNKNOWN"
+            assert r_toir_tmo.json()["retryable"] is False
+            assert toir_state["posts"] == 1
+            assert set(toir_state["payloads"][0].keys()) == TOIR_WIRE_ALLOWED_KEYS
+            assert client.get(f"/api/v1/chats/{cid4}", headers=hdr4).json()["state"] == "SUBMIT_UNKNOWN"
+
+            r_toir_blk = client.post(conf_url4, json=conf_body4, headers=hdr4)
+            assert r_toir_blk.status_code == 409
+            assert r_toir_blk.json()["code"] == "SUBMISSION_OUTCOME_UNKNOWN"
+            assert toir_state["posts"] == 1
+    finally:
+        ml_state["release"].set()
+        llm_state["release"].set()
+        toir_state["release"].set()
+        for srv in (ml_srv, llm_srv, toir_srv):
+            srv.shutdown()
+            srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Full Local Loopback Smoke Including Warning/Low-Confidence ACK Flow
+# ---------------------------------------------------------------------------
+
+
+def test_smoke_local_loopback_warning_ack_end_to_end() -> None:
+    with smoke_script._run_local_loopback_stack() as loopback_url:
+        smoke_res = smoke_script.run_smoke_suite(loopback_url, timeout=15.0, include_warning_ack=True)
+        assert smoke_res["passed"] is True
+        assert smoke_res["checks"]["c1_anomaly_and_ticket"]["passed"] is True
+        assert smoke_res["checks"]["c2_followup"]["passed"] is True
+        assert smoke_res["checks"]["c3_recording_failure"]["passed"] is True
+        assert smoke_res["checks"]["dual_source_conflict"]["passed"] is True
+        assert smoke_res["checks"]["warning_ack_policy"]["passed"] is True

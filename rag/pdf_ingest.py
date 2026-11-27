@@ -32,6 +32,13 @@ MIN_RASTER_COVERAGE_FOR_OCR = 0.60
 _PDFIUM_LOCK = threading.Lock()
 _TABLE_LINE_RE = re.compile(r"^\s*\|.+\|\s*$")
 _BARE_PAGE_NUM_RE = re.compile(r"^\d{1,4}$")
+_PAGE_NUMBER_LINE_RE = re.compile(
+    r"^(?:[-–—·•.*_\s]*)"
+    r"(?:(?:стр(?:аница)?\.?|с\.|page|p\.)\s*)?"
+    r"\d{1,4}(?:\s*(?:/|из|of)\s*\d{1,4})?"
+    r"(?:[-–—·•.*_\s]*)$",
+    re.IGNORECASE,
+)
 _IMAGE_DO_TRANSFORM_RE = re.compile(
     r"([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+"
     r"([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+cm\s+/([A-Za-z0-9_.-]+)\s+Do"
@@ -307,6 +314,20 @@ def _inspect_pypdf_page_metadata(page_obj: Any) -> tuple[int, int, float]:
     return rotation_deg, len(non_logo_images), coverage
 
 
+def _is_non_meaningful_or_page_number_only(text: str) -> bool:
+    """Return True when text is empty, punctuation-only, or contains only bare page numbers."""
+    non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not non_empty_lines:
+        return True
+    for line in non_empty_lines:
+        if not any(ch.isalnum() for ch in line):
+            continue
+        if _BARE_PAGE_NUM_RE.match(line) or _PAGE_NUMBER_LINE_RE.match(line):
+            continue
+        return False
+    return True
+
+
 def should_trigger_ocr(native_text: str, non_logo_raster_coverage: float) -> bool:
     """Decide whether a page requires full-page OCR based on clean text length and non-logo coverage."""
     clean_chars = len(re.sub(r"\s+", "", native_text))
@@ -344,23 +365,27 @@ def extract_pdf_document(
                 _inspect_pypdf_page_metadata(pypdf_page) if pypdf_page is not None else (0, 0, 0.0)
             )
 
+            clean_native_len = len(re.sub(r"\s+", "", native_text))
+            ocr_required = (
+                non_logo_count > 0 or clean_native_len < LOW_TEXT_HARD_THRESHOLD
+            ) and should_trigger_ocr(native_text, raster_coverage)
+
             extraction_mode: Literal["native", "ocr", "mixed"] = "native"
             final_text = native_text
             ocr_conf: float | None = None
             ocr_min_num_conf: float | None = None
             numeric_norms_eligible = True
+            ocr_succeeded = False
 
-            if (
-                non_logo_count > 0 or len(re.sub(r"\s+", "", native_text)) < LOW_TEXT_HARD_THRESHOLD
-            ) and should_trigger_ocr(native_text, raster_coverage) and ocr.name != "noop":
+            if ocr_required and ocr.name != "noop":
                 rendered = render_full_page_image(pdf_path, idx, dpi=dpi)
                 preprocessed = preprocess_page_image_for_ocr(rendered)
                 ocr_out = ocr.extract_image_text(preprocessed, pdf_page=idx, rotation_deg=rotation_deg)
                 ocr_text = normalize_oem_text(ocr_out.text)
-                ocr_conf = ocr_out.confidence
-                ocr_min_num_conf = ocr_out.min_numeric_confidence
-                if ocr_text:
-                    clean_native_len = len(re.sub(r"\s+", "", native_text))
+                if ocr_text and not _is_non_meaningful_or_page_number_only(ocr_text):
+                    ocr_succeeded = True
+                    ocr_conf = ocr_out.confidence
+                    ocr_min_num_conf = ocr_out.min_numeric_confidence
                     if clean_native_len < LOW_TEXT_HARD_THRESHOLD:
                         final_text = ocr_text
                         extraction_mode = "ocr"
@@ -384,6 +409,14 @@ def extract_pdf_document(
             if md_blocks and not has_md_table:
                 joined_tables = "\n\n".join(md_blocks)
                 final_text = f"{final_text}\n\n{joined_tables}" if final_text else joined_tables
+
+            unresolved_ocr = (
+                ocr_required
+                and not ocr_succeeded
+                and (non_logo_count > 0 or should_trigger_ocr(final_text, raster_coverage))
+            )
+            if _is_non_meaningful_or_page_number_only(final_text) or unresolved_ocr:
+                numeric_norms_eligible = False
 
             diagram_labels = extract_diagram_labels(final_text)
             indexed_pages.append(
@@ -412,7 +445,7 @@ def _clean_breadcrumb(text: str) -> str:
         line = raw_line.strip()
         if not line or _TABLE_LINE_RE.match(line):
             continue
-        if _BARE_PAGE_NUM_RE.match(line):
+        if _BARE_PAGE_NUM_RE.match(line) or _PAGE_NUMBER_LINE_RE.match(line):
             continue
         return line[:120]
     return ""
@@ -465,8 +498,14 @@ def chunk_indexed_page(
         else:
             merged.append((txt, False))
 
+    page_citation_eligible = not _is_non_meaningful_or_page_number_only(page.text) and not (
+        page.extraction_mode == "native" and not page.numeric_norms_eligible
+    )
+
     records: list[dict[str, Any]] = []
     for c_idx, (txt, _is_tbl) in enumerate(merged, start=1):
+        chunk_citation_eligible = page_citation_eligible and not _is_non_meaningful_or_page_number_only(txt)
+        chunk_numeric_eligible = page.numeric_norms_eligible and chunk_citation_eligible
         chunk_labels = extract_diagram_labels(txt) or page.diagram_labels
         records.append(
             {
@@ -482,8 +521,8 @@ def chunk_indexed_page(
                 "breadcrumb": breadcrumb,
                 "score": 0.0,
                 "provenance_verified": True,
-                "citation_eligible": True,
-                "numeric_norms_eligible": page.numeric_norms_eligible,
+                "citation_eligible": chunk_citation_eligible,
+                "numeric_norms_eligible": chunk_numeric_eligible,
                 "has_visual_diagram": bool(chunk_labels) or page.has_visual_diagram,
                 "diagram_labels": list(chunk_labels),
                 "extraction_method": page.extraction_mode,
