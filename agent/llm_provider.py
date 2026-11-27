@@ -534,7 +534,8 @@ class EgressSafeLLMProvider:
             if not isinstance(entry, Mapping):
                 continue
             call_id = str(entry.get("id") or f"call-{idx + 1}")
-            fn_block = entry.get("function") if isinstance(entry.get("function"), Mapping) else entry
+            function = entry.get("function")
+            fn_block = function if isinstance(function, Mapping) else entry
             name = str(fn_block.get("name") or "").strip()
             if not name:
                 continue
@@ -970,7 +971,8 @@ class EgressSafeLLMProvider:
                 choice0 = (
                     choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], Mapping) else {}
                 )
-                message = choice0.get("message") if isinstance(choice0.get("message"), Mapping) else {}
+                raw_message = choice0.get("message")
+                message = raw_message if isinstance(raw_message, Mapping) else {}
                 raw_content = message.get("content")
                 content = raw_content if isinstance(raw_content, str) else ""
                 finish_reason = str(choice0.get("finish_reason") or "stop")

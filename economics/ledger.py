@@ -288,7 +288,7 @@ class ScenarioLedger:
                 est_cost: float | None = 0.0
                 cost_basis: CostBasis = "not_applicable_zero"
                 tariff_status: TariffStatus = tariff.tariff_status if tariff else "authoritative_verified"
-                tariff_id = tariff.tariff_id if tariff else "lexical_bm25_zero_embedding"
+                tariff_id: str | None = tariff.tariff_id if tariff else "lexical_bm25_zero_embedding"
             else:
                 rep_tokens = None
                 if isinstance(raw_usage, Mapping):

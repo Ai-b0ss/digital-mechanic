@@ -3161,11 +3161,11 @@ class GroundingVerifier(VerifierPort):
 
         # Validate top-level references too.
         for ref in draft.references:
-            ch, r_codes, r_warns = self._validate_reference(ref, chunk_map, canonical, group)
+            referenced_chunk, r_codes, r_warns = self._validate_reference(ref, chunk_map, canonical, group)
             error_codes.extend(r_codes)
             warnings.extend(r_warns)
-            if ch is not None and ch not in cited_chunks:
-                cited_chunks.append(ch)
+            if referenced_chunk is not None and referenced_chunk not in cited_chunks:
+                cited_chunks.append(referenced_chunk)
 
         # 5. Detect unresolved source conflicts across cited AND overlapping applicable retrieved chunks.
         conflict_scope: list[EvidenceChunk] = list(cited_chunks)

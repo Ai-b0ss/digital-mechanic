@@ -7,6 +7,7 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Protocol
 
 import snowballstemmer
 
@@ -219,7 +220,11 @@ _GENERIC_MODEL_STEMS: frozenset[str] = frozenset(
 )
 
 
-def _get_stemmers() -> tuple[object, object]:
+class _Stemmer(Protocol):
+    def stemWord(self, word: str) -> str: ...
+
+
+def _get_stemmers() -> tuple[_Stemmer, _Stemmer]:
     """Return thread-local Snowball stemmer instances to guarantee thread safety."""
     pair = getattr(_THREAD_LOCAL, "stemmers", None)
     if pair is None:
@@ -755,17 +760,18 @@ def find_raw_source_conflicts(
                 single_norm_pair = len(a_entries) == 1 and len(b_entries) == 1
                 best_conflict: tuple[str, str, str, str] | None = None
 
-                for na, ra, sa, qa in a_entries:
-                    if not sa:
+                for na, ra, a_scope, qa in a_entries:
+                    if not a_scope:
                         continue
                     scored_b: list[tuple[float, int, str, str, str]] = []
-                    for nb, rb, sb, qb in b_entries:
-                        if not sb:
+                    for nb, rb, b_scope, qb in b_entries:
+                        if not b_scope:
                             continue
-                        ov = len(sa & sb)
-                        union_sz = len(sa | sb)
+                        ov = len(a_scope & b_scope)
+                        union_sz = len(a_scope | b_scope)
                         jacc = (ov / union_sz) if union_sz else 0.0
-                        if (ov >= 2 and jacc >= 0.45) or (single_norm_pair and ov >= 2) or (ov == 1 and sa == sb):
+                        shares_scope = (ov >= 2 and jacc >= 0.45) or (single_norm_pair and ov >= 2)
+                        if shares_scope or (ov == 1 and a_scope == b_scope):
                             scored_b.append((jacc, ov, nb, rb, qb))
                     if not scored_b:
                         continue

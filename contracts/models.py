@@ -7,10 +7,10 @@ import hmac
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -900,8 +900,9 @@ class TicketDraft(BaseModel):
 
     def to_toir_payload(self) -> dict[str, Any]:
         """Serialize strictly to the 8-field external TOiR wire contract."""
-        self.urgency_rationale._validate_prohibition_reference()
-        self._validate_proof_and_submission_invariants()
+        # Pydantic exposes these decorated methods as ordinary bound callables at runtime.
+        cast(Callable[[], PriorityRationale], self.urgency_rationale._validate_prohibition_reference)()
+        cast(Callable[[], TicketDraft], self._validate_proof_and_submission_invariants)()
         if not self.can_submit or self.evidence_gap is not None:
             raise ValueError("Cannot serialize non-submittable ticket draft to TOiR payload")
         if not self.operations or not self.references:

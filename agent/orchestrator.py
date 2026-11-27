@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from agent.llm_provider import (
     BudgetExhaustedError,
@@ -77,6 +77,7 @@ from contracts.models import (
     ChatMessage,
     EvidenceChunk,
     GroundedItem,
+    IndexedPage,
     LLMResponse,
     ManualEvidenceGap,
     MLDiagnosis,
@@ -3698,8 +3699,16 @@ class DiagnosticOrchestrator:
                                 session_id=target_sid,
                                 engine_model=engine_model,
                             )
+
+                            def read_diagnosis(
+                                _cancel: threading.Event,
+                                vid: str = target_vid,
+                                sid: str = cast(str, target_sid),
+                            ) -> MLDiagnosis:
+                                return self.ml_client.diagnose(vid, sid)
+
                             ml_res = execute_tool_with_deadline(
-                                lambda _lc, _vid=target_vid, _sid=target_sid: self.ml_client.diagnose(_vid, _sid),
+                                read_diagnosis,
                                 timeout_s=tool_timeout,
                                 cancel_event=cancel,
                                 tool_name=enum_tool.value,
@@ -3907,8 +3916,16 @@ class DiagnosticOrchestrator:
                             if validated_args.document_id and validated_args.pdf_page is not None:
                                 doc_id_arg = validated_args.document_id
                                 page_arg = int(validated_args.pdf_page)
+
+                                def read_page(
+                                    _cancel: threading.Event,
+                                    document: str = doc_id_arg,
+                                    number: int = page_arg,
+                                ) -> IndexedPage | None:
+                                    return self.retriever.get_page_text(document, number)
+
                                 page = execute_tool_with_deadline(
-                                    lambda _lc, _d=doc_id_arg, _p=page_arg: self.retriever.get_page_text(_d, _p),
+                                    read_page,
                                     timeout_s=tool_timeout,
                                     cancel_event=cancel,
                                     tool_name=enum_tool.value,
@@ -3986,10 +4003,16 @@ class DiagnosticOrchestrator:
                             assert isinstance(validated_args, GetVehicleHistoryArgs)
                             hist_vid = validated_args.vehicle_id or vehicle_id
                             hist_limit = validated_args.limit
+
+                            def read_history(
+                                _cancel: threading.Event,
+                                vid: str = hist_vid,
+                                limit: int = hist_limit,
+                            ) -> dict[str, Any]:
+                                return self.history_reader.get_vehicle_history(vid, limit=limit)
+
                             hist = execute_tool_with_deadline(
-                                lambda _lc, _v=hist_vid, _lim=hist_limit: self.history_reader.get_vehicle_history(
-                                    _v, limit=_lim
-                                ),
+                                read_history,
                                 timeout_s=tool_timeout,
                                 cancel_event=cancel,
                                 tool_name=enum_tool.value,
