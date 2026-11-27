@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from agent.llm_provider import (
     BudgetExhaustedError,
@@ -77,6 +77,7 @@ from contracts.models import (
     ChatMessage,
     EvidenceChunk,
     GroundedItem,
+    IndexedPage,
     LLMResponse,
     ManualEvidenceGap,
     MLDiagnosis,
@@ -344,10 +345,18 @@ _EXPLICIT_HISTORY_QUERY_RE = re.compile(
     r"(?:истори\w*\s+(?:проверок|обслуживан|тс|машин)|прошл\w*\s+(?:проверк|заявк)|динамик\w*\s+anomaly)",
     re.IGNORECASE,
 )
+# Only an unambiguous, generic request for checks in the current diagnostic
+# context may reuse prior evidence. A keyword such as "source" or "manual"
+# alone must never turn an unrelated or differently scoped question into F02.
 _FOLLOWUP_ANOMALY_CONTEXT_RE = re.compile(
-    r"(?:аномал|неисправн|дефект|руководств|мануал|источник|ссылк|страниц|провер\w*\s+по\s+руководств|"
-    r"что\s+(?:конкретно\s+)?(?:нужно|необходимо|следует)\s+проверить|какие\s+проверк|порядок\s+проверк|"
-    r"шаг\w*\s+проверк|процедур\w*\s+проверк)",
+    r"\s*(?:что\s+(?:конкретно\s+)?(?:(?:нужно|необходимо|следует|надо)\s+)?проверить"
+    r"|какие\s+(?:конкретно\s+)?проверки(?:\s+(?:нужны|необходимы|следует\s+выполнить|выполнить))?"
+    r"|(?:перечисли|покажи|укажи)(?:те)?\s+(?:конкретные\s+)?проверки)"
+    r"(?:\s+(?:по\s+(?:руководству|мануалу)"
+    r"|(?:для|по|при)\s+(?:этой|данной|текущей|выявленной|обнаруженной)\s+(?:аномалии|неисправности)"
+    r"|(?:для|по|при)\s+(?:этого|этому|этом|данного|данному|данном)\s+дефект(?:а|у|е)))*"
+    r"\s*[?!.]*(?:\s*(?:укажи|приведи|дай|покажи)(?:те)?\s+"
+    r"(?:источники?|ссылки?|страниц[уы](?:\s+руководства)?)[?!.]*)?\s*",
     re.IGNORECASE,
 )
 _MALFORMED_STRUCTURED_PREFIX_RE = re.compile(r"^\s*(?:\{|\[|```|<tool_call\b|<function\b)", re.IGNORECASE)
@@ -1725,14 +1734,14 @@ class DiagnosticOrchestrator:
             # still compress evidence chunks to focused windows instead of returning full_msgs untrimmed.
             min_cap = 180
             caps = {c.chunk_id: min_cap for c in chunks}
-            trimmed_map: dict[str, str] = {}
+            minimal_trimmed_map: dict[str, str] = {}
             for c in chunks:
                 raw_txt = sanitized_map.get(c.chunk_id, c.text)
-                trimmed_map[c.chunk_id] = _trim_chunk_preserving_conflicts(c, raw_txt, min_cap)
+                minimal_trimmed_map[c.chunk_id] = _trim_chunk_preserving_conflicts(c, raw_txt, min_cap)
             return render_messages(
                 format_evidence_blocks(
                     chunks,
-                    sanitized_texts=trimmed_map,
+                    sanitized_texts=minimal_trimmed_map,
                     per_chunk_caps=caps,
                     query_hint=query_hint,
                 )
@@ -3459,7 +3468,7 @@ class DiagnosticOrchestrator:
             fb_items = _extract_verbatim_grounded_checks_from_chunks(fallback_chunks, engine_model=engine_model)
 
         conflict_disclosure = _build_conflict_disclosure_text(active_conflicts) if active_conflicts else ""
-        if not fb_items and not conflict_disclosure:
+        if not fb_items:
             return None
 
         raw_citations: list[TicketReference] = [
@@ -3769,7 +3778,7 @@ class DiagnosticOrchestrator:
             and not is_hist_q
             and not is_ml_q
             and not is_op_drive
-            and bool(_FOLLOWUP_ANOMALY_CONTEXT_RE.search(cleaned_msg))
+            and bool(_FOLLOWUP_ANOMALY_CONTEXT_RE.fullmatch(cleaned_msg))
         )
 
         def _try_contextual_followup_fallback(reason_code: str) -> TurnOutcome | None:
@@ -4032,8 +4041,16 @@ class DiagnosticOrchestrator:
                                 session_id=target_sid,
                                 engine_model=engine_model,
                             )
+
+                            def read_diagnosis(
+                                _cancel: threading.Event,
+                                vid: str = target_vid,
+                                sid: str = cast(str, target_sid),
+                            ) -> MLDiagnosis:
+                                return self.ml_client.diagnose(vid, sid)
+
                             ml_res = execute_tool_with_deadline(
-                                lambda _lc, _vid=target_vid, _sid=target_sid: self.ml_client.diagnose(_vid, _sid),
+                                read_diagnosis,
                                 timeout_s=tool_timeout,
                                 cancel_event=cancel,
                                 tool_name=enum_tool.value,
@@ -4241,8 +4258,16 @@ class DiagnosticOrchestrator:
                             if validated_args.document_id and validated_args.pdf_page is not None:
                                 doc_id_arg = validated_args.document_id
                                 page_arg = int(validated_args.pdf_page)
+
+                                def read_page(
+                                    _cancel: threading.Event,
+                                    document: str = doc_id_arg,
+                                    number: int = page_arg,
+                                ) -> IndexedPage | None:
+                                    return self.retriever.get_page_text(document, number)
+
                                 page = execute_tool_with_deadline(
-                                    lambda _lc, _d=doc_id_arg, _p=page_arg: self.retriever.get_page_text(_d, _p),
+                                    read_page,
                                     timeout_s=tool_timeout,
                                     cancel_event=cancel,
                                     tool_name=enum_tool.value,
@@ -4320,10 +4345,16 @@ class DiagnosticOrchestrator:
                             assert isinstance(validated_args, GetVehicleHistoryArgs)
                             hist_vid = validated_args.vehicle_id or vehicle_id
                             hist_limit = validated_args.limit
+
+                            def read_history(
+                                _cancel: threading.Event,
+                                vid: str = hist_vid,
+                                limit: int = hist_limit,
+                            ) -> dict[str, Any]:
+                                return self.history_reader.get_vehicle_history(vid, limit=limit)
+
                             hist = execute_tool_with_deadline(
-                                lambda _lc, _v=hist_vid, _lim=hist_limit: self.history_reader.get_vehicle_history(
-                                    _v, limit=_lim
-                                ),
+                                read_history,
                                 timeout_s=tool_timeout,
                                 cancel_event=cancel,
                                 tool_name=enum_tool.value,
@@ -4892,6 +4923,26 @@ class DiagnosticOrchestrator:
                     fb_outcome = _try_contextual_followup_fallback("empty_tool_selection_output")
                     if fb_outcome is not None:
                         return fb_outcome
+                    if prepared_draft is None and history_data is None and not ml_fetched_in_turn:
+                        no_answer = "Не удалось сформировать подтверждённый ответ на этот вопрос. Уточните запрос."
+                        return TurnOutcome(
+                            status="insufficient_evidence",
+                            chat_id=chat_id,
+                            context_version=pinned_cv,
+                            final_state=current_state,
+                            content=no_answer,
+                            sections=build_structured_sections(
+                                ml=current_ml, engine_model=engine_model, limitations=[*warnings, no_answer]
+                            ),
+                            evidence=[],
+                            ml=current_ml,
+                            policy=current_policy,
+                            warnings=[*warnings, no_answer],
+                            errors=["empty_tool_selection_output"],
+                            trace=trace,
+                            ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
+                            correlation_id=corr_id,
+                        )
 
                 # Fail closed if an operational-driving or technical query still has zero retrieved evidence.
                 if needs_mandatory_retrieval and not evidence_map and not has_hard_safety_issue:
