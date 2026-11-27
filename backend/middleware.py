@@ -471,12 +471,26 @@ def register_exception_handlers(app: FastAPI) -> None:
         code = _http_status_to_code(exc.status_code)
         request.state.error_code = code
         default_messages = {
+            400: "Некорректный HTTP-запрос.",
+            401: "Требуется авторизация.",
+            403: "Доступ к ресурсу запрещён.",
             404: "Запрошенный ресурс не найден.",
             405: "HTTP-метод не поддерживается для данного маршрута.",
+            409: "Конфликт состояния ресурса.",
+            413: "Размер запроса превышает допустимый предел.",
+            415: "Неподдерживаемый тип содержимого запроса.",
+            422: "Некорректные параметры запроса.",
+            429: "Превышен лимит частоты запросов.",
+            502: "Ошибка внешнего сервиса.",
+            503: "Сервис временно недоступен.",
+            504: "Превышено время ожидания внешнего сервиса.",
         }
-        message_ru = default_messages.get(
-            exc.status_code,
-            str(exc.detail) if isinstance(exc.detail, str) and exc.detail.strip() else "Ошибка HTTP-запроса.",
+        detail_text = exc.detail.strip() if isinstance(exc.detail, str) else ""
+        has_cyrillic = bool(re.search(r"[А-Яа-яЁё]", detail_text))
+        message_ru = (
+            detail_text
+            if has_cyrillic
+            else default_messages.get(exc.status_code, "Ошибка HTTP-запроса.")
         )
         return build_error_response(
             status_code=exc.status_code,
