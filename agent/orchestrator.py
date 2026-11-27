@@ -711,12 +711,17 @@ def _rebind_grounded_item(
     )
 
 
+def _normalize_conflict_topic(topic: str) -> str:
+    """Normalize conflict topic for deterministic deduplication."""
+    return re.sub(r"\s+", " ", (topic or "").strip().lower().replace("ё", "е"))
+
+
 def _merge_conflicts(
     conflicts_a: Sequence[SourceConflict],
     conflicts_b: Sequence[SourceConflict],
 ) -> list[SourceConflict]:
     merged: list[SourceConflict] = []
-    seen: set[tuple[str, str, int, str, int]] = set()
+    seen: set[tuple[str, str, str, int, str, int]] = set()
     for c in (*conflicts_a, *conflicts_b):
         pair = sorted(
             [
@@ -726,6 +731,7 @@ def _merge_conflicts(
         )
         key = (
             c.conflict_kind,
+            _normalize_conflict_topic(c.topic),
             pair[0][0],
             pair[0][1],
             pair[1][0],
@@ -1259,8 +1265,14 @@ def _retain_dual_doc_conflict_chunks(
 def _build_conflict_disclosure_text(conflicts: Sequence[SourceConflict]) -> str:
     parts: list[str] = []
     for c in conflicts:
+        same_document = c.source_a.document_id == c.source_b.document_id
+        header = (
+            f"Расхождение внутри руководства ({c.topic}): "
+            if same_document
+            else f"Расхождение между руководствами одного двигателя ({c.topic}): "
+        )
         parts.append(
-            f"Расхождение между руководствами одного двигателя ({c.topic}): "
+            f"{header}"
             f"{c.source_a.manual}, стр. {c.source_a.pdf_page} — «{c.claim_a}»; "
             f"{c.source_b.manual}, стр. {c.source_b.pdf_page} — «{c.claim_b}». "
             f"{c.conservative_guidance}"
@@ -1634,13 +1646,48 @@ class DiagnosticOrchestrator:
         render_messages: Callable[[str], list[dict[str, Any]]],
         tools: Sequence[Mapping[str, Any]] | None = None,
         headroom_tokens: int = 192,
+        max_prompt_tokens: int | None = None,
+        conflicts: Sequence[SourceConflict] | None = None,
     ) -> list[dict[str, Any]]:
-        """Pack only evidence chunk bodies using query-focused windows before rendering the prompt template."""
+        """Pack only evidence chunk bodies using query-focused windows before rendering the prompt template.
+
+        Note: Never mutates or drops source chunks passed to the deterministic verifier; only caps the
+        text budget rendered into the LLM prompt so CPU prefill stays bounded, while explicitly
+        anchoring both sides of any detected SourceConflict inside the rendered text.
+        """
         if not chunks:
             return render_messages("")
         ctx_window = int(self.settings.dm_llm_context_window)
         max_out = int(self.settings.dm_llm_max_tokens)
         target_input = ctx_window - max_out - max(0, headroom_tokens)
+        if max_prompt_tokens is not None and max_prompt_tokens > 0:
+            target_input = min(target_input, int(max_prompt_tokens))
+
+        # Map (document_id, pdf_page) -> conflict claims that MUST remain visible in rendered text.
+        conflict_claims_by_page: dict[tuple[str, int], list[str]] = {}
+        for cf in conflicts or ():
+            for ref, claim in ((cf.source_a, cf.claim_a), (cf.source_b, cf.claim_b)):
+                if claim and claim.strip():
+                    conflict_claims_by_page.setdefault((ref.document_id, ref.pdf_page), []).append(claim.strip())
+
+        def _trim_chunk_preserving_conflicts(c: EvidenceChunk, raw_txt: str, cap: int) -> str:
+            claims = conflict_claims_by_page.get((c.document_id, c.pdf_page), [])
+            eff_hint = " ".join([query_hint, *claims]).strip() if claims else query_hint
+            if len(raw_txt) <= cap:
+                return raw_txt
+            trimmed_txt, _ = select_query_focused_window(raw_txt, max_chars=cap, query_hint=eff_hint)
+            missing_claims = [cl for cl in claims if cl in raw_txt and cl not in trimmed_txt]
+            if not missing_claims:
+                return trimmed_txt
+            # Anchor window directly around the first missing conflict claim so both sides stay verbatim.
+            anchor = missing_claims[0]
+            pos = raw_txt.find(anchor)
+            if pos >= 0:
+                half = max(0, (cap - len(anchor)) // 2)
+                start = max(0, pos - half)
+                end = min(len(raw_txt), max(pos + len(anchor), start + cap))
+                return raw_txt[start:end].strip()
+            return trimmed_txt
 
         full_ev = format_evidence_blocks(chunks, sanitized_texts=sanitized_map)
         full_msgs = render_messages(full_ev)
@@ -1664,8 +1711,25 @@ class DiagnosticOrchestrator:
             context_window_limit=ctx_window,
             calibrator=self.calibrator,
         )
-        if base_est.context_overflow_risk or base_est.estimated_input_tokens >= target_input:
+        if base_est.context_overflow_risk:
             return full_msgs
+        if base_est.estimated_input_tokens >= target_input:
+            # Even when base prompt + large tool schemas already exceed max_prompt_tokens,
+            # still compress evidence chunks to focused windows instead of returning full_msgs untrimmed.
+            min_cap = 180
+            caps = {c.chunk_id: min_cap for c in chunks}
+            trimmed_map: dict[str, str] = {}
+            for c in chunks:
+                raw_txt = sanitized_map.get(c.chunk_id, c.text)
+                trimmed_map[c.chunk_id] = _trim_chunk_preserving_conflicts(c, raw_txt, min_cap)
+            return render_messages(
+                format_evidence_blocks(
+                    chunks,
+                    sanitized_texts=trimmed_map,
+                    per_chunk_caps=caps,
+                    query_hint=query_hint,
+                )
+            )
 
         avail_ev_tokens = max(64, target_input - base_est.estimated_input_tokens)
         active_chunks = list(chunks)
@@ -1684,11 +1748,7 @@ class DiagnosticOrchestrator:
             for c in active_chunks:
                 raw_txt = sanitized_map.get(c.chunk_id, c.text)
                 cap = caps[c.chunk_id]
-                if len(raw_txt) > cap:
-                    trimmed_txt, _ = select_query_focused_window(raw_txt, max_chars=cap, query_hint=query_hint)
-                    trimmed_map[c.chunk_id] = trimmed_txt
-                else:
-                    trimmed_map[c.chunk_id] = raw_txt
+                trimmed_map[c.chunk_id] = _trim_chunk_preserving_conflicts(c, raw_txt, cap)
             ev_blocks = format_evidence_blocks(
                 active_chunks,
                 sanitized_texts=trimmed_map,
@@ -2743,6 +2803,8 @@ class DiagnosticOrchestrator:
                 sanitized_map=sanitized_map,
                 query_hint=query,
                 render_messages=_render_diag_messages,
+                max_prompt_tokens=2200,
+                conflicts=all_conflicts,
             )
 
             sections, content, ver_passed, guard_triggered = self._generate_and_verify_diagnostic_sections(
@@ -2976,9 +3038,12 @@ class DiagnosticOrchestrator:
         current_messages = list(messages)
         last_errors: list[str] = []
         chunk_ids_allowed = {c.chunk_id for c in applicable_chunks}
+        last_call_latency_s = 0.0
+        retry_skipped_reason: str | None = None
 
         for attempt in range(2):
             step_kind: AttemptStepKind = "answer_generation" if attempt == 0 else "retry_correction"
+            call_started = time.monotonic()
             try:
                 resp = self._call_llm(
                     messages=current_messages,
@@ -2993,6 +3058,10 @@ class DiagnosticOrchestrator:
                     ledger=ledger,
                     trace=trace,
                     query_hint=query_hint,
+                )
+                last_call_latency_s = max(
+                    time.monotonic() - call_started,
+                    float(resp.latency_ms or 0.0) / 1000.0,
                 )
                 if _has_unclosed_think_tag(resp.content):
                     raise LLMSchemaError("LLM response truncated inside <think> block.", error_code="unclosed_think")
@@ -3095,15 +3164,37 @@ class DiagnosticOrchestrator:
 
             last_errors = combined_err_codes or ["EMPTY_MANUAL_CHECKS"]
             if attempt == 0 and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn:
+                remaining_s = turn_deadline - time.monotonic()
+                # Skip a doomed second LLM call on slow CPU if remaining turn budget cannot fit a retry.
+                min_retry_budget_s = max(15.0, min(40.0, last_call_latency_s * 0.55))
+                if remaining_s < min_retry_budget_s:
+                    retry_skipped_reason = "retry_skipped_low_budget"
+                    break
                 trace.corrective_retries += 1
+                extra_hints: list[str] = []
+                if "NON_ACTIONABLE_ITEM" in last_errors:
+                    extra_hints.append(
+                        "Каждый шаг в manual_checks обязан начинаться с глагола действия "
+                        "(«Проверить...», «Измерить...», «Осмотреть...», «Отрегулировать...»)."
+                    )
+                if "MISSING_REQUIRED_CONDITION" in last_errors:
+                    extra_hints.append(
+                        "Сохрани точное условие выполнения из фрагмента "
+                        "(на холодном/прогретом/остановленном двигателе)."
+                    )
+                if "UNAPPLICABLE_PROCEDURE" in last_errors:
+                    extra_hints.append(
+                        "Используй только процедуры для указанного двигателя и узла, без посторонних разделов."
+                    )
+                hint_suffix = (" " + " ".join(extra_hints)) if extra_hints else ""
                 current_messages = [
                     *current_messages,
                     {
                         "role": "user",
                         "content": (
                             f"Предыдущий ответ отклонён верификатором ({', '.join(last_errors)}). "
-                            "Верни исправленный JSON строго на основе переданных фрагментов руководства "
-                            "с конкретными проверяемыми шагами в manual_checks и точными chunk_id."
+                            "Верни краткий исправленный JSON строго на основе переданных фрагментов "
+                            f"с точными chunk_ids.{hint_suffix}"
                         ),
                     },
                 ]
@@ -3111,6 +3202,10 @@ class DiagnosticOrchestrator:
 
         # Conservative extractive grounded fallback populating verified non-empty manual_checks.
         trace.fallback_used = True
+        fb_reason_parts = [
+            *(last_errors[:2] if last_errors else []),
+            *([retry_skipped_reason] if retry_skipped_reason else []),
+        ]
         self._record_store_attempt(
             chat_id=chat_id,
             scenario_id=scenario_id,
@@ -3124,6 +3219,7 @@ class DiagnosticOrchestrator:
             accounting_complete=True,
             latency_ms=0,
             succeeded=True,
+            error_code=",".join(fb_reason_parts) if fb_reason_parts else None,
         )
         extracted = self.verifier.extract_verified_checks(engine_model, ml, applicable_chunks, conflicts)
         chunk_map = {c.chunk_id: c for c in applicable_chunks}
@@ -3537,6 +3633,8 @@ class DiagnosticOrchestrator:
                     query_hint=cleaned_msg,
                     render_messages=_render_tool_loop_messages,
                     tools=tool_schemas,
+                    max_prompt_tokens=3400 if tool_schemas else 2200,
+                    conflicts=active_conflicts,
                 )
 
                 llm_resp = self._call_llm(
