@@ -775,7 +775,20 @@ def test_t_ctr_05_draft_gap_priority_rationale_and_nullable_attempt_record(
 
 def test_t_ctr_06_official_manuals_and_fault_types_without_rag_import() -> None:
     """T-CTR-06: Immutable OFFICIAL_MANUALS (6 records, 1743 pages) & F01..F14 work without rag/."""
-    assert "rag" not in sys.modules
+    # Check imports in a fresh interpreter, independent of other collected test modules.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from contracts.models import OFFICIAL_MANUALS, OFFICIAL_FAULT_TYPES; "
+            "assert not any(n == 'rag' or n.startswith('rag.') for n in sys.modules)",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
     assert len(OFFICIAL_MANUALS) == 6
     assert sum(m.pages for m in OFFICIAL_MANUALS) == 1743
 
