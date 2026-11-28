@@ -1,3 +1,4 @@
+import { VEHICLE_MAKES } from "./vehicle-makes.js?v=1";
 const F=Object.freeze,A=Array.isArray;
 export const STATE_LABELS=F({IDLE:"Ожидание",SELECTED:"Выбрана запись",FETCHING_DIAGNOSIS:"Диагностика",NORMAL:"Норма",RECORDING_FAILURE:"Сбой записи",DIAGNOSED_ANOMALY:"Отклонение",DRAFT_READY:"Черновик готов",NEEDS_ACK:"Требуется осмотр",INSUFFICIENT_EVIDENCE:"Нет инструкции",SUBMITTING:"Отправка",SUBMITTED:"Отправлена",SUBMIT_FAILED:"Ошибка отправки",SUBMIT_UNKNOWN:"Статус неизвестен",SERVICE_ERROR:"Ошибка сервиса",CANCELLED:"Отменено",CLOSED:"Закрыто"});
 export const SESSION_STATES=F(Object.fromEntries(Object.keys(STATE_LABELS).map((s)=>[s,s])));
@@ -38,7 +39,8 @@ export function renderUrgencyBanner(d,f){
 
 export const selectNewestSession=(l)=>(A(l)&&l.length?l.at(-1):null);
 export const formatVehicleModel=(m)=>(typeof m==="string"&&m.trim()?m.trim():"Модель не указана");
-export const formatVehicleOption=(v)=>`${v.plate||v.vehicle_id} — ${formatVehicleModel(v.model)} (${v.engine_model})`;
+export const formatVehicleLabel=(v)=>{const model=typeof v?.model==="string"?v.model.trim():"";if(model)return model;const make=typeof v?.make==="string"?v.make.trim():"";const id=v?.vehicle_id||v?.plate;return make||(Object.hasOwn(VEHICLE_MAKES,id)?VEHICLE_MAKES[id]:null)||"Модель не указана";};
+export const formatVehicleOption=(v)=>`${v.plate||v.vehicle_id} — ${formatVehicleLabel(v)} (${v.engine_model})`;
 export const formatSessionOption=(s)=>{const dt=s.recorded_at?` (${String(s.recorded_at).slice(0,16).replace("T"," ")})`:"",st={normal:"норма",anomaly:s.anomaly_type?`отклонение ${s.anomaly_type}`:"отклонение",check_failed:"сбой записи"}[s.status];return `${s.session_id}${dt}${st?` — ${st}`:""}`;};
 export const formatMetric=(v)=>(v==null||Number.isNaN(Number(v))?"—":Number(v).toFixed(2));
 export const needsConfidenceWarning=(d,t=0.65)=>Boolean(d&&(d.signal_quality==="warning"||(d.status==="anomaly"&&((typeof d.confidence==="number"&&d.confidence<t)||(typeof d.anomaly_score==="number"&&d.anomaly_score<0.5)))));

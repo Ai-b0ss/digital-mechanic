@@ -22,7 +22,7 @@
 <div class="field"><label for="session-select" class="field-label">Акустическая запись</label><select id="session-select" class="input-ctrl" disabled><option value="">Выберите машину</option></select></div>
 <div class="intake-actions actions"><button id="btn-diagnose" type="button" class="btn-tgk-split" disabled><span class="btn-tgk-icon" aria-hidden="true">&gt;&gt;</span><span class="btn-tgk-label">Проверить запись</span></button><button id="btn-open-draft" type="button" class="btn btn-outline-tgk" disabled>Черновик заявки</button><button id="btn-cancel-rail" type="button" class="btn btn-danger" hidden>Отменить</button></div>
 </div>
-<div class="intake-meta-row"><dl id="vehicle-meta" class="meta-grid intake-meta" aria-live="polite"><div><dt>Модель</dt><dd id="meta-model">—</dd></div><div><dt>Двигатель</dt><dd id="meta-engine">—</dd></div><div><dt>Группа</dt><dd id="meta-group">—</dd></div><div><dt>Записей</dt><dd id="meta-sessions">0</dd></div></dl><span id="fsm-state-badge" class="pill state-tag">Ожидание</span></div>
+<div class="intake-meta-row"><dl id="vehicle-meta" class="meta-grid intake-meta" aria-live="polite"><div><dt>Марка / модель</dt><dd id="meta-model">—</dd></div><div><dt>Двигатель</dt><dd id="meta-engine">—</dd></div><div><dt>Группа</dt><dd id="meta-group">—</dd></div><div><dt>Записей</dt><dd id="meta-sessions">0</dd></div></dl><span id="fsm-state-badge" class="pill state-tag">Ожидание</span></div>
 </div></div>
 <div class="hero-feedback">
 <div id="global-alert" class="alert-bar alert-strip" role="alert" hidden><div id="global-alert-text" class="alert-text"></div><button id="btn-dismiss-alert" type="button" class="btn-icon" aria-label="Скрыть">×</button></div>
@@ -59,6 +59,6 @@
 <aside id="ticket-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="ticket-drawer-title" hidden tabindex="-1"><div class="drawer-head"><h2 id="ticket-drawer-title" class="drawer-title">Заявка в ТОиР</h2><button id="btn-close-ticket" type="button" class="btn-icon" aria-label="Закрыть заявку">×</button></div><div id="ticket-drawer-body" class="drawer-body"></div></aside>
 <aside id="manual-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="manual-drawer-title" hidden tabindex="-1"><div class="drawer-head"><h2 id="manual-drawer-title" class="drawer-title">Источник руководства</h2><button id="btn-close-manual" type="button" class="btn-icon" aria-label="Закрыть источник">×</button></div><div id="manual-drawer-body" class="drawer-body"></div></aside>
 <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
-<script type="module" src="/static/js/main.js"></script>
+<script type="module" src="/static/js/main.js?v=vehicle-make-1"></script>
 </body>
 </html>

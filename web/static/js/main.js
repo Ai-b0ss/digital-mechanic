@@ -6,7 +6,7 @@ import { renderTicketDrawer } from "./components/ticket_drawer.js";
 import { createVoiceController } from "./components/voice_input.js";
 import { renderEngineVisual } from "./components/engine_visual.js";
 import * as T from "./components/tgk_workspace.js";
-import * as U from "./state.js";
+import * as U from "./state.js?v=vehicle-make-1";
 
 const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{const n=$(i);if(n)n.textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
 const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
@@ -36,7 +36,7 @@ function initApp(){
     const pk=JSON.stringify(st.policy||{}),ps=$("policy-details-slot");
     if(ps&&pk!==polKey){polKey=pk;U.clearNode(ps);ps.appendChild(I.renderConfidencePolicyDetails(st.policy));}
     const v=st.vehicles.find((x)=>x.vehicle_id===st.vehicleId);
-    tx("meta-model",v?U.formatVehicleModel(v.model):"—");tx("meta-engine",v?v.engine_model:"—");tx("meta-group",v?v.engine_group:"—");tx("meta-sessions",v?String(v.session_count??st.sessions.length):"0");
+    tx("meta-model",v?U.formatVehicleLabel(v):"—");tx("meta-engine",v?v.engine_model:"—");tx("meta-group",v?v.engine_group:"—");tx("meta-sessions",v?String(v.session_count??st.sessions.length):"0");
     tx("fsm-state-badge",U.STATE_LABELS[st.state]||st.state);
     const busy=st.busy||st.state===S.SUBMITTING,cOk=U.canSendChat(st),kOk=U.canCancelTurn(st,ac!==null);
     $("vehicle-select").disabled=busy||!st.vehicles.length;$("session-select").disabled=busy||!st.sessions.length;
@@ -170,7 +170,7 @@ function initApp(){
   async function loadOpt(caps){
     nav.syncCaps(caps);
     if(!caps?.b3_fleet_enabled&&!caps?.history_enabled)return;
-    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;return loadSessions(v,s);},onOpenWorkspace:(v,s=null)=>{$("vehicle-select").value=v;nav.switchView("work");return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js?v=vehicle-make-1"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;return loadSessions(v,s);},onOpenWorkspace:(v,s=null)=>{$("vehicle-select").value=v;nav.switchView("work");return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
   }
 
   const on=(i,ev,f)=>$(i)?.addEventListener(ev,f);

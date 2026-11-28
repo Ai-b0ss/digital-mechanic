@@ -10,7 +10,7 @@
  *     helpers exported for reuse in alternate visual layouts and unit tests.
  */
 
-import * as U from "../state.js";
+import * as U from "../state.js?v=vehicle-make-1";
 import { ensureFleetStylesheet, renderTrendChart as defaultRenderTrendChart } from "./trend_chart.js";
 
 const { el, btn } = U;
@@ -108,6 +108,7 @@ export function filterFleetVehicles(items, { status = "all", engineGroup = "all"
       const hay = [
         item.vehicle_id,
         item.plate,
+        U.formatVehicleLabel(item),
         item.display_model,
         item.model,
         item.engine_model,
@@ -523,7 +524,7 @@ export function mountFleetDashboard(container, options = {}) {
           onClick: () => selectVehicle(item.vehicle_id, { sessionId: item.latest_session_id, syncWorkspace: true }),
         },
         el("strong", null, item.plate || item.vehicle_id),
-        el("span", "muted", `${item.display_model || "Модель не указана"} · ${item.engine_model}`),
+        el("span", "muted", `${U.formatVehicleLabel(item)} · ${item.engine_model}`),
       );
 
       const statusDetails = [];
@@ -646,7 +647,7 @@ export function mountFleetDashboard(container, options = {}) {
       el(
         "div",
         "row-between",
-        el("h3", null, `${v.plate || h.vehicle_id} — ${v.display_model || v.model || "Модель не указана"}`),
+        el("h3", null, `${v.plate || h.vehicle_id} — ${U.formatVehicleLabel(v)}`),
         triage ? el("span", `pill ${triageTone(triage.triage_status)}`.trim(), triage.triage_label_ru) : null,
       ),
       el("p", "muted", `Двигатель: ${v.engine_model || "—"} (${v.engine_group || "—"}) · Всего проверок: ${h.total_sessions ?? 0}`),
