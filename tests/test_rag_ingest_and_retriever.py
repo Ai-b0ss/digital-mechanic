@@ -1237,3 +1237,125 @@ def test_retriever_conflict_detection_respects_same_manual_pages_submodels_and_o
     # Low OCR numeric confidence suppresses numeric conflict emission.
     c248_low_ocr = _mk_chunk(248, "SYN-P248-LOWOCR", c248.text, numeric_norms_eligible=False)
     assert _build_source_conflicts_from_chunks([c41, c248_low_ocr], engine_model="ЯМЗ-236М2") == []
+
+
+def test_pua_glyphs_garbled_vertical_table_toc_filtering_and_oov_coverage(tmp_path: Path) -> None:
+    """PUA glyphs normalize, garbled sideways tables & real TOC are excluded, storage demoted, OOV refused."""
+    from contracts.models import OFFICIAL_MANUALS, EvidenceChunk, IndexManifest
+    from rag.index_store import IndexStore, compute_chunks_content_sha256
+    from rag.retriever import BM25ManualRetriever
+    from rag.table_extractor import _is_garbled_vertical_table_grid
+    from rag.text_norm import is_garbled_table_text, is_toc_chunk, normalize_oem_text
+
+    # 1. Symbol PUA glyphs normalize cleanly.
+    assert normalize_oem_text("421\uf02d461 Н·м (\uf02b0,05 мм) \uf0b7 проверка") == "421-461 Н·м (+0,05 мм) • проверка"
+
+    # 2. Garbled sideways vertical-text character-fragment tables are rejected while valid tables pass.
+    garbled_grid = [
+        ["5", "2", "п", "о", "в", "е", "р", "х", "н", "о"],
+        ["1", "0", "д", "и", "а", "м", "е", "т", "р", "ы"],
+        ["2", "5", "к", "о", "р", "п", "у", "с", "а", "х"],
+    ]
+    valid_grid = [
+        ["Наименование соединения", "Момент затяжки, Н·м (кгс·м)"],
+        ["Болты крепления крышек коренных подшипников вертикальные", "430-470 (43-47)"],
+        ["Болты крепления крышек коренных подшипников горизонтальные", "100-120 (10-12)"],
+    ]
+    assert _is_garbled_vertical_table_grid(garbled_grid) is True
+    assert _is_garbled_vertical_table_grid(valid_grid) is False
+
+    doc_op = OFFICIAL_MANUALS[0]
+    doc_rep = OFFICIAL_MANUALS[1]
+
+    def _ch(doc, page: int, cid: str, text: str, breadcrumb: str) -> EvidenceChunk:
+        return EvidenceChunk(
+            chunk_id=cid,
+            document_id=doc.document_id,
+            manual=doc.manual_citation,
+            engine_group=doc.engine_group,
+            pdf_page=page,
+            document_sha256=doc.sha256,
+            document_version=f"{doc.document_id}@{doc.sha256[:12]}",
+            index_version="idx-syn-quality",
+            text=text,
+            breadcrumb=breadcrumb,
+            score=0.0,
+            provenance_verified=True,
+            citation_eligible=True,
+            numeric_norms_eligible=True,
+        )
+
+    garbled_pipe = (
+        "| д | а | в | л | е | н | и | е |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| м | а | с | л | а | 4 | 0 | 0 |\n"
+        "| к | п | а | н | о | р | м | а |"
+    )
+    chunks = [
+        _ch(
+            doc_op,
+            170,
+            "SYN-TOC-P170",
+            "СОДЕРЖАНИЕ\n1 Общие сведения давления масла ........ 7\n2 Смазка ........ 19\n3 Хранение ........ 85",
+            "Содержание",
+        ),
+        _ch(
+            doc_rep,
+            52,
+            "SYN-GARB-P52",
+            garbled_pipe,
+            "Дефекты блока",
+        ),
+        _ch(
+            doc_op,
+            85,
+            "SYN-STORAGE-P85",
+            "При консервации и длительном хранении двигателя заполнить систему смазки маслом и провернуть вал.",
+            "Консервация и хранение",
+        ),
+        _ch(
+            doc_op,
+            7,
+            "SYN-OIL-P7",
+            "Давление масла в системе смазки двигателя на номинальных оборотах составляет 400–700 кПа.",
+            "Технические характеристики",
+        ),
+        _ch(
+            doc_op,
+            168,
+            "SYN-PRECIOUS-P168",
+            "Сведения о содержании драгоценных металлов в датчиках давления масла двигателя.",
+            "Сведения о содержании драгоценных металлов",
+        ),
+    ]
+    assert is_toc_chunk(chunks[0].text, chunks[0].breadcrumb) is True
+    assert is_garbled_table_text(chunks[1].text) is True
+    assert is_toc_chunk(chunks[3].text, chunks[3].breadcrumb) is False
+    assert is_toc_chunk(chunks[4].text, chunks[4].breadcrumb) is False
+
+    manifest = IndexManifest(
+        index_version="idx-syn-quality",
+        snapshot_id="syn_quality_v1",
+        extractor_version="test-v1",
+        ocr_backend="none",
+        created_at="2026-11-28T00:00:00Z",
+        documents=[doc_op, doc_rep],
+        total_pages=230,
+        total_chunks=len(chunks),
+        citable_chunks=len(chunks),
+        chunks_content_sha256=compute_chunks_content_sha256(chunks),
+    )
+    store = IndexStore(manifest=manifest, chunks=chunks)
+    retriever = BM25ManualRetriever(store)
+
+    # 3. TOC and garbled table chunks are excluded; operational oil-pressure page outranks storage/conservation.
+    res = retriever.search("ЯМЗ-236М2", "Давление масла в системе смазки двигателя", top_k=5)
+    returned_ids = [c.chunk_id for c in res.chunks]
+    assert "SYN-TOC-P170" not in returned_ids
+    assert "SYN-GARB-P52" not in returned_ids
+    assert returned_ids[0] == "SYN-OIL-P7"
+
+    # 4. Out-of-corpus query with 0-DF domain concept triggers LOW_LEXICAL_COVERAGE refusal.
+    refusal = retriever.search("ЯМЗ-236М2", "Объем трансмиссионного масла коробки передач", top_k=5)
+    assert refusal.chunks == []
+    assert refusal.coverage_refusal_reason == "LOW_LEXICAL_COVERAGE"

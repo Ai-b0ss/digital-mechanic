@@ -35,6 +35,23 @@ def format_markdown_table(rows: Sequence[Sequence[str]]) -> str:
     return "\n".join([header, sep, *body])
 
 
+def _is_garbled_vertical_table_grid(rows: Sequence[Sequence[str]]) -> bool:
+    """Return True when extracted table cells are broken 1-2 char fragments from sideways vertical text."""
+    alpha_cells: list[str] = []
+    short_frag = 0
+    for row in rows:
+        for cell in row:
+            compact = re.sub(r"\s+", "", str(cell or ""))
+            if not compact or not any(ch.isalpha() for ch in compact):
+                continue
+            alpha_cells.append(compact)
+            if len(compact) <= 2:
+                short_frag += 1
+    if len(alpha_cells) < 10:
+        return False
+    return (short_frag / len(alpha_cells)) >= 0.35
+
+
 def _normalize_raw_lattice_table(raw_table: Sequence[Sequence[Any]]) -> dict[str, Any] | None:
     cleaned_rows: list[list[str]] = []
     for row in raw_table:
@@ -44,6 +61,8 @@ def _normalize_raw_lattice_table(raw_table: Sequence[Sequence[Any]]) -> dict[str
         if any(cells):
             cleaned_rows.append(cells)
     if len(cleaned_rows) < 2:
+        return None
+    if _is_garbled_vertical_table_grid(cleaned_rows):
         return None
     ncols = max(len(r) for r in cleaned_rows)
     if ncols < 2:
@@ -183,6 +202,8 @@ def extract_tables_tier2_clustering(
             if sum(1 for c in cells if c) >= 2:
                 grid.append(cells)
         if len(grid) < 2:
+            return
+        if _is_garbled_vertical_table_grid(grid):
             return
         md = format_markdown_table(grid)
         if md:

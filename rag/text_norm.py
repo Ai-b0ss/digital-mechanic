@@ -30,6 +30,34 @@ _PDF_KERN_SPLIT_ZERO_RE = re.compile(
     r"(\d{1,2})\s+(0|00|50)(?=\s+(?:градус\w*|°|мм|см|кпа|мпа|бар|об\s*/\s*мин|мин\s*[-−–]\s*1))",
     re.IGNORECASE,
 )
+_PDF_SPLIT_ANGLE_TOL_RE = re.compile(
+    r"((?:на\s+угол|угол|доверн\w*(?:\s+болт\w*|\s+гайк\w*)?\s+на)\s+)"
+    r"(\d{1,3})\s*\n?\s*0\s*±\s*(\d{1,2})\s*\n?\s*0(?![\d.,])",
+    re.IGNORECASE,
+)
+_PDF_SPLIT_ANGLE_SINGLE_RE = re.compile(
+    r"((?:на\s+угол|угол)\s+)(\d{2,3})\s*\n\s*0(?![\d.,])",
+    re.IGNORECASE,
+)
+_TOC_HEADING_EXACT_RE = re.compile(
+    r"^\s*(?:содержание|оглавление|перечень\s+рисунков|алфавитный\s+указатель|table\s+of\s+contents)\s*[:.]?\s*$",
+    re.IGNORECASE,
+)
+_TOC_DOTTED_PAGE_LINE_RE = re.compile(
+    r"(?:(?:\.\s*){4,}|…{2,})\s*\d{1,4}\s*$"
+)
+_TOC_NUMBERED_PAGE_LINE_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)*\.?\s+[^\n]{3,90}\s+\d{1,4}\s*$"
+)
+_TOC_ENGINEERING_UNIT_RE = re.compile(
+    r"(?:н\s*[·*•.]?\s*м|кгс|кпа|мпа|бар|атм|°\s*[сc]?|об\s*/\s*мин|\b(?:мм|см|квт|л\.с\.|кдж)\b)",
+    re.IGNORECASE,
+)
+_TOC_STEP_VERB_START_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)*\.?\s+(?:снять|установить|проверить|отвернуть|затянуть|смазать|"
+    r"вывернуть|провертывать|осторожно|присоединить|промыть|очистить|вынуть|заменить)\b",
+    re.IGNORECASE,
+)
 
 FAULT_CODE_RE = re.compile(r"\bF(?:0[1-9]|1[0-4])\b", re.IGNORECASE)
 WORD_TOKEN_RE = re.compile(r"[а-яёa-z0-9]+", re.IGNORECASE)
@@ -253,6 +281,7 @@ def _normalize_oem_text_cached(text: str) -> str:
     out = out.replace("\uf0c6", "∅")
     out = out.replace("\u00ba", "°").replace("\uf0b0", "°")
     out = out.replace("\uf0b1", "±")
+    out = out.replace("\uf02d", "-").replace("\uf02b", "+").replace("\uf0b7", "•")
     out = _NUMERIC_ELLIPSIS_RANGE_RE.sub(r"\1–\2", out)
     out = _KGF_CM2_SPACE_RE.sub(r"\1²", out)
     out = _GLUED_FOOTNOTE_RE.sub(r"\1 [прим. \2]", out)
@@ -274,6 +303,7 @@ def normalize_oem_text(text: str) -> str:
     out = out.replace("\uf0c6", "∅")
     out = out.replace("\u00ba", "°").replace("\uf0b0", "°")
     out = out.replace("\uf0b1", "±")
+    out = out.replace("\uf02d", "-").replace("\uf02b", "+").replace("\uf0b7", "•")
     out = _NUMERIC_ELLIPSIS_RANGE_RE.sub(r"\1–\2", out)
     out = _KGF_CM2_SPACE_RE.sub(r"\1²", out)
     out = _GLUED_FOOTNOTE_RE.sub(r"\1 [прим. \2]", out)
@@ -282,11 +312,74 @@ def normalize_oem_text(text: str) -> str:
 
 
 def normalize_pdf_source_quantities(text: str) -> str:
-    """Repair kerning-split digits and unit superscripts on source manual text only."""
-    out = _PDF_KERN_SPLIT_ZERO_RE.sub(r"\1\2\3", text)
+    """Repair kerning-split digits, split degree superscripts, and unit superscripts on source manual text only."""
+    out = _PDF_SPLIT_ANGLE_TOL_RE.sub(r"\1\2°±\3°", text)
+    out = _PDF_SPLIT_ANGLE_SINGLE_RE.sub(r"\1\2°", out)
+    out = _PDF_KERN_SPLIT_ZERO_RE.sub(r"\1\2\3", out)
     out = _KGF_CM2_SPACE_RE.sub(r"\1²", out)
     out = _KGF_CM2_ASCII_RE.sub(r"\1²", out)
     return out
+
+
+def is_toc_chunk(text: str, breadcrumb: str = "") -> bool:
+    """Detect genuine table-of-contents chunks while excluding technical spec tables and numbered procedure lists."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return True
+
+    bc_clean = (breadcrumb or "").strip()
+    has_toc_heading = bool(_TOC_HEADING_EXACT_RE.match(bc_clean)) or any(
+        _TOC_HEADING_EXACT_RE.match(ln) for ln in lines[:3]
+    )
+
+    dotted_lines = sum(1 for ln in lines if _TOC_DOTTED_PAGE_LINE_RE.search(ln))
+    if dotted_lines >= 3:
+        return True
+
+    numbered_page_lines = [
+        ln
+        for ln in lines
+        if _TOC_NUMBERED_PAGE_LINE_RE.match(ln)
+        and not _TOC_ENGINEERING_UNIT_RE.search(ln)
+        and not _TOC_STEP_VERB_START_RE.match(ln)
+    ]
+    if has_toc_heading and (dotted_lines >= 1 or len(numbered_page_lines) >= 2):
+        return True
+
+    if "|" in stripped:
+        # Only pipe tables extracted from an explicit TOC page with dotted leaders are TOC.
+        return has_toc_heading and dotted_lines >= 1
+
+    if len(numbered_page_lines) >= 6:
+        unit_lines = sum(1 for ln in lines if _TOC_ENGINEERING_UNIT_RE.search(ln))
+        if unit_lines == 0:
+            return True
+    return False
+
+
+def is_garbled_table_text(text: str) -> bool:
+    """Detect sideways/rotated vertical-text Markdown tables composed of 1-2 character letter fragments."""
+    if not text or "|" not in text:
+        return False
+    pipe_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("|") and "---" not in ln]
+    if len(pipe_lines) < 3:
+        return False
+    alpha_cells: list[str] = []
+    short_frag = 0
+    for ln in pipe_lines:
+        for raw_cell in ln.strip("|").split("|"):
+            cell = re.sub(r"\s+", "", raw_cell)
+            if not cell or not any(ch.isalpha() for ch in cell):
+                continue
+            alpha_cells.append(cell)
+            if len(cell) <= 2:
+                short_frag += 1
+    if len(alpha_cells) < 10:
+        return False
+    return (short_frag / len(alpha_cells)) >= 0.35
 
 
 @lru_cache(maxsize=4096)
@@ -645,6 +738,8 @@ _CONFLICT_NORM_STOP_STEMS: frozenset[str] = (
             "установ",
             "применен",
             "примен",
+            "вертикальн",
+            "горизонтальн",
         }
     )
 )
@@ -795,6 +890,14 @@ _SPEC_DUAL_HEADER_RE = re.compile(
 )
 _SPEC_UNIT_ONLY_LINE_RE = re.compile(
     r"^(?P<u1>кпа|мпа|н\s*[·*•⋅.]?\s*м)\s*\(\s*(?P<u2>кгс\s*/\s*см\s*[2²]|кгс\s*[·*•⋅.]?\s*м)\s*\)\s*$",
+    re.IGNORECASE,
+)
+_SPEC_INLINE_DUAL_ROW_RE = re.compile(
+    rf"^(?P<label>[^|\n]{{2,160}}?)\s+(?P<v1>{_RANGE_VAL_PAT})\s*\(\s*(?P<v2>{_RANGE_VAL_PAT})\s*\)\s*$"
+)
+_SPEC_BULLET_PREFIX_RE = re.compile(r"^[\-\–\—−•\uf02d\uf0b7]+\s*")
+_TEST_WARMUP_TEMP_RE = re.compile(
+    r"(?:для\s+(?:проверк|регулировк)\w*|прогре\w+\s+двигател\w*(?:\s*,\s*)?\s+до\s+температур)",
     re.IGNORECASE,
 )
 _SPEC_PAIR_VAL_LINE_RE = re.compile(
@@ -1031,7 +1134,11 @@ def _extract_regime_context(
         if has_vert and not has_horiz:
             tags.add("vertical_only")
         elif has_horiz and not has_vert:
-            tags.add("horizontal_only")
+            # Horizontal main bearing cap bolts are the same physical fastener as tie bolts (стяжные болты).
+            if re.search(r"\bкорен\w*", low) and re.search(r"\bподшипник\w*", low):
+                tags.add("tie_bolt")
+            else:
+                tags.add("horizontal_only")
         if dimension == "torque":
             has_prelim = bool(re.search(r"\bпредварительн\w*|\b1\s*[-–]?\s*й\s+при[её]м", low))
             has_final = bool(re.search(r"\bокончательн\w*|\b[23]\s*[-–]?\s*й\s+при[её]м", low))
@@ -1039,6 +1146,9 @@ def _extract_regime_context(
                 tags.add("stage_prelim")
             elif has_final and not has_prelim:
                 tags.add("stage_final")
+
+    if dimension == "temp" and _TEST_WARMUP_TEMP_RE.search(low):
+        tags.add("test_warmup_precondition")
 
     if _REPAIR_SIZE_RE.search(low):
         tags.add("repair_size")
@@ -1109,6 +1219,8 @@ def _regimes_compatible(ea: _NormEntry, eb: _NormEntry) -> bool:
     if ("vertical_only" in ta and "horizontal_only" in tb) or ("horizontal_only" in ta and "vertical_only" in tb):
         return False
     if ("tie_bolt" in ta) != ("tie_bolt" in tb):
+        return False
+    if ("test_warmup_precondition" in ta) != ("test_warmup_precondition" in tb):
         return False
     if ("stage_prelim" in ta and "stage_final" in tb) or ("stage_final" in ta and "stage_prelim" in tb):
         return False
@@ -1257,6 +1369,13 @@ def _norm_entries_compatible(ea: _NormEntry, eb: _NormEntry) -> bool:
     map_b = {u: (lo, hi) for u, lo, hi in eb.unit_values}
     shared_units = map_a.keys() & map_b.keys()
 
+    # 0. Identical values across all shared units never conflict (even if OEM table has an internal rounding quirk).
+    if shared_units and all(
+        _bounds_compatible_across_units(map_a[u][0], map_a[u][1], u, map_b[u][0], map_b[u][1], u)
+        for u in shared_units
+    ):
+        return True
+
     # 1. If any shared unit matches identically (or point-in-range), verify companion units are conversion-consistent.
     for u_same in shared_units:
         a_lo, a_hi = map_a[u_same]
@@ -1273,21 +1392,23 @@ def _norm_entries_compatible(ea: _NormEntry, eb: _NormEntry) -> bool:
                 return True
 
     # 2. Cross-unit equivalence (e.g. 400-700 kPa vs 0.4-0.7 MPa, 4-7 kgf/cm² vs 400-700 kPa,
-    #    or 430-470 N·m (43-47 kgf·m) vs 421-461 N·m (42-46 kgf·m)).
+    #    or 430-470 N·m (43-47 kgf·m) vs 421-461 N·m (42-46 kgf·m)) when both entries are internally consistent.
+    def _entry_internally_consistent(ent: _NormEntry) -> bool:
+        vals = ent.unit_values
+        for idx1 in range(len(vals)):
+            u1, lo1, hi1 = vals[idx1]
+            for idx2 in range(idx1 + 1, len(vals)):
+                u2, lo2, hi2 = vals[idx2]
+                if u1 != u2 and not _bounds_compatible_across_units(lo1, hi1, u1, lo2, hi2, u2):
+                    return False
+        return True
+
     for ua, a_lo, a_hi in ea.unit_values:
         for ub, b_lo, b_hi in eb.unit_values:
             if ua == ub:
                 continue
             if _bounds_compatible_across_units(a_lo, a_hi, ua, b_lo, b_hi, ub):
-                # Require no contradiction in any other cross-unit pair of the same dual-unit entries.
-                all_self_consistent = all(
-                    _bounds_compatible_across_units(a_lo, a_hi, ua, b2_lo, b2_hi, ub2)
-                    or _bounds_compatible_across_units(b_lo, b_hi, ub, a2_lo, a2_hi, ua2)
-                    for ua2, a2_lo, a2_hi in ea.unit_values
-                    for ub2, b2_lo, b2_hi in eb.unit_values
-                    if ua2 != ub2
-                )
-                if all_self_consistent:
+                if _entry_internally_consistent(ea) and _entry_internally_consistent(eb):
                     return True
 
     return False
@@ -1475,6 +1596,109 @@ def _extract_spec_table_entries(
                     idx = scan
                     continue
 
+        # Pattern 1b: Block-level dual-unit torque/spec table starting with standalone unit header line
+        # (e.g., "Момент затяжки\nН·м (кгс·м)\nБолты крышек коренных:\n- вертикальные 430-470 (43-47)").
+        m_unit_only = _SPEC_UNIT_ONLY_LINE_RE.match(ln)
+        if m_unit_only:
+            u1_info = _canonicalize_unit_token(m_unit_only.group("u1").strip())
+            u2_info = _canonicalize_unit_token(m_unit_only.group("u2").strip())
+            if u1_info and u2_info and u1_info[0] == u2_info[0]:
+                dim, u1_key = u1_info
+                _, u2_key = u2_info
+                scan = idx + 1
+                pending_parts: list[str] = []
+                pending_start = scan
+                active_parent = ""
+                parent_start = scan
+                block_entries: list[_NormEntry] = []
+                while scan < n_lines:
+                    cur = lines[scan].strip()
+                    if not cur or cur.startswith("|"):
+                        break
+                    if _SPEC_DUAL_HEADER_RE.match(cur) or _SPEC_UNIT_ONLY_LINE_RE.match(cur):
+                        break
+                    is_bullet = bool(_SPEC_BULLET_PREFIX_RE.match(cur))
+                    cur_clean = _SPEC_BULLET_PREFIX_RE.sub("", cur).strip() if is_bullet else cur
+                    m_row = _SPEC_INLINE_DUAL_ROW_RE.match(cur_clean)
+                    if m_row:
+                        rv1, rv2 = m_row.group("v1").strip(), m_row.group("v2").strip()
+                        b1 = _parse_conflict_bounds(_norm_conflict_val(rv1))
+                        b2 = _parse_conflict_bounds(_norm_conflict_val(rv2))
+                        # Guard against PDF-mangled pairs where outer/inner units disagree (e.g. "430-470 (3-47)").
+                        pair_plausible = False
+                        if b1 is not None and b2 is not None:
+                            s1_lo, s1_hi = _si_band_for_scalar(b1[0], u1_key)[0], _si_band_for_scalar(b1[1], u1_key)[1]
+                            s2_lo, s2_hi = _si_band_for_scalar(b2[0], u2_key)[0], _si_band_for_scalar(b2[1], u2_key)[1]
+                            both_range_or_pt = (abs(b1[0] - b1[1]) <= 1e-6) == (abs(b2[0] - b2[1]) <= 1e-6)
+                            if (
+                                both_range_or_pt
+                                and s1_lo > 0
+                                and s2_lo > 0
+                                and 0.70 <= (s1_lo / s2_lo) <= 1.35
+                                and 0.70 <= (s1_hi / s2_hi) <= 1.35
+                            ):
+                                pair_plausible = True
+                        row_lbl = m_row.group("label").strip()
+                        if is_bullet and active_parent:
+                            if pending_parts:
+                                row_lbl = " ".join([*pending_parts, row_lbl]).strip()
+                            full_lbl = f"{active_parent} {row_lbl}".strip()
+                            q_start = parent_start
+                        else:
+                            active_parent = ""
+                            if pending_parts:
+                                full_lbl = " ".join([*pending_parts, row_lbl]).strip()
+                                q_start = pending_start
+                            else:
+                                full_lbl = row_lbl
+                                q_start = scan
+                        pending_parts = []
+                        pending_start = scan + 1
+                        if pair_plausible and b1 is not None and b2 is not None and any(c.isalpha() for c in full_lbl):
+                            t_stems = _canonical_topic_stems(full_lbl)
+                            r_tags, rpm_v, t_bnds, th_sz = _extract_regime_context(full_lbl, dimension=dim)
+                            if "tie_bolt" in r_tags and "стяжн" not in t_stems:
+                                t_stems = t_stems | frozenset({"стяжн"})
+                            u1_disp = _UNIT_DISPLAY_MAP[u1_key]
+                            u2_disp = _UNIT_DISPLAY_MAP[u2_key]
+                            raw_quote = "\n".join(lines[q_start : scan + 1])
+                            quote = _ensure_verbatim_quote(raw_quote, raw_text)
+                            block_entries.append(
+                                _NormEntry(
+                                    dimension=dim,
+                                    primary_unit=u1_key,
+                                    unit_values=((u1_key, b1[0], b1[1]), (u2_key, b2[0], b2[1])),
+                                    comparator="range" if b1[0] < b1[1] else "exact",
+                                    display_claim=f"{rv1} {u1_disp} ({rv2} {u2_disp})",
+                                    topic_stems=t_stems,
+                                    regime_tags=r_tags,
+                                    explicit_rpm=rpm_v,
+                                    explicit_temp_bounds=t_bnds,
+                                    thread_size=th_sz,
+                                    quote=quote,
+                                )
+                            )
+                    else:
+                        if not pending_parts:
+                            pending_start = scan
+                        if cur_clean.endswith(":"):
+                            parent_txt = " ".join([*pending_parts, cur_clean.rstrip(":")]).strip()
+                            active_parent = parent_txt
+                            parent_start = pending_start
+                            pending_parts = []
+                        else:
+                            if not is_bullet:
+                                # Non-bullet continuation line before a parent colon or inline row.
+                                pending_parts.append(cur_clean)
+                            else:
+                                pending_parts.append(cur_clean)
+                    scan += 1
+                if block_entries:
+                    entries.extend(block_entries)
+                    consumed_lines.update(range(idx, scan))
+                    idx = scan
+                    continue
+
         # Pattern 2: Single-unit inline spec row (optionally wrapped across 2 lines).
         row_start = idx
         row_candidate = ln
@@ -1531,6 +1755,7 @@ def _split_prose_subclauses(sentence: str) -> list[tuple[str, str]]:
     # Split on contrastive fastener/regime/belt coordinators while preserving the leading subject prefix.
     split_re = re.compile(
         r"(?:,\s*а\s+(?=[а-яё])|"
+        r",\s*(?=стяжн\w*\s+болт\w*\b)|"
         r"\s+и\s+(?=не\s+(?:менее|более|ниже|выше)\b|(?:на|при)\s+(?:минимальн|номинальн|холост)\w*\b)|"
         r",\s*(?=для\s+(?:впускн|выпускн)\w*\b|(?:впускн|выпускн)\w*\s+клапан\w*\b|рем(?:ень|ни|ня)\s+))",
         re.IGNORECASE,
@@ -1690,6 +1915,12 @@ def _extract_clause_entries_from_prose(
             section_text=section_text,
             dimension=dim,
         )
+        # When a tie-bolt clause ("стяжных болтов") appears inside a main-bearing-cap sentence/paragraph,
+        # attach the shared main-bearing-cap assembly stems so it cross-matches torque-table horizontal rows.
+        if dim == "torque" and "tie_bolt" in r_tags:
+            ctx_around = normalize_for_matching(f"{full_sentence} {prev_sentence} {section_text[:280]}")
+            if re.search(r"\bкорен\w*", ctx_around) and re.search(r"\bподшипник\w*", ctx_around):
+                t_stems = t_stems | frozenset({"корен", "крышк", "подшипник", "стяжн"})
         quote = _ensure_verbatim_quote(full_sentence if len(full_sentence) <= 360 else clause_text, raw_text)
         entries.append(
             _NormEntry(

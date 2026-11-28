@@ -31,9 +31,12 @@ from rag.text_norm import (
     G4_FOREIGN_409051_RE,
     G4_JOINT_PAIR_RE,
     PART_SKU_RE,
+    _bounds_compatible_across_units,
     check_g4_text_applicability,
     extract_diagram_labels,
     find_raw_source_conflicts,
+    is_garbled_table_text,
+    is_toc_chunk,
     normalize_for_matching,
     normalize_oem_text,
     normalize_pdf_source_quantities,
@@ -77,7 +80,26 @@ _SCALED_OR_FOREIGN_UNIT_RE = re.compile(
 
 _NUM_TOKEN_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 _WRENCH_SIZE_RE = re.compile(
-    r"(?:\bS\s*=\s*\d+(?:[.,]\d+)?\b|\b(?:ключ(?:ом|а)?|головк(?:ой|а|у)?)\s+на\s+\d+(?:[.,]\d+)?\b)",
+    r"(?:\bS(?:вн)?\s*=\s*\d+(?:[.,]\d+)?\b|\b(?:ключ(?:ом|а)?|головк(?:ой|а|у)?)\s+на\s+\d+(?:[.,]\d+)?\b)",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_NM_ONLY_CELL_SPEC_RE = re.compile(
+    r"(?<![а-яёa-z0-9.,/\-–—])"
+    r"(?P<val1>\d+(?:[.,]\d+)?)"
+    r"(?:"
+    r"\s*(?P<op_pm>±|\+/-)\s*(?P<tol>\d+(?:[.,]\d+)?)"
+    r"|\s*(?P<op_plus>\+)\s*(?P<plus_tol>\d+(?:[.,]\d+)?)"
+    r"|\s*(?P<op_range>[-–—…]|\.{2,3})\s*(?P<val2>\d+(?:[.,]\d+)?)"
+    r")"
+    r"(?![а-яёa-z0-9.,/°º%\-–—])",
+    re.IGNORECASE,
+)
+_NM_ONLY_SINGLE_VAL_RE = re.compile(
+    r"(?:"
+    r"момент(?:ом)?(?:\s+затяжки)?\s*[:\-]?\s*(?P<val1>\d{1,3}(?:[.,]\d+)?)(?=\s*(?:\||\(|\s|$|;))"
+    r"|\|\s*(?P<val2>\d{2,3}(?:[.,]\d+)?)\s*\|(?=\s*(?:$|\n))"
+    r")",
     re.IGNORECASE,
 )
 _OP_CODE_RE = re.compile(r"(?<![а-яёa-z0-9])\d{3}-\d{2}-\d{5,6}-\d{3}(?![а-яёa-z0-9])")
@@ -294,11 +316,13 @@ _UNNEGATED_DRIVE_PERMISSION_RE = re.compile(
 )
 
 _VISUAL_BOLT_SEQ_RE = re.compile(
-    r"(?:\b1\s*[-–—,]\s*2\s*[-–—,]\s*3\s*[-–—,]\s*4\b|"
-    r"\bот\s+центра\s+к\s+кра\w*\b|"
+    r"(?:\b1\s*[-–—,→]\s*2\s*[-–—,→]\s*3\s*[-–—,→]\s*4\b|"
+    r"\bот\s+(?:центра|середины)\s+к\s+кра\w*\b|"
+    r"\bначиная\s+с\s+середины\b|"
+    r"\bв\s+шахматном\s+порядке\b|"
     r"\bкрест[\-\s]+накрест\b|"
     r"\bпо\s+спирал\w*\b|"
-    r"\bпорядок\s+затяжк\w*\s*[:\-]?\s*\d+\s*[-–—,]\s*\d+\s*[-–—,]\s*\d+)",
+    r"\bпорядок\s+затяжк\w*\s*[:\-]?\s*\d+\s*[-–—,→]\s*\d+\s*[-–—,→]\s*\d+)",
     re.IGNORECASE,
 )
 
@@ -527,12 +551,6 @@ _MANDATORY_CONDITION_RE = re.compile(
     re.IGNORECASE,
 )
 
-_TOC_BREADCRUMB_RE = re.compile(
-    r"(?:содержани\w*|оглавлени\w*|перечень\s+рисунк\w*|алфавитн\w+\s+указател\w*|table\s+of\s+contents)",
-    re.IGNORECASE,
-)
-_TOC_DOTTED_LINE_RE = re.compile(r"(?:\.{4,}|…{2,})\s*\d+\b")
-_TOC_NUMBERED_LINE_RE = re.compile(r"(?m)^\s*\d+(?:\.\d+)*\s+[^\n]{3,90}\s+\d{1,4}\s*$")
 _GENERIC_MAINTENANCE_RE = re.compile(
     r"(?:ежедневн\w*\s+(?:техническ\w*\s+)?обслуживани\w*|планов\w*\s+то\b|\bео\b|\bто-?[12]\b|"
     r"сезонн\w*\s+обслуживани\w*|общ\w*\s+осмотр\s+(?:двигател\w*|автомобил\w*)|"
@@ -830,13 +848,14 @@ def extract_quantities(
     *,
     allow_table_header_inheritance: bool = False,
     is_source_text: bool = False,
+    header_hint: str = "",
 ) -> list[QuantitySpec]:
     """Extract normalized engineering quantities, tolerances, prose ranges, and spelled time units."""
     if not text:
         return []
     if len(text) <= 8192:
-        return list(_extract_quantities_cached(text, allow_table_header_inheritance, is_source_text))
-    return list(_extract_quantities_uncached(text, allow_table_header_inheritance, is_source_text))
+        return list(_extract_quantities_cached(text, allow_table_header_inheritance, is_source_text, header_hint))
+    return list(_extract_quantities_uncached(text, allow_table_header_inheritance, is_source_text, header_hint))
 
 
 @lru_cache(maxsize=4096)
@@ -844,23 +863,27 @@ def _extract_quantities_cached(
     text: str,
     allow_table_header_inheritance: bool,
     is_source_text: bool,
+    header_hint: str,
 ) -> tuple[QuantitySpec, ...]:
-    return _extract_quantities_uncached(text, allow_table_header_inheritance, is_source_text)
+    return _extract_quantities_uncached(text, allow_table_header_inheritance, is_source_text, header_hint)
 
 
 def _extract_quantities_uncached(
     text: str,
     allow_table_header_inheritance: bool,
     is_source_text: bool,
+    header_hint: str,
 ) -> tuple[QuantitySpec, ...]:
     norm = normalize_for_matching(text)
     if is_source_text or allow_table_header_inheritance:
         norm = normalize_pdf_source_quantities(norm)
 
-    # Mask wrench sizes and operation codes so they are never treated as engineering norms.
+    # Mask wrench sizes, ISO dates, firing orders, SKUs, and operation codes so they are never treated as norms.
     masked = _OP_CODE_RE.sub(lambda m: " " * len(m.group(0)), norm)
     masked = PART_SKU_RE.sub(lambda m: " " * len(m.group(0)), masked)
     masked = _WRENCH_SIZE_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    masked = _ISO_DATE_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    masked = _FIRING_ORDER_RE.sub(lambda m: " " * len(m.group(0)), masked)
 
     specs: list[QuantitySpec] = []
     covered: list[tuple[int, int]] = []
@@ -933,13 +956,31 @@ def _extract_quantities_uncached(
         specs.append(QuantitySpec(low=v, high=v, unit="length_mm", raw=m.group(0).strip(), span=(s, e)))
         covered.append((s, e))
 
-    has_torque_header = (
+    hdr_hint_norm = normalize_for_matching(header_hint) if header_hint else ""
+    hdr_ctx = f"{hdr_hint_norm} {masked}" if hdr_hint_norm else masked
+
+    has_explicit_kgf_torque_header = (
         allow_table_header_inheritance
-        and ("н·м" in masked or "н*м" in masked or "нм" in masked or "момент затяжки" in masked)
-        and "кгс" in masked
-        and "кгс/см²" not in masked
+        and (
+            "н·м" in hdr_ctx
+            or "н*м" in hdr_ctx
+            or "нм" in hdr_ctx
+            or "момент затяжки" in hdr_ctx
+            or "моменты затяжки" in hdr_ctx
+        )
+        and (
+            "кгс" in hdr_ctx
+            or ("|" in text and ("момент затяжки" in hdr_hint_norm or "моменты затяжки" in hdr_hint_norm))
+        )
+        and "кгс/см²" not in hdr_ctx
     )
-    if has_torque_header:
+    has_split_pipe_torque_header = (
+        allow_table_header_inheritance
+        and ("|" in text)
+        and ("кгс/см²" not in hdr_ctx)
+        and ("момент" in hdr_ctx or "приложение" in hdr_ctx or "соединен" in hdr_ctx)
+    )
+    if has_explicit_kgf_torque_header or has_split_pipe_torque_header:
         for m in _TORQUE_PAIR_RE.finditer(masked):
             s, e = m.span()
             if _is_covered(s, e):
@@ -962,6 +1003,14 @@ def _extract_quantities_uncached(
                 m.group("k_op_range"),
                 m.group("k_val2"),
             )
+            if not has_explicit_kgf_torque_header:
+                # Require physical N·m / kgf·m ratio (~9.81, rounded 8.5..11.2) on headerless split tables.
+                if k_lo <= 0.0 or k_hi <= 0.0:
+                    continue
+                r_lo = n_lo / k_lo
+                r_hi = n_hi / k_hi
+                if not (8.5 <= r_lo <= 11.2 and 8.5 <= r_hi <= 11.2):
+                    continue
             specs.append(
                 QuantitySpec(low=n_lo, high=n_hi, unit="torque_nm", raw=m.group("nm").strip(), span=m.span("nm"))
             )
@@ -970,11 +1019,59 @@ def _extract_quantities_uncached(
             )
             covered.append((s, e))
 
+    # Support N·m-only torque tables (e.g. ЯМЗ-536 РК pp. 584-587: "моменты затяжки Мкр (в Н·м)").
+    has_nm_only_torque_header = (
+        allow_table_header_inheritance
+        and ("кгс" not in hdr_ctx)
+        and ("кгс/см²" not in hdr_ctx)
+        and ("|" in text or "в н·м" in hdr_ctx or "в н*м" in hdr_ctx or "в нм" in hdr_ctx or "мкр" in hdr_ctx)
+        and (
+            ("в н·м" in hdr_ctx or "в н*м" in hdr_ctx or "в нм" in hdr_ctx)
+            or (
+                ("момент" in hdr_ctx and "затяжк" in hdr_ctx)
+                and ("н·м" in hdr_ctx or "н*м" in hdr_ctx or "мкр" in hdr_ctx)
+            )
+        )
+    )
+    if has_nm_only_torque_header:
+        for m in _NM_ONLY_CELL_SPEC_RE.finditer(masked):
+            s, e = m.span()
+            if _is_covered(s, e) or any(not (e <= cs or s >= ce) for cs, ce in covered):
+                continue
+            prefix_ctx = masked[max(0, s - 16) : s]
+            if re.search(r"(?:рис\.?|табл\.?|стр\.?|п\.|разд\.?|ямз|змз|гост|ост|ту|м)\s*$", prefix_ctx):
+                continue
+            lo, hi = _spec_bounds(
+                m.group("val1"),
+                m.group("op_pm"),
+                m.group("tol"),
+                m.group("op_plus"),
+                m.group("plus_tol"),
+                m.group("op_range"),
+                m.group("val2"),
+            )
+            if hi <= 0.0 or hi > 2000.0:
+                continue
+            specs.append(QuantitySpec(low=lo, high=hi, unit="torque_nm", raw=m.group(0).strip(), span=(s, e)))
+            covered.append((s, e))
+        for m in _NM_ONLY_SINGLE_VAL_RE.finditer(masked):
+            grp_name = "val1" if m.group("val1") is not None else "val2"
+            s, e = m.span(grp_name)
+            if _is_covered(s, e) or any(not (e <= cs or s >= ce) for cs, ce in covered):
+                continue
+            val = _to_float(m.group(grp_name))
+            if val <= 0.0 or val > 2000.0:
+                continue
+            specs.append(QuantitySpec(low=val, high=val, unit="torque_nm", raw=m.group(grp_name).strip(), span=(s, e)))
+            covered.append((s, e))
+
     has_pressure_header = (
-        allow_table_header_inheritance and ("кпа" in masked or "мпа" in masked) and "кгс/см²" in masked
+        allow_table_header_inheritance
+        and ("кпа" in hdr_ctx or "мпа" in hdr_ctx)
+        and ("кгс/см²" in hdr_ctx or "кгс/см2" in hdr_ctx)
     )
     if has_pressure_header:
-        outer_u = "pressure_kpa" if "кпа" in masked else "pressure_mpa"
+        outer_u = "pressure_kpa" if "кпа" in hdr_ctx else "pressure_mpa"
         for m in _TORQUE_PAIR_RE.finditer(masked):
             s, e = m.span()
             if _is_covered(s, e):
@@ -1031,21 +1128,59 @@ def _extract_quantities_uncached(
     return tuple(specs)
 
 
+_UNIT_EQUIV_DIM_MAP: dict[str, tuple[str, str]] = {
+    "pressure_kpa": ("pressure", "kpa"),
+    "pressure_mpa": ("pressure", "mpa"),
+    "pressure_bar": ("pressure", "bar"),
+    "pressure_atm": ("pressure", "atm"),
+    "pressure_kgf_cm2": ("pressure", "kgf_cm2"),
+    "torque_nm": ("torque", "nm"),
+    "torque_kgfm": ("torque", "kgfm"),
+    "length_mm": ("length", "mm"),
+    "length_cm": ("length", "cm"),
+}
+
+
 def _quantity_supported_by_source(
     claim_qty: QuantitySpec,
     source_specs: Sequence[QuantitySpec],
     source_norm: str,
 ) -> bool:
     eps = 1e-6
+    claim_dim = _UNIT_EQUIV_DIM_MAP.get(claim_qty.unit)
     for src in source_specs:
-        if src.unit != claim_qty.unit:
+        if src.unit == claim_qty.unit:
+            if src.low - eps <= claim_qty.low and claim_qty.high <= src.high + eps:
+                return True
             continue
-        if src.low - eps <= claim_qty.low and claim_qty.high <= src.high + eps:
-            return True
+        if claim_dim is not None:
+            src_dim = _UNIT_EQUIV_DIM_MAP.get(src.unit)
+            if src_dim is not None and src_dim[0] == claim_dim[0]:
+                if _bounds_compatible_across_units(
+                    claim_qty.low,
+                    claim_qty.high,
+                    claim_dim[1],
+                    src.low,
+                    src.high,
+                    src_dim[1],
+                ):
+                    return True
     if claim_qty.unit == "stage":
-        if "три прием" in source_norm and 1.0 <= claim_qty.low <= claim_qty.high <= 3.0:
+        if (
+            "четыре прием" in source_norm or "4 прием" in source_norm
+        ) and 1.0 <= claim_qty.low <= claim_qty.high <= 4.0:
             return True
-        if "два прием" in source_norm and 1.0 <= claim_qty.low <= claim_qty.high <= 2.0:
+        if (
+            "три прием" in source_norm
+            or "3 прием" in source_norm
+            or "iii прием" in source_norm
+        ) and 1.0 <= claim_qty.low <= claim_qty.high <= 3.0:
+            return True
+        if (
+            "два прием" in source_norm
+            or "2 прием" in source_norm
+            or "ii прием" in source_norm
+        ) and 1.0 <= claim_qty.low <= claim_qty.high <= 2.0:
             return True
     return False
 
@@ -1530,18 +1665,7 @@ def _check_condition_and_polarity(
 
 
 def _is_toc_chunk(chunk: EvidenceChunk) -> bool:
-    if _TOC_BREADCRUMB_RE.search(chunk.breadcrumb or ""):
-        return True
-    text = chunk.text.strip()
-    if not text:
-        return True
-    dotted = len(_TOC_DOTTED_LINE_RE.findall(text))
-    if dotted >= 3:
-        return True
-    first_line = text.splitlines()[0].strip()
-    if _TOC_BREADCRUMB_RE.match(first_line) and (dotted >= 1 or len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 3):
-        return True
-    return len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 5 and "|" not in text
+    return is_toc_chunk(chunk.text, chunk.breadcrumb)
 
 
 _FAULT_SUBSYSTEM_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -1709,7 +1833,13 @@ def _conflict_topic_stems(
     }
 
 
-def _quote_is_verbatim_and_topical(quote: str, claim_text: str, chunk_text: str) -> tuple[bool, bool]:
+def _quote_is_verbatim_and_topical(
+    quote: str,
+    claim_text: str,
+    chunk_text: str,
+    *,
+    header_hint: str = "",
+) -> tuple[bool, bool]:
     """Check (is_verbatim_substring, is_topically_relevant) for a TicketReference.verbatim_quote."""
     q_norm = re.sub(r"\s+", " ", normalize_for_matching(quote)).strip()
     c_norm = re.sub(r"\s+", " ", normalize_for_matching(chunk_text)).strip()
@@ -1717,7 +1847,12 @@ def _quote_is_verbatim_and_topical(quote: str, claim_text: str, chunk_text: str)
         return False, False
 
     q_stems = set(tokenize_and_stem(quote))
-    q_qtys = extract_quantities(quote, allow_table_header_inheritance=True, is_source_text=True)
+    q_qtys = extract_quantities(
+        quote,
+        allow_table_header_inheritance=True,
+        is_source_text=True,
+        header_hint=header_hint,
+    )
     domain_stems = {
         st for st in q_stems if any(ch.isalpha() for ch in st) and st not in _QUOTE_UNIT_ONLY_STEMS
     }
@@ -1909,6 +2044,235 @@ def _scope_markdown_table_row_for_claim(chunk_text: str, claim_text: str) -> str
     return "\n\n".join(parts)
 
 
+_MULTI_STAGE_TIGHTENING_RE = re.compile(
+    r"\b(?:1\s*(?:[-–]\s*й\s+)?|I\s+)при[её]м\b.*\b(?:2\s*(?:[-–]\s*й\s+)?|II\s+)при[её]м\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_TABLE_TROUBLESHOOTING_HEADER_RE = re.compile(
+    r"(?:вероятн\w*\s+причин|возможн\w*\s+причин|причина\s+неисправност|способ\s+устранен|"
+    r"метод\s+устранен|характер\s+неисправност|наименовани\w*\s+соединен|момент\w*\s+затяжк)",
+    re.IGNORECASE,
+)
+_SPARE_PART_NUMERIC_ONLY_RE = re.compile(
+    r"^[\d\s.,/±°%+\-–—]+(?:мм|см|н\s*[·•*.]?\s*м|кгс(?:\s*/\s*см\s*[2²]?)?|"
+    r"кпа|мпа|бар|град\w*|мин|час|сек|об/мин)?$",
+    re.IGNORECASE,
+)
+_SPARE_PART_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "или",
+        "для",
+        "при",
+        "под",
+        "над",
+        "без",
+        "через",
+        "после",
+        "перед",
+        "между",
+        "если",
+        "чтобы",
+        "также",
+        "только",
+        "более",
+        "менее",
+        "выше",
+        "ниже",
+        "ранее",
+        "двигатель",
+        "двигателя",
+        "двигателе",
+        "двигателю",
+        "холодном",
+        "горячем",
+        "необходимости",
+        "проверка",
+        "регулировка",
+        "затяжка",
+        "осмотр",
+        "замена",
+        "впускные",
+        "выпускные",
+        "температура",
+        "давление",
+        "момент",
+        "зазор",
+        "зазоры",
+    }
+)
+_REPLACEABLE_PART_NOUN_RE = re.compile(
+    r"\b(?:"
+    r"прокладк\w*|сальник\w*|манжет\w*|подшипник\w*|рем[её]?н\w*|фильтр\w*|фильтрующ\w*\s+элемент\w*|"
+    r"шайб\w*|болт\w*|гайк\w*|шпильк\w*|кольц\w*|клапан\w*|пружин\w*|вкладыш\w*|гильз\w*|порш[её]?н\w*|"
+    r"форсунк\w*|распылител\w*|свеч\w*|катушк\w*|термостат\w*|насос\w*|шланг\w*|патруб\w*|муфт\w*|"
+    r"шестерн\w*|цеп\w*|гидронатяжител\w*|натяжител\w*|успокоител\w*|башмак\w*|звездочк\w*|"
+    r"герметик\w*|смазк\w*|масл\w*|антифриз\w*|тосол\w*|крышк\w*|датчик\w*|щ[её]тк\w*|диск\w*|"
+    r"втулк\w*|пальц\w*|палец|сухар\w*|колпач\w*|плунжер\w*|толкател\w*|штанг\w*|коромысл\w*|"
+    r"генератор\w*|турбокомпрессор\w*|компрессор\w*|ролик\w*|шкив\w*|хомут\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+_REPAIR_PART_TRIGGER_RE = re.compile(
+    r"\b(?:замен(?:ить|ять|ите|яйте|е)|помен(?:ять|яйте)|"
+    r"установ(?:ить|ите)\s+нов(?:ый|ую|ое|ые|ого|ой|ых)|"
+    r"примен(?:ить|ять|ите)|нанес(?:ти|ите)\s+(?:анаэробн\w+\s+)?(?:герметик\w*|смазк\w*))\s+"
+    r"(?P<target>[а-яёa-z0-9\-./]+(?:\s+[а-яёa-z0-9\-./]+){0,4})\b",
+    re.IGNORECASE,
+)
+_SEALANT_BRAND_RE = re.compile(
+    r"\b(?:Loctite\s*\d{2,4}|Анатерм[\-\s]*\d+\w*|Унигерм[\-\s]*\d+\w*|УГ[\-\s]*\d+\w*)\b",
+    re.IGNORECASE,
+)
+_PART_CLAUSE_CUT_RE = re.compile(
+    r"(?:[,.;:()—–]|"
+    r"\s+(?:и\s+(?:провер|установ|затян|отрегулир|подтян|смаж|очист|промы|убед)|"
+    r"при\s+|после\s+|перед\s+|если\s+|моментом\s+|с\s+помощью\s+|до\s+|не\s+|для\s+этого\b|в\s+сборе\s+с\b))",
+    re.IGNORECASE,
+)
+_TRAILING_PART_PREP_RE = re.compile(
+    r"(?:\s+(?:со|с|в|во|на|к|по|из|от|до|для|или|и|а|но|при|под|над|без|их|его|ее|её))+$",
+    re.IGNORECASE,
+)
+
+
+def _collect_and_inherit_conditions(
+    work_sent: str,
+    sentences: Sequence[str],
+    s_idx: int,
+) -> tuple[str, list[str]]:
+    """Collect mandatory preconditions in work_sent and inherit non-conflicting setup/parent preconditions."""
+    item_conds: list[str] = []
+    for m in _MANDATORY_CONDITION_RE.finditer(work_sent):
+        cv = m.group(0).strip()
+        if cv.lower() not in {c.lower() for c in item_conds}:
+            item_conds.append(cv)
+
+    sent_stems = set(tokenize_and_stem(work_sent))
+    parent_sents: list[str] = []
+    if s_idx > 0 and sentences:
+        head_sent = sentences[0]
+        if not _CHECK_VERB_RE.search(head_sent) and not _REPAIR_CLASSIFICATION_RE.search(head_sent):
+            parent_sents.append(head_sent)
+        prev_sent = sentences[s_idx - 1]
+        if prev_sent not in parent_sents:
+            prev_is_setup = not _CHECK_VERB_RE.search(prev_sent) and not _REPAIR_CLASSIFICATION_RE.search(prev_sent)
+            prev_topic = set(tokenize_and_stem(prev_sent)) - _GENERIC_UNIT_STOP_STEMS
+            work_topic = sent_stems - _GENERIC_UNIT_STOP_STEMS
+            if prev_is_setup or len(prev_topic & work_topic) >= 2:
+                parent_sents.append(prev_sent)
+
+    inherited_conditions: list[str] = []
+    for p_sent in parent_sents:
+        for m in _MANDATORY_CONDITION_RE.finditer(p_sent):
+            cond_val = m.group(0).strip()
+            if cond_val and cond_val.lower() not in {c.lower() for c in inherited_conditions}:
+                inherited_conditions.append(cond_val)
+
+    out_sent = work_sent
+    for cond in inherited_conditions:
+        cond_low = cond.lower()
+        if cond_low in {c.lower() for c in item_conds}:
+            continue
+        work_low = out_sent.lower()
+        if cond_low in work_low:
+            item_conds.append(cond)
+            continue
+        if not re.search(
+            r"холодн\w*\s+двигател|прогрет\w*\s+двигател|остановлен\w*\s+двигател|"
+            r"неработающ\w*\s+двигател|не\s+разбирая",
+            cond_low,
+        ):
+            continue
+        is_thermal = bool(re.search(r"холодн\w*|горяч\w*|прогрет\w*", cond_low))
+        if is_thermal and re.search(r"холодн\w*|горяч\w*|прогрет\w*", work_low):
+            continue
+        is_stopped = bool(re.search(r"остановлен\w*|неработающ\w*", cond_low))
+        if is_stopped and re.search(r"остановлен\w*|неработающ\w*|работающ\w*|заглушен\w*", work_low):
+            continue
+        out_sent = f"{out_sent.rstrip('.')} ({cond})."
+        item_conds.append(cond)
+    return out_sent, item_conds
+
+
+def _extract_intact_multistage_blocks(prose_text: str, raw_chunk_text: str = "") -> list[tuple[str, str]]:
+    """Extract (clean_text, verbatim_quote) pairs for complete multi-stage tightening sequences."""
+    if not _MULTI_STAGE_TIGHTENING_RE.search(prose_text):
+        return []
+    lines = [ln.strip() for ln in prose_text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    stage_line_re = re.compile(
+        r"\b(?:[1-4]\s*(?:[-–]\s*й\s+)?|I{1,3}\s+|IV\s+)при[её]м\b",
+        re.IGNORECASE,
+    )
+    stage_indices = [idx for idx, ln in enumerate(lines) if stage_line_re.search(ln)]
+    if not stage_indices:
+        return []
+
+    first_idx = stage_indices[0]
+    last_idx = stage_indices[-1]
+    start_idx = first_idx
+    if first_idx > 0 and re.search(r"(?:затяж|затян|болт|гайк|крышк|головк)", lines[first_idx - 1], re.IGNORECASE):
+        start_idx = first_idx - 1
+
+    block = normalize_oem_text(" ".join(lines[start_idx : last_idx + 1])).strip()
+    if not (24 <= len(block) <= 560 and _MULTI_STAGE_TIGHTENING_RE.search(block)):
+        return []
+
+    quote = block
+    if raw_chunk_text:
+        head_tok = lines[start_idx][: min(32, len(lines[start_idx]))]
+        tail_tok = lines[last_idx][-min(32, len(lines[last_idx])) :]
+        s_pos = raw_chunk_text.find(head_tok)
+        if s_pos >= 0:
+            e_pos = raw_chunk_text.find(tail_tok, s_pos)
+            if e_pos >= s_pos:
+                raw_slice = raw_chunk_text[s_pos : e_pos + len(tail_tok)].strip()
+                if 24 <= len(raw_slice) <= 600:
+                    quote = raw_slice
+                    block = normalize_oem_text(re.sub(r"\s+", " ", raw_slice)).strip()
+    return [(block, quote)]
+
+
+def _extract_troubleshooting_table_repairs(allowed_no_hdr: str) -> list[tuple[str, str]]:
+    """Extract (action_cell, raw_row_line) pairs from Markdown troubleshooting tables."""
+    results: list[tuple[str, str]] = []
+    for raw_line in allowed_no_hdr.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|") or line.count("|") < 3:
+            continue
+        if re.fullmatch(r"[\s|:\-–—]+", line):
+            continue
+        if _TABLE_TROUBLESHOOTING_HEADER_RE.search(line):
+            continue
+        cells = [normalize_oem_text(c).strip() for c in line.strip("|").split("|")]
+        non_empty = [c for c in cells if c and not re.fullmatch(r"\d+[.)]?", c)]
+        if len(non_empty) < 2:
+            continue
+        # Find the remedy/action cell (prefer rightmost cell carrying an executable repair verb).
+        action_idx = -1
+        for idx in range(len(non_empty) - 1, -1, -1):
+            cell = non_empty[idx]
+            if _REPAIR_CLASSIFICATION_RE.search(cell) and not _CAUSE_NOUN_START_RE.match(
+                normalize_for_matching(cell)
+            ):
+                action_idx = idx
+                break
+        if action_idx < 0:
+            continue
+        action_cell = non_empty[action_idx].strip(" ;.")
+        if len(action_cell) < 8:
+            continue
+        cause_parts = [non_empty[i].strip(" ;.") for i in range(len(non_empty)) if i != action_idx]
+        cause_text = "; ".join(p for p in cause_parts if len(p) >= 4)
+        if cause_text and len(tokenize_and_stem(action_cell)) <= 3:
+            candidate_text = f"{action_cell} ({cause_text})."
+        else:
+            candidate_text = f"{action_cell}."
+        results.append((candidate_text, line))
+    return results
+
+
 class GroundingVerifier(VerifierPort):
     """Canonical grounding, proof, conflict, and verified-check extraction verifier."""
 
@@ -1967,6 +2331,7 @@ class GroundingVerifier(VerifierPort):
             ref.verbatim_quote,
             claim_text or ref.verbatim_quote,
             chunk.text,
+            header_hint=chunk.breadcrumb,
         )
         if not is_verbatim:
             codes.append("MISSING_VERBATIM_QUOTE")
@@ -2091,11 +2456,21 @@ class GroundingVerifier(VerifierPort):
         printed_pages = _extract_chunk_printed_pages(chunk)
         src_no_hdr = _strip_chunk_printed_page_headers(scoped_src, printed_pages)
         src_norm_qty = normalize_pdf_source_quantities(normalize_for_matching(src_no_hdr))
-        source_qtys = extract_quantities(src_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+        source_qtys = extract_quantities(
+            src_no_hdr,
+            allow_table_header_inheritance=True,
+            is_source_text=True,
+            header_hint=chunk.breadcrumb,
+        )
 
         excluded_no_hdr = _strip_chunk_printed_page_headers(excluded_src, printed_pages)
         excluded_norm = normalize_pdf_source_quantities(normalize_for_matching(excluded_no_hdr))
-        excluded_qtys = extract_quantities(excluded_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+        excluded_qtys = extract_quantities(
+            excluded_no_hdr,
+            allow_table_header_inheritance=True,
+            is_source_text=True,
+            header_hint=chunk.breadcrumb,
+        )
 
         foreign_group_qtys: list[QuantitySpec] = []
         foreign_group_norms: list[str] = []
@@ -2104,7 +2479,12 @@ class GroundingVerifier(VerifierPort):
                 o_norm = normalize_pdf_source_quantities(normalize_for_matching(other.text))
                 foreign_group_norms.append(o_norm)
                 foreign_group_qtys.extend(
-                    extract_quantities(other.text, allow_table_header_inheritance=True, is_source_text=True)
+                    extract_quantities(
+                        other.text,
+                        allow_table_header_inheritance=True,
+                        is_source_text=True,
+                        header_hint=other.breadcrumb,
+                    )
                 )
 
         # Inline page binding.
@@ -2183,6 +2563,12 @@ class GroundingVerifier(VerifierPort):
         src_actions = {
             cat for cat, pat in _REPAIR_ACTION_CATEGORIES.items() if pat.search(normalize_for_matching(scoped_src))
         }
+        # Split torque-table chunks carry tightening semantics via breadcrumb or extracted torque quantities.
+        if (
+            any(q.unit in {"torque_nm", "torque_kgfm"} for q in source_qtys)
+            or _REPAIR_ACTION_CATEGORIES["tighten"].search(normalize_for_matching(chunk.breadcrumb))
+        ):
+            src_actions.add("tighten")
         unsupported_actions = sorted(claim_actions - src_actions)
         if unsupported_actions:
             codes.append("UNAPPLICABLE_PROCEDURE")
@@ -2418,6 +2804,9 @@ class GroundingVerifier(VerifierPort):
                     if _is_toc_chunk(ch):
                         codes.append("TOC_OR_GENERIC_CITATION")
                         warnings.append(f"Фрагмент {ch.chunk_id} является оглавлением/содержанием.")
+                    elif is_garbled_table_text(ch.text):
+                        codes.append("UNAPPLICABLE_PROCEDURE")
+                        warnings.append(f"Фрагмент {ch.chunk_id} содержит нераспознанную искажённую таблицу.")
                     elif _is_generic_maintenance_without_unit(ch, ml):
                         codes.append("TOC_OR_GENERIC_CITATION")
                         warnings.append(
@@ -2493,7 +2882,12 @@ class GroundingVerifier(VerifierPort):
                     ch_stems = set(tokenize_and_stem(allowed_src))
                     ch_no_hdr = _strip_chunk_printed_page_headers(allowed_src, _extract_chunk_printed_pages(ch))
                     ch_norm_qty = normalize_pdf_source_quantities(normalize_for_matching(ch_no_hdr))
-                    ch_qtys = extract_quantities(ch_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+                    ch_qtys = extract_quantities(
+                        ch_no_hdr,
+                        allow_table_header_inheritance=True,
+                        is_source_text=True,
+                        header_hint=ch.breadcrumb,
+                    )
                     cond_qtys = extract_quantities(cond, allow_table_header_inheritance=False)
                     qtys_ok = all(_quantity_supported_by_source(q, ch_qtys, ch_norm_qty) for q in cond_qtys)
                     stems_ok = not cond_stems or cond_stems.issubset(ch_stems)
@@ -2521,6 +2915,8 @@ class GroundingVerifier(VerifierPort):
         raw_texts: list[str] = []
         for ch in chunks:
             if not (ch.engine_group == group and ch.provenance_verified and ch.citation_eligible):
+                continue
+            if _is_toc_chunk(ch) or is_garbled_table_text(ch.text):
                 continue
             if group == "G4" and check_g4_text_applicability(ch.text, canonical):
                 continue
@@ -2609,7 +3005,12 @@ class GroundingVerifier(VerifierPort):
         for other in all_retrieved:
             if other.engine_group != engine_group:
                 o_norm = normalize_pdf_source_quantities(normalize_for_matching(other.text))
-                o_qtys = extract_quantities(other.text, allow_table_header_inheritance=True, is_source_text=True)
+                o_qtys = extract_quantities(
+                    other.text,
+                    allow_table_header_inheritance=True,
+                    is_source_text=True,
+                    header_hint=other.breadcrumb,
+                )
                 foreign_group_specs.append((o_qtys, o_norm))
 
         for cq in qtys:
@@ -2621,14 +3022,24 @@ class GroundingVerifier(VerifierPort):
                 if ch.numeric_norms_eligible:
                     a_no_hdr = _strip_chunk_printed_page_headers(a_src, printed)
                     a_norm = normalize_pdf_source_quantities(normalize_for_matching(a_no_hdr))
-                    a_qtys = extract_quantities(a_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+                    a_qtys = extract_quantities(
+                        a_no_hdr,
+                        allow_table_header_inheritance=True,
+                        is_source_text=True,
+                        header_hint=ch.breadcrumb,
+                    )
                     if _quantity_supported_by_source(cq, a_qtys, a_norm):
                         supported_any = True
                         break
                 if excl_src.strip():
                     e_no_hdr = _strip_chunk_printed_page_headers(excl_src, printed)
                     e_norm = normalize_pdf_source_quantities(normalize_for_matching(e_no_hdr))
-                    e_qtys = extract_quantities(e_no_hdr, allow_table_header_inheritance=True, is_source_text=True)
+                    e_qtys = extract_quantities(
+                        e_no_hdr,
+                        allow_table_header_inheritance=True,
+                        is_source_text=True,
+                        header_hint=ch.breadcrumb,
+                    )
                     if _quantity_supported_by_source(cq, e_qtys, e_norm):
                         excluded_any = True
             if not supported_any:
@@ -3436,14 +3847,12 @@ class GroundingVerifier(VerifierPort):
                 continue
             if chunk.chunk_id in conflicted_chunk_ids:
                 continue
-            if _is_toc_chunk(chunk) or _is_generic_maintenance_without_unit(chunk, ml):
+            if _is_toc_chunk(chunk) or is_garbled_table_text(chunk.text) or _is_generic_maintenance_without_unit(
+                chunk, ml
+            ):
                 continue
             # Never synthesize partial inspection steps from multi-stage tightening sequences or raw pipe table rows.
-            if re.search(
-                r"\b1\s*(?:[-–]\s*й\s+)?при[её]м\b.*\b2\s*(?:[-–]\s*й\s+)?при[её]м\b",
-                chunk.text,
-                re.IGNORECASE | re.DOTALL,
-            ):
+            if _MULTI_STAGE_TIGHTENING_RE.search(chunk.text):
                 continue
 
             allowed_text, _ = _partition_source_clauses_for_submodel(chunk.text, canonical, group)
@@ -3522,56 +3931,7 @@ class GroundingVerifier(VerifierPort):
 
                 # Collect preconditions present in work_sent, inheriting non-conflicting preconditions only from
                 # a section heading or immediately preceding setup/same-topic sentence.
-                item_conds: list[str] = []
-                for m in _MANDATORY_CONDITION_RE.finditer(work_sent):
-                    cv = m.group(0).strip()
-                    if cv.lower() not in {c.lower() for c in item_conds}:
-                        item_conds.append(cv)
-
-                parent_sents: list[str] = []
-                if s_idx > 0:
-                    head_sent = sentences[0]
-                    if not _CHECK_VERB_RE.search(head_sent) and not _REPAIR_CLASSIFICATION_RE.search(head_sent):
-                        parent_sents.append(head_sent)
-                    prev_sent = sentences[s_idx - 1]
-                    if prev_sent not in parent_sents:
-                        prev_is_setup = not _CHECK_VERB_RE.search(prev_sent) and not _REPAIR_CLASSIFICATION_RE.search(
-                            prev_sent
-                        )
-                        prev_topic = set(tokenize_and_stem(prev_sent)) - _GENERIC_UNIT_STOP_STEMS
-                        work_topic = sent_stems - _GENERIC_UNIT_STOP_STEMS
-                        if prev_is_setup or len(prev_topic & work_topic) >= 2:
-                            parent_sents.append(prev_sent)
-
-                inherited_conditions: list[str] = []
-                for p_sent in parent_sents:
-                    for m in _MANDATORY_CONDITION_RE.finditer(p_sent):
-                        cond_val = m.group(0).strip()
-                        if cond_val and cond_val.lower() not in {c.lower() for c in inherited_conditions}:
-                            inherited_conditions.append(cond_val)
-
-                for cond in inherited_conditions:
-                    cond_low = cond.lower()
-                    if cond_low in {c.lower() for c in item_conds}:
-                        continue
-                    work_low = work_sent.lower()
-                    if cond_low in work_low:
-                        item_conds.append(cond)
-                        continue
-                    if not re.search(
-                        r"холодн\w*\s+двигател|прогрет\w*\s+двигател|остановлен\w*\s+двигател|"
-                        r"неработающ\w*\s+двигател|не\s+разбирая",
-                        cond_low,
-                    ):
-                        continue
-                    is_thermal = bool(re.search(r"холодн\w*|горяч\w*|прогрет\w*", cond_low))
-                    if is_thermal and re.search(r"холодн\w*|горяч\w*|прогрет\w*", work_low):
-                        continue
-                    is_stopped = bool(re.search(r"остановлен\w*|неработающ\w*", cond_low))
-                    if is_stopped and re.search(r"остановлен\w*|неработающ\w*|работающ\w*|заглушен\w*", work_low):
-                        continue
-                    work_sent = f"{work_sent.rstrip('.')} ({cond})."
-                    item_conds.append(cond)
+                work_sent, item_conds = _collect_and_inherit_conditions(work_sent, sentences, s_idx)
 
                 # Skip if numeric norms exist on a chunk whose OCR numeric confidence failed.
                 if (
@@ -3611,3 +3971,302 @@ class GroundingVerifier(VerifierPort):
 
         candidates.sort(key=lambda entry: (entry[0], entry[1]))
         return [item for _, _, item in candidates]
+
+    def extract_verified_repair_actions(
+        self,
+        engine_model: str,
+        ml: MLDiagnosis,
+        retrieved_chunks: list[EvidenceChunk],
+        conflicts: list[SourceConflict],
+        *,
+        finding_query: str | None = None,
+    ) -> list[GroundedItem]:
+        """Extract independently attested F7 repair GroundedItems (prose, intact multi-stage, troubleshooting rows)."""
+        canonical = normalize_engine_model(engine_model)
+        group = resolve_engine_group(canonical)
+
+        if ml.status != "anomaly" or not ml.anomaly_type:
+            return []
+        if self._registry.get_capability_status(canonical, ml.anomaly_type) != CapabilityStatus.SUPPORTED_IN_MANUAL:
+            return []
+
+        all_conflicts = self._merge_conflicts(canonical, retrieved_chunks, conflicts)
+        conflicted_chunk_ids: set[str] = set()
+        conflicted_topic_stem_sets: list[set[str]] = []
+        for conflict in all_conflicts:
+            conflicted_chunk_ids.add(conflict.source_a.chunk_id)
+            conflicted_chunk_ids.add(conflict.source_b.chunk_id)
+            topic_stems = _conflict_topic_stems(
+                conflict.source_a.verbatim_quote,
+                engine_model=canonical,
+                engine_group=group,
+            ) | _conflict_topic_stems(
+                conflict.source_b.verbatim_quote,
+                engine_model=canonical,
+                engine_group=group,
+            )
+            if topic_stems:
+                conflicted_topic_stem_sets.append(topic_stems)
+
+        unit_stems = _target_unit_stems(ml)
+        finding_stems = {
+            s
+            for s in tokenize_and_stem(finding_query or "")
+            if s not in _GENERIC_UNIT_STOP_STEMS and len(s) >= 3
+        }
+        all_topic_stems = unit_stems | finding_stems
+        candidates: list[tuple[int, int, int, int, GroundedItem]] = []
+        seen_texts: set[str] = set()
+
+        def _try_register(
+            work_sent: str,
+            quote_sent: str,
+            item_conds: list[str],
+            chunk: EvidenceChunk,
+            ch_idx: int,
+        ) -> None:
+            clean_text = work_sent.strip()
+            if not clean_text:
+                return
+            if not clean_text.endswith("."):
+                clean_text = f"{clean_text}."
+            if classify_grounded_item_kind(clean_text) != "repair_action":
+                return
+
+            sent_topic_stems = _conflict_topic_stems(
+                clean_text,
+                engine_model=canonical,
+                engine_group=group,
+            )
+            if any(len(sent_topic_stems & c_stems) >= 2 for c_stems in conflicted_topic_stem_sets):
+                return
+
+            sent_stems = set(tokenize_and_stem(clean_text))
+            unit_ov = len(sent_stems & unit_stems) if unit_stems else 1
+            finding_ov = len(sent_stems & finding_stems) if finding_stems else 0
+            if all_topic_stems and (unit_ov + finding_ov) == 0:
+                return
+
+            qtys = extract_quantities(clean_text, allow_table_header_inheritance=False)
+            if qtys and not chunk.numeric_norms_eligible:
+                return
+
+            ref = chunk.to_ticket_reference(verbatim_quote=quote_sent)
+            item = GroundedItem(
+                text=clean_text,
+                references=[ref],
+                item_kind="repair_action",
+                required_conditions=item_conds,
+            )
+            _, repair_codes, _ = self._verify_grounded_item(
+                item,
+                expected_kinds={"repair_action"},
+                engine_model=canonical,
+                engine_group=group,
+                chunk_map={chunk.chunk_id: chunk},
+                all_retrieved=retrieved_chunks,
+                ml=ml,
+                enforce_ticket_gates=True,
+            )
+            if repair_codes:
+                return
+
+            dedup_key = normalize_for_matching(item.text)
+            if dedup_key in seen_texts:
+                return
+            seen_texts.add(dedup_key)
+            candidates.append((-finding_ov, -unit_ov, 0 if qtys else 1, ch_idx, item))
+
+        for ch_idx, chunk in enumerate(retrieved_chunks):
+            if chunk.engine_group != group or not (chunk.provenance_verified and chunk.citation_eligible):
+                continue
+            if chunk.manual not in OFFICIAL_MANUAL_CITATIONS:
+                continue
+            if chunk.chunk_id in conflicted_chunk_ids:
+                continue
+            if (
+                _is_toc_chunk(chunk)
+                or is_garbled_table_text(chunk.text)
+                or _is_generic_maintenance_without_unit(chunk, ml)
+            ):
+                continue
+
+            allowed_text, _ = _partition_source_clauses_for_submodel(chunk.text, canonical, group)
+            if not allowed_text.strip():
+                continue
+            allowed_no_hdr = _strip_chunk_printed_page_headers(allowed_text, _extract_chunk_printed_pages(chunk))
+            prose_no_tables = "\n".join(ln for ln in allowed_no_hdr.splitlines() if "|" not in ln).strip()
+
+            # Path A: Intact multi-stage tightening sequences (never truncated to a single stage).
+            if prose_no_tables and _MULTI_STAGE_TIGHTENING_RE.search(prose_no_tables):
+                for block, quote_slice in _extract_intact_multistage_blocks(prose_no_tables, chunk.text):
+                    conds = [m.group(0).strip() for m in _MANDATORY_CONDITION_RE.finditer(block)]
+                    conds = list(dict.fromkeys(conds))
+                    _try_register(block, quote_slice, conds, chunk, ch_idx)
+                continue
+
+            # Path B: Actionable prose repair procedures (optionally pairing immediate torque/spec continuation).
+            if prose_no_tables:
+                sentences = _split_source_sentences(prose_no_tables)
+                norm_allowed = normalize_oem_text(allowed_no_hdr)
+                for s_idx, sent in enumerate(sentences):
+                    clean_sent = normalize_oem_text(sent).strip()
+                    if len(clean_sent) < 16 or len(clean_sent) > 460 or clean_sent.endswith(":"):
+                        continue
+                    if _PDF_CHROME_LINE_RE.match(clean_sent):
+                        continue
+                    if _CAUSE_NOUN_START_RE.match(normalize_for_matching(clean_sent)):
+                        continue
+                    if not _REPAIR_CLASSIFICATION_RE.search(clean_sent):
+                        continue
+
+                    work_sent = clean_sent
+                    quote_sent = clean_sent
+                    if s_idx + 1 < len(sentences):
+                        nxt = normalize_oem_text(sentences[s_idx + 1]).strip()
+                        if (
+                            re.match(
+                                r"^(?:момент\w*\s+затяжк\w*|затян\w*|доверн\w*|зазор\w*\s+должн\w*|"
+                                r"повторн\w*\s+установк\w*|нанес\w*\s+герметик)",
+                                nxt,
+                                re.IGNORECASE,
+                            )
+                            and len(work_sent) + len(nxt) + 2 <= 460
+                            and f"{quote_sent.rstrip('.')}. {nxt}" in norm_allowed
+                        ):
+                            work_sent = f"{work_sent.rstrip('.')}. {nxt.rstrip('.')}."
+                            quote_sent = f"{quote_sent.rstrip('.')}. {nxt}"
+
+                    work_sent, item_conds = _collect_and_inherit_conditions(work_sent, sentences, s_idx)
+                    _try_register(work_sent, quote_sent, item_conds, chunk, ch_idx)
+
+            # Path C: Structured troubleshooting table rows (cause -> repair action).
+            if "|" in allowed_no_hdr:
+                for table_action_text, raw_row_line in _extract_troubleshooting_table_repairs(allowed_no_hdr):
+                    conds = [m.group(0).strip() for m in _MANDATORY_CONDITION_RE.finditer(table_action_text)]
+                    conds = list(dict.fromkeys(conds))
+                    _try_register(table_action_text, raw_row_line, conds, chunk, ch_idx)
+
+        candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
+        return [item for _, _, _, _, item in candidates]
+
+    def extract_verified_spare_parts(
+        self,
+        engine_model: str,
+        retrieved_chunks: Sequence[EvidenceChunk],
+        *,
+        operations: Sequence[GroundedItem] = (),
+        candidate_parts: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Extract or strictly filter F7 spare parts/consumables grounded in cited applicable manual chunks."""
+        canonical = normalize_engine_model(engine_model)
+        group = resolve_engine_group(canonical)
+
+        eligible_chunks: list[EvidenceChunk] = []
+        for ch in retrieved_chunks:
+            if ch.engine_group != group or not (ch.provenance_verified and ch.citation_eligible):
+                continue
+            if ch.manual not in OFFICIAL_MANUAL_CITATIONS:
+                continue
+            if _is_toc_chunk(ch) or is_garbled_table_text(ch.text):
+                continue
+            if group == "G4" and check_g4_text_applicability(ch.text, canonical):
+                continue
+            eligible_chunks.append(ch)
+
+        if operations:
+            op_chunk_ids = {ref.chunk_id for op in operations for ref in op.references}
+            scoped_chunks = [ch for ch in eligible_chunks if ch.chunk_id in op_chunk_ids]
+        else:
+            scoped_chunks = eligible_chunks
+
+        if not scoped_chunks:
+            return []
+
+        allowed_per_chunk: list[tuple[EvidenceChunk, str, set[str]]] = []
+        for ch in scoped_chunks:
+            allowed_txt, _ = _partition_source_clauses_for_submodel(ch.text, canonical, group)
+            if allowed_txt.strip():
+                allowed_per_chunk.append((ch, allowed_txt, set(tokenize_and_stem(allowed_txt))))
+        if not allowed_per_chunk:
+            return []
+
+        allowed_joined = "\n".join(txt for _, txt, _ in allowed_per_chunk)
+        allowed_joined_norm = re.sub(r"\s+", " ", normalize_for_matching(allowed_joined))
+        scoped_chunk_objs = [ch for ch, _, _ in allowed_per_chunk]
+
+        def _is_part_grounded(raw_part: str, *, require_whole_phrase: bool = False) -> bool:
+            part = re.sub(r"\s+", " ", (raw_part or "").strip(" .,;:-–—"))
+            if len(part) < 4 or len(part) > 120:
+                return False
+            norm_part = normalize_for_matching(part)
+            skus = [m.group(0) for m in PART_SKU_RE.finditer(part)]
+            if not skus and _SPARE_PART_NUMERIC_ONLY_RE.fullmatch(norm_part):
+                return False
+            if norm_part in _SPARE_PART_STOPWORDS:
+                return False
+            if " " not in norm_part and _EXECUTABLE_ACTION_VERB_RE.fullmatch(norm_part):
+                return False
+            if _has_confirmed_defect_claim(part):
+                return False
+            p_sub, p_cross = _detect_engine_violations(part, canonical, group)
+            if p_sub or p_cross:
+                return False
+            if _find_ungrounded_foreign_entities(part, scoped_chunk_objs, ml=None):
+                return False
+            for sku in skus:
+                if sku not in allowed_joined:
+                    return False
+            if require_whole_phrase and not skus:
+                if not re.search(rf"(?<![а-яёa-z0-9]){re.escape(norm_part)}(?![а-яёa-z0-9])", allowed_joined_norm):
+                    return False
+            p_stems = [s for s in dict.fromkeys(tokenize_and_stem(part)) if len(s) >= 3]
+            if not p_stems and not skus:
+                return False
+            if not p_stems:
+                return True
+            req = len(p_stems) if len(p_stems) <= 2 else max(2, int(round(0.70 * len(p_stems))))
+            return any(sum(1 for s in p_stems if s in ch_stems) >= req for _, _, ch_stems in allowed_per_chunk)
+
+        if candidate_parts is not None:
+            accepted: list[str] = []
+            seen: set[str] = set()
+            for raw in candidate_parts:
+                cleaned = re.sub(r"\s+", " ", (raw or "").strip(" .,;:-–—"))
+                key = normalize_for_matching(cleaned)
+                if cleaned and key not in seen and _is_part_grounded(cleaned):
+                    seen.add(key)
+                    accepted.append(cleaned)
+            return accepted
+
+        # Deterministic extraction strictly from repair operations (or cited applicable passages).
+        scan_texts = [op.text for op in operations] if operations else [txt for _, txt, _ in allowed_per_chunk]
+        extracted: list[str] = []
+        seen_keys: set[str] = set()
+
+        def _try_add(part_raw: str) -> None:
+            cleaned = re.sub(r"\s+", " ", part_raw.strip(" .,;:-–—()"))
+            cleaned = _TRAILING_PART_PREP_RE.sub("", cleaned).strip(" .,;:-–—()")
+            if not cleaned:
+                return
+            key = normalize_for_matching(cleaned)
+            if key in seen_keys:
+                return
+            if _is_part_grounded(cleaned, require_whole_phrase=True):
+                seen_keys.add(key)
+                extracted.append(cleaned)
+
+        for txt in scan_texts:
+            for m in _REPAIR_PART_TRIGGER_RE.finditer(txt):
+                raw_target = m.group("target")
+                cut_target = _PART_CLAUSE_CUT_RE.split(raw_target, maxsplit=1)[0].strip()
+                for sub_part in re.split(r"\s+или\s+", cut_target, flags=re.IGNORECASE):
+                    sub_clean = _TRAILING_PART_PREP_RE.sub("", sub_part.strip()).strip()
+                    if _REPLACEABLE_PART_NOUN_RE.search(sub_clean):
+                        _try_add(sub_clean)
+            for sm in _SEALANT_BRAND_RE.finditer(txt):
+                _try_add(sm.group(0))
+            for sku_m in PART_SKU_RE.finditer(txt):
+                _try_add(sku_m.group(0))
+
+        return extracted

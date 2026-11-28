@@ -608,3 +608,199 @@ def test_official_ocr_v2_yamz236_main_bearing_caps_p41_vs_p248_conflict_detectio
         == expected_pair
     ]
     assert matched, "Expected SourceConflict pairing exact pages G1-YAMZ236M2-REP:p41 and G1-YAMZ236M2-REP:p248"
+
+
+def test_official_ocr_v2_p56_vs_p286_tables_f7_and_holdout_5_variants() -> None:
+    """Official-index regression covering p56/p286, N·m/split tables, split angles, TOC/garbled zero-leak, and F7."""
+    raw_dir = os.environ.get("DM_OFFICIAL_INDEX_DIR", "").strip()
+    if not raw_dir:
+        pytest.skip("DM_OFFICIAL_INDEX_DIR is not set (official closed PDFs/index are kept outside Git)")
+
+    import re
+
+    from contracts.models import (
+        GroundedItem,
+        MLDiagnosis,
+        PriorityRationale,
+        StructuredDiagnosticSections,
+        TicketDraft,
+        compute_ml_fact_hash,
+    )
+    from rag.index_store import IndexStore
+    from rag.retriever import BM25ManualRetriever
+    from rag.text_norm import is_garbled_table_text, is_toc_chunk
+    from rag.verifier import GroundingVerifier, extract_quantities
+
+    store = IndexStore.load(Path(raw_dir), verify_integrity=True)
+    retriever = BM25ManualRetriever(store)
+    verifier = GroundingVerifier()
+
+    # 1. G1-REP p.56 vs p.286: exactly 1 numeric conflict (horizontal/tie bolts 88-118 vs 100-120), 0 vertical FPs.
+    c_56_286 = [
+        c
+        for c in store.chunks
+        if c.document_id == "G1-YAMZ236M2-REP" and c.pdf_page in {56, 286} and c.citation_eligible
+    ]
+    cf_56_286 = verifier.detect_source_conflicts("ЯМЗ-236М2", c_56_286)
+    assert len(cf_56_286) == 1
+    assert cf_56_286[0].conflict_kind == "numeric"
+    assert {(cf_56_286[0].source_a.pdf_page, cf_56_286[0].source_b.pdf_page)} <= {(56, 286), (286, 56)}
+
+    # 2. G1-OP p.6 is technical specs (not TOC); zero TOC/garbled leaks across independent 5-variant queries.
+    op_p6 = [c for c in store.chunks if c.document_id == "G1-YAMZ236M2-OP" and c.pdf_page == 6]
+    assert op_p6 and all(not is_toc_chunk(c.text, c.breadcrumb) for c in op_p6)
+
+    variant_queries = (
+        ("ЯМЗ-236М2", "F08", "Проверка совпадения установочных меток муфты опережения впрыскивания ТНВД"),
+        ("ЯМЗ-536", "F01", "Проверка и регулировка тепловых зазоров в механизме газораспределения"),
+        ("ЗМЗ-5234.10", "F05", "Шум подшипника генератора проверка и замена генератора"),
+        ("ЗМЗ-40904.10", "F14", "Проверка и замена цепи привода распределительных валов и гидронатяжителя"),
+        ("ЗМЗ-40905.10", "F13", "Проверка давления топлива в топливной рампе и форсунок"),
+    )
+    for eng, fc, q in variant_queries:
+        res = retriever.search(eng, q, fault_code=fc, top_k=6)
+        assert res.chunks, f"Expected non-empty results for {eng}/{fc}"
+        assert all(not is_toc_chunk(c.text, c.breadcrumb) for c in res.chunks)
+        assert all(not is_garbled_table_text(c.text) for c in res.chunks)
+
+    # 3. Out-of-scope query on G3 returns clean LOW_LEXICAL_COVERAGE refusal; G3 coolant temp has 0 false conflicts.
+    res_oos = retriever.search("ЗМЗ-5234.10", "Объем трансмиссионного масла коробки передач ЗМЗ-5234.10", top_k=6)
+    assert res_oos.chunks == [] and res_oos.coverage_refusal_reason == "LOW_LEXICAL_COVERAGE"
+
+    res_g3_temp = retriever.search(
+        "ЗМЗ-5234.10",
+        "Температура охлаждающей жидкости и неисправности системы охлаждения ЗМЗ-5234.10",
+        fault_code="F03",
+        top_k=6,
+    )
+    assert verifier.detect_source_conflicts("ЗМЗ-5234.10", res_g3_temp.chunks) == []
+
+    # 4. N·m-only torque table (G2-REP pp.584-587), split pipe table (G4-COMB pp.230-232), split angle (G2-REP p.390).
+    g2_tbl_chunks = [
+        c
+        for c in store.chunks
+        if c.document_id == "G2-YAMZ536-REP" and c.pdf_page in {584, 585, 586, 587} and "|" in c.text
+    ]
+    assert len(g2_tbl_chunks) >= 4
+    for ch in g2_tbl_chunks:
+        qtys = extract_quantities(
+            ch.text, allow_table_header_inheritance=True, is_source_text=True, header_hint=ch.breadcrumb
+        )
+        assert any(q.unit == "torque_nm" for q in qtys), f"No torque_nm extracted on {ch.chunk_id}"
+
+    g4_pipe_chunks = [
+        c
+        for c in store.chunks
+        if c.document_id == "G4-ZMZ409-COMB" and c.pdf_page in {230, 231, 232} and "|" in c.text
+    ]
+    assert len(g4_pipe_chunks) >= 10
+    for ch in g4_pipe_chunks:
+        qtys = extract_quantities(
+            ch.text, allow_table_header_inheritance=True, is_source_text=True, header_hint=ch.breadcrumb
+        )
+        assert any(q.unit == "torque_nm" for q in qtys), f"No torque_nm extracted on {ch.chunk_id}"
+
+    c390 = next(c for c in store.chunks if c.chunk_id == "G2-YAMZ536-REP-P0390-C01")
+    ang_qtys = [
+        q
+        for q in extract_quantities(
+            c390.text, allow_table_header_inheritance=True, is_source_text=True, header_hint=c390.breadcrumb
+        )
+        if q.unit == "angle_deg"
+    ]
+    assert any(abs(q.low - 175.0) < 1e-6 and abs(q.high - 185.0) < 1e-6 for q in ang_qtys)
+
+    # Verify G2-REP p.585 row passes verify_answer end-to-end.
+    c585 = next(c for c in g2_tbl_chunks if c.pdf_page == 585)
+    row585 = next(
+        ln.strip()
+        for ln in c585.text.splitlines()
+        if ln.strip().startswith("|") and re.search(r"\d+\s*[-–]\s*\d+", ln)
+    )
+    cells585 = [p.strip() for p in row585.strip("|").split("|") if p.strip()]
+    m585 = re.search(r"(\d+(?:[.,]\d+)?\s*[-–]\s*\d+(?:[.,]\d+)?)", row585)
+    assert m585 is not None
+    ref585 = c585.to_ticket_reference(verbatim_quote=row585)
+    v585 = verifier.verify_answer(
+        "ЯМЗ-536",
+        StructuredDiagnosticSections(
+            observations=[],
+            engineering_hypotheses=[],
+            manual_checks=[],
+            manual_repair_actions=[
+                GroundedItem(
+                    text=f"Затянуть {cells585[0]} моментом {m585.group(1)} Н·м.",
+                    references=[ref585],
+                    item_kind="repair_action",
+                    required_conditions=[],
+                )
+            ],
+            citations=[ref585],
+            limitations=[],
+            source_conflicts=[],
+        ),
+        [c585],
+        [],
+        ml=None,
+    )
+    assert v585.passed is True, v585.error_codes
+
+    # 5. F7 repair extraction + grounded spare parts pass full verify_ticket_draft on G3+F05, while G3+F14/G2+F06 -> [].
+    ml_g3_f05 = MLDiagnosis(
+        vehicle_id="TEST-G3-F05",
+        session_id="S-G3-F05",
+        status="anomaly",
+        anomaly_score=0.89,
+        anomaly_type="F05",
+        anomaly_title="Неисправность генератора",
+        description="Шум подшипника генератора",
+        confidence=0.86,
+        signal_quality="good",
+        model_version="mock-v1",
+    )
+    r_g3_f05 = retriever.search(
+        "ЗМЗ-5234.10",
+        "Неисправность генератора шум подшипника генератора заменить",
+        fault_code="F05",
+        top_k=8,
+    )
+    reps_g3_f05 = verifier.extract_verified_repair_actions("ЗМЗ-5234.10", ml_g3_f05, r_g3_f05.chunks, [])
+    assert reps_g3_f05, "Expected verified F7 repair actions for G3+F05"
+    top_ops = reps_g3_f05[:2]
+    parts_g3_f05 = verifier.extract_verified_spare_parts("ЗМЗ-5234.10", r_g3_f05.chunks, operations=top_ops)
+    refs_g3_f05 = [r for op in top_ops for r in op.references]
+    draft_g3_f05 = TicketDraft(
+        draft_id="drf-g3-f05",
+        draft_version=1,
+        version_hash="0" * 64,
+        chat_id="chat-g3-f05",
+        context_version=1,
+        vehicle_id=ml_g3_f05.vehicle_id,
+        session_id=ml_g3_f05.session_id,
+        anomaly_type="F05",
+        ml_fact_hash=compute_ml_fact_hash(ml_g3_f05),
+        urgency="high",
+        urgency_rationale=PriorityRationale(
+            urgency="high",
+            base_fault_urgency="high",
+            score_adjustment_note="Стандартный приоритет без повышения.",
+            operational_meaning="Плановый ремонт генератора по результатам осмотра.",
+            explicit_dispatch_prohibition=False,
+        ),
+        conclusion="По результатам осмотра по коду F05 (Неисправность генератора) требуется ремонт генератора.",
+        operations=[op.text for op in top_ops],
+        operation_evidence=top_ops,
+        spare_parts=parts_g3_f05,
+        references=refs_g3_f05,
+        requires_ack=False,
+        inspection_acknowledged=False,
+        can_submit=False,
+    )
+    draft_g3_f05 = draft_g3_f05.model_copy(update={"version_hash": draft_g3_f05.compute_version_hash()})
+    v_draft = verifier.verify_ticket_draft("ЗМЗ-5234.10", draft_g3_f05, r_g3_f05.chunks, ml=ml_g3_f05)
+    assert v_draft.passed is True, f"G3+F05 F7 draft failed: {v_draft.error_codes} {v_draft.warnings}"
+
+    ml_g3_f14 = ml_g3_f05.model_copy(update={"anomaly_type": "F14", "anomaly_title": "Цепь ГРМ"})
+    assert verifier.extract_verified_repair_actions("ЗМЗ-5234.10", ml_g3_f14, r_g3_f05.chunks, []) == []
+    ml_g2_f06 = ml_g3_f05.model_copy(update={"anomaly_type": "F06", "anomaly_title": "Сцепление"})
+    assert verifier.extract_verified_repair_actions("ЯМЗ-536", ml_g2_f06, g2_tbl_chunks, []) == []
