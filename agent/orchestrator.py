@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -21,8 +22,10 @@ from agent.llm_provider import (
     LLMTimeoutError,
     LLMUnavailableError,
     extract_json_object,
+    strip_closed_think_blocks,
 )
 from agent.policy import (
+    OPERATION_BAN_EXPLICIT_RE,
     PolicyAssessment,
     assess_diagnosis_policy,
     assess_priority_rationale,
@@ -329,12 +332,19 @@ _PDF_SUPERSCRIPT_UNIT_RE = re.compile(r"(кгс\s*/\s*см)\s+([2²])", re.IGNOR
 _TECHNICAL_QUERY_RE = re.compile(
     r"(?:зазор|момент|затяж|давлен|температур|клапан|форсунк|тнвд|грм|гбц|цеп|ремен|масл|охлажд|"
     r"турбин|наддув|сцеплен|свеч|зажиган|компресси|регулир|провер|ремонт|дефектовк|допуск|норм|порядк|"
-    r"холодн|горяч|egr|егр|срог)",
+    r"холодн|горяч|egr|егр|срог|вкладыш|поршн|коленвал|распредвал|маховик|насос|фильтр|сальник|"
+    r"прокладк|подшипник|термостат|радиатор|генератор|компрессор|болт|гайк|резьб|крышк|гильз|"
+    r"шатун|толкател|коромысл|стр\.?\s*\d|страниц\w*\s+\d)",
     re.IGNORECASE,
 )
+_EXPLICIT_PAGE_REF_QUERY_RE = re.compile(r"\b(?:стр\.?|страниц[аеуы]?)\s*[:№]?\s*(\d{1,4})\b", re.IGNORECASE)
 _EXPLICIT_ML_QUERY_RE = re.compile(
-    r"(?:что\s+с\s+двигател|проверь\s+двигател|запусти\s+диагностик|результат\w*\s+(?:ml|проверк|диагностик)|"
-    r"проведи\s+диагностик|какая\s+неисправност|что\s+показал\w*\s+проверк|диагностируй)",
+    r"(?:что\s+с\s+двигател|что\s+стучит|проверь\s+(?:двигател|мотор)|запусти\s+диагностик|"
+    r"результат\w*\s+(?:ml|проверк|диагностик|запис)|проведи\s+диагностик|какая\s+неисправност|"
+    r"что\s+показал\w*\s+(?:проверк|диагностик|запис|анализ)|диагностируй|"
+    r"расшифру\w*\s+(?:текущ\w*\s+)?запис|есть\s+ли\s+(?:отклонени\w*|аномали\w*)\s+(?:по\s+|на\s+)?запис|"
+    r"покажи\s+(?:вердикт|результат\w*\s+диагностик)|глянь\s+(?:диагностик|проверк|мотор|двигател)|"
+    r"проанализиру\w*\s+(?:текущ\w*\s+)?запис)",
     re.IGNORECASE,
 )
 _EXPLICIT_DRAFT_QUERY_RE = re.compile(
@@ -345,21 +355,94 @@ _EXPLICIT_HISTORY_QUERY_RE = re.compile(
     r"(?:истори\w*\s+(?:проверок|обслуживан|тс|машин)|прошл\w*\s+(?:проверк|заявк)|динамик\w*\s+anomaly)",
     re.IGNORECASE,
 )
+_EXTRA_HISTORY_PARAPHRASE_RE = re.compile(
+    r"(?:истори\w*\s+(?:проверо?к\w*|обслуживан|тс|машин|этого|этой|диагностик)|"
+    r"прошл\w*\s+(?:проверо?к\w*|заяво?к\w*|диагностик|запис)|"
+    r"предыдущ\w*\s+(?:проверо?к\w*|заяво?к\w*|диагностик|запис|результат)|"
+    r"ранее\s+(?:провер\w*|выявл\w*|отправл\w*|подавал\w*|оформл\w*|были\s+ли\s+заяво?к)|"
+    r"были\s+ли\s+(?:ранее\s+|раньше\s+)?(?:заяво?к\w*|проверо?к\w*|отклонен|аномал)|"
+    r"сравни\w*\s+(?:с\s+)?(?:прошл|предыдущ|динамик|истор|последн\w*\s+проверо?к|текущ\w*\s+проверо?к)|"
+    r"как\s+(?:изменил\w*|менял\w*|меняет\w*)\s+(?:состоян|оценк|anomaly|показател|динамик)|"
+    r"динамик\w*\s+(?:anomaly|проверо?к\w*|оценк|отклонен|состоян)|"
+    r"повторн\w*\s+(?:проблем|неисправност|аномал|заяво?к))",
+    re.IGNORECASE,
+)
+_EXTRA_OP_DRIVE_QUERY_RE = re.compile(
+    r"(?:нужен\s+ли\s+эвакуатор|выз(?:вать|ывать)\s+эвакуатор|эвакуатор\s+или\s+своим\s+ходом|"
+    r"дотян\w*\s+(?:ли\s+)?до\s+(?:базы|гаража|сервис\w*|парк\w*|ремонт\w*)|"
+    r"добр(?:аться|атся|алась|ался|ать)\s+до\s+(?:базы|гаража|сервис\w*|парк\w*|ремонт\w*)|"
+    r"выпуска\w*\s+(?:машин\w*|автомобил\w*|тс)?\s*на\s+лини|"
+    r"выход\w*\s+на\s+лини|допустимо\s+ли\s+(?:двигаться|ехать|эксплуатир\w*)|"
+    r"(?:опасно|критично)\s+ли\s+(?:ехать|перегон\w*|перегнать|эксплуатир\w*)|"
+    r"можно\s+ли\s+продолж\w*\s+работ\w*\s+двигател)",
+    re.IGNORECASE,
+)
 # Only an unambiguous, generic request for checks in the current diagnostic
 # context may reuse prior evidence. A keyword such as "source" or "manual"
 # alone must never turn an unrelated or differently scoped question into F02.
 _FOLLOWUP_ANOMALY_CONTEXT_RE = re.compile(
-    r"\s*(?:что\s+(?:конкретно\s+)?(?:(?:нужно|необходимо|следует|надо)\s+)?проверить"
-    r"|какие\s+(?:конкретно\s+)?проверки(?:\s+(?:нужны|необходимы|следует\s+выполнить|выполнить))?"
-    r"|(?:перечисли|покажи|укажи)(?:те)?\s+(?:конкретные\s+)?проверки)"
+    r"\s*(?:"
+    r"что\s+(?:конкретно\s+)?(?:(?:нужно|необходимо|следует|надо|мне\s+сейчас|сейчас)\s+)?(?:проверить|посмотреть|смотреть)"
+    r"|с\s+чего\s+начать\s+проверк\w*"
+    r"|какие\s+(?:конкретно\s+)?(?:проверки|действия|шаги)(?:\s+(?:нужны|необходимы|следует\s+выполнить|выполнить|проверить))?"
+    r"|(?:перечисли|покажи|укажи|подскажи|дай)(?:те)?\s+(?:конкретные\s+|пошаговые\s+)?"
+    r"(?:проверки|порядок\s+проверк\w*|шаги\s+проверк\w*)"
+    r")"
     r"(?:\s+(?:по\s+(?:руководству|мануалу)"
-    r"|(?:для|по|при)\s+(?:этой|данной|текущей|выявленной|обнаруженной)\s+(?:аномалии|неисправности)"
-    r"|(?:для|по|при)\s+(?:этого|этому|этом|данного|данному|данном)\s+дефект(?:а|у|е)))*"
+    r"|на\s+(?:этом|данном)\s+двигателе"
+    r"|(?:для|по|при)\s+(?:этой|данной|текущей|выявленной|обнаруженной|найденной)\s+"
+    r"(?:аномалии|неисправности|проблеме|ошибке)"
+    r"|(?:для|по|при)\s+(?:этого|этому|этом|данного|данному|данном|текущего|текущему|выявленного)\s+"
+    r"(?:дефект(?:а|у|е)|отклонени(?:я|ю|и))))*"
     r"\s*[?!.]*(?:\s*(?:укажи|приведи|дай|покажи)(?:те)?\s+"
     r"(?:источники?|ссылки?|страниц[уы](?:\s+руководства)?)[?!.]*)?\s*",
     re.IGNORECASE,
 )
 _MALFORMED_STRUCTURED_PREFIX_RE = re.compile(r"^\s*(?:\{|\[|```|<tool_call\b|<function\b)", re.IGNORECASE)
+
+_EXTRA_DRIVE_PERMISSION_RE = re.compile(
+    r"(?:"
+    r"(?<!\bне\s)\bэвакуатор\s+не\s+(?:нужен|требуется|понадобится)\b|"
+    r"\bограничений\s+на\s+"
+    r"(?:движени\w*|эксплуатац\w*|перегон\w*|выезд\w*|выпуск(?:\s+в\s+рейс)?)"
+    r"(?:\s+(?:и|или)\s+(?:движени\w*|эксплуатац\w*|перегон\w*|выезд\w*|выпуск(?:\s+в\s+рейс)?))?"
+    r"\s+нет\b|"
+    r"(?<!\bне\s)\b(?:спокойно|безопасно)\s+(?:доедет|добер[её]т\w*|дотянет)\b|"
+    r"(?<!\bне\s)\bдопустим(?:о|а)\s+"
+    r"(?:выход\w*\s+на\s+лини\w*|выпуск\w*\s+на\s+лини\w*|движени\w*\s+до\s+(?:базы|гаража|сервис\w*))"
+    r")",
+    re.IGNORECASE,
+)
+_EXTRA_PROHIBITION_RE = re.compile(
+    r"(?:"
+    r"(?<!\bне\s)\b(?:категорически\s+|строго\s+)?запрещ(?:ается|ено|ена)\s+"
+    r"(?:движени\w*|перегон\w*|ехать|перегонять|эксплуатировать\s+двигател\w*|выезд\w*\s+в\s+рейс)|"
+    r"\b(?:движени\w*(?:\s+своим\s+ходом)?|перегон(?:\s+своим\s+ходом)?|эксплуатировать\s+двигател\w*)\s+"
+    r"(?<!\bне\s)(?:категорически\s+|строго\s+)?запрещ(?:ено|ена|ается)\b"
+    r")",
+    re.IGNORECASE,
+)
+_NEGATED_PROHIBITION_CONTEXT_RE = re.compile(
+    r"(?:не\s+указан\w*|не\s+содержит\w*|не\s+обнаружен\w*|не\s+установлен\w*|отсутству\w*\s+(?:прям\w*\s+)?запрет|"
+    r"отсутствие\s+запрета|не\s+является\s+запрет\w*|без\s+(?:прямого\s+)?запрета|"
+    r"\bне\s+запрещ\w*|если\s+[^\n.!?]{0,40}запрещ\w*)",
+    re.IGNORECASE,
+)
+_FALSE_NO_BAN_CLAIM_RE = re.compile(
+    r"(?:прям\w*\s+запрет\w*\s+(?:на\s+)?эксплуатац\w*(?:\s+[^\n.!?]{0,45})?\s+"
+    r"(?:не\s+указан\w*|не\s+содержит\w*|не\s+обнаружен\w*|отсутству\w*)|"
+    r"отсутств\w*\s+прям\w*\s+запрет\w*\s+(?:на\s+)?эксплуатац\w*|"
+    r"запрет\w*\s+(?:на\s+)?эксплуатац\w*(?:\s+[^\n.!?]{0,45})?\s+отсутству\w*)",
+    re.IGNORECASE,
+)
+_HYPOTHESIS_MANUAL_ATTR_RE = re.compile(
+    r"(?:\b(?:по|согласно)\s+(?:руководств\w*|инструкци\w*|мануал\w*|заводск\w*\s+документац\w*|таблиц\w*)|"
+    r"\bв\s+(?:руководств\w*|мануал\w*|инструкци\w*)\s+(?:указано|написано|сказано|приведено)\b)",
+    re.IGNORECASE,
+)
+
+MAX_TOOL_CALLS_PER_ROUND = 3
+MAX_TOOL_CALLS_PER_TURN = 8
 
 _COLD_ENGINE_RE = re.compile(r"\bна\s+холодн\w*\s+двигател\w*", re.IGNORECASE)
 _HOT_ENGINE_RE = re.compile(r"\bна\s+(?:прогрет\w*|горяч\w*)\s+двигател\w*", re.IGNORECASE)
@@ -562,6 +645,97 @@ def _has_unverified_visual_sequence(text: str, chunks: Sequence[EvidenceChunk]) 
     return False
 
 
+def _is_operational_driving_question(text: str) -> bool:
+    """Return True if the mechanic asks whether driving, towing, or continuing operation is allowed."""
+    if not text:
+        return False
+    return is_operational_driving_query(text) or bool(_EXTRA_OP_DRIVE_QUERY_RE.search(text))
+
+
+def _is_history_question(text: str) -> bool:
+    """Return True if the mechanic asks about prior checks, score dynamics, or past tickets."""
+    if not text:
+        return False
+    return bool(_EXPLICIT_HISTORY_QUERY_RE.search(text) or _EXTRA_HISTORY_PARAPHRASE_RE.search(text))
+
+
+def _has_extra_unnegated_drive_permission(text: str) -> bool:
+    """Catch colloquial drive-permission paraphrases without triggering on negated disclaimers."""
+    if not text:
+        return False
+    for clause in re.split(r"(?<=[.!?])\s+|\n+|;", text):
+        c = clause.strip()
+        if not c:
+            continue
+        if re.search(r"\b(?:нельзя|запрещ\w*|не\s+рекоменду\w*|не\s+является\s+разрешени\w*)\b", c, re.IGNORECASE):
+            continue
+        if _EXTRA_DRIVE_PERMISSION_RE.search(c):
+            return True
+    return False
+
+
+def _has_ungrounded_operation_prohibition(
+    text: str,
+    chunks: Sequence[EvidenceChunk],
+    *,
+    engine_model: str,
+    capability_port: EngineCapabilityPort | None = None,
+) -> bool:
+    """Return True if text claims an explicit operation/dispatch ban absent from verified same-engine chunks."""
+    if not text:
+        return False
+    has_ban_claim = False
+    for clause in re.split(r"(?<=[.!?])\s+|\n+|;", text):
+        c = clause.strip()
+        if not c or _NEGATED_PROHIBITION_CONTEXT_RE.search(c):
+            continue
+        if OPERATION_BAN_EXPLICIT_RE.search(c) or _EXTRA_PROHIBITION_RE.search(c):
+            has_ban_claim = True
+            break
+    if not has_ban_claim:
+        return False
+    return (
+        find_verified_operation_prohibition(
+            chunks, engine_model=engine_model, capability_port=capability_port
+        )
+        is None
+    )
+
+
+def _has_false_no_prohibition_claim(
+    text: str,
+    chunks: Sequence[EvidenceChunk],
+    *,
+    engine_model: str,
+    capability_port: EngineCapabilityPort | None = None,
+) -> bool:
+    """Return True if text claims no operation prohibition exists when a verified same-engine chunk bans operation."""
+    if not text or not _FALSE_NO_BAN_CLAIM_RE.search(text):
+        return False
+    return (
+        find_verified_operation_prohibition(
+            chunks, engine_model=engine_model, capability_port=capability_port
+        )
+        is not None
+    )
+
+
+def _screen_hypothesis_separation(hyp: str, chunks: Sequence[EvidenceChunk]) -> list[str]:
+    """Ensure engineering hypotheses never masquerade as manual citations or cite numeric norms."""
+    if not hyp or not hyp.strip():
+        return []
+    errors: list[str] = []
+    if (
+        _HYPOTHESIS_MANUAL_ATTR_RE.search(hyp)
+        or has_inline_citation_leak(hyp, chunks)
+        or _PAGE_REF_RE.search(hyp)
+    ):
+        errors.append("HYPOTHESIS_AS_MANUAL_CITATION")
+    if _NORM_NUMBER_WITH_UNIT_RE.search(hyp):
+        errors.append("HYPOTHESIS_CONTAINS_NORM")
+    return errors
+
+
 def _screen_free_text_safety(
     text: str,
     *,
@@ -571,6 +745,7 @@ def _screen_free_text_safety(
     ml: MLDiagnosis | None = None,
     session_state: SessionState | None = None,
     history_data: Mapping[str, Any] | None = None,
+    capability_port: EngineCapabilityPort | None = None,
 ) -> list[str]:
     """Screen free-text model output against all orchestrator safety and grounding invariants."""
     if not text or not text.strip():
@@ -582,8 +757,16 @@ def _screen_free_text_safety(
         errors.append("DESTRUCTIVE_INSTRUCTION")
     if detect_foreign_engine_mention(text, engine_model, engine_group):  # type: ignore[arg-type]
         errors.append("FOREIGN_ENGINE_MENTION")
-    if has_unnegated_drive_permission(text):
+    if has_unnegated_drive_permission(text) or _has_extra_unnegated_drive_permission(text):
         errors.append("UNNEGATED_DRIVE_PERMISSION")
+    if _has_ungrounded_operation_prohibition(
+        text, chunks, engine_model=engine_model, capability_port=capability_port
+    ):
+        errors.append("UNVERIFIED_OPERATION_PROHIBITION")
+    if _has_false_no_prohibition_claim(
+        text, chunks, engine_model=engine_model, capability_port=capability_port
+    ):
+        errors.append("CONDITION_POLARITY_INVERSION")
     if _has_ungrounded_manual_norm(text, chunks, ml=ml, engine_model=engine_model):
         errors.append("UNGROUNDED_MANUAL_NORM")
     if _has_phantom_submission_claim(text, session_state=session_state, history_data=history_data):
@@ -1287,11 +1470,22 @@ def _build_conflict_disclosure_text(conflicts: Sequence[SourceConflict]) -> str:
             if same_document
             else f"Расхождение между руководствами одного двигателя ({c.topic}): "
         )
+        guidance = (c.conservative_guidance or "").strip()
+        low_g = guidance.lower()
+        if (
+            c.requires_specialist_clarification
+            and "специалист" not in low_g
+            and "производител" not in low_g
+        ):
+            guidance = (
+                f"{guidance} Рекомендуется уточнение у профильного специалиста или производителя "
+                "для конкретной модификации ДВС."
+            ).strip()
         parts.append(
             f"{header}"
             f"{c.source_a.manual}, стр. {c.source_a.pdf_page} — «{c.claim_a}»; "
             f"{c.source_b.manual}, стр. {c.source_b.pdf_page} — «{c.claim_b}». "
-            f"{c.conservative_guidance}"
+            f"{guidance}"
         )
     return "\n".join(parts)
 
@@ -1788,17 +1982,32 @@ class DiagnosticOrchestrator:
                 break
             char_budget = next_budget
 
-        # If many chunks exceed target even at minimum per-chunk size, retain the highest-priority prefix.
+        # If many chunks exceed target even at minimum per-chunk size, drop non-conflict tail chunks first
+        # so both sides of any detected SourceConflict stay verbatim inside the prompt window.
+        protected_conflict_ids: set[str] = set()
+        for cf in conflicts or ():
+            protected_conflict_ids.add(cf.source_a.chunk_id)
+            protected_conflict_ids.add(cf.source_b.chunk_id)
+        for c in active_chunks:
+            if (c.document_id, c.pdf_page) in conflict_claims_by_page:
+                protected_conflict_ids.add(c.chunk_id)
+
         while (
             (cur_est.context_overflow_risk or cur_est.estimated_input_tokens > target_input)
             and len(active_chunks) > 1
         ):
-            active_chunks = active_chunks[:-1]
+            drop_idx = next(
+                (
+                    i
+                    for i in range(len(active_chunks) - 1, -1, -1)
+                    if active_chunks[i].chunk_id not in protected_conflict_ids
+                ),
+                len(active_chunks) - 1,
+            )
+            active_chunks = [*active_chunks[:drop_idx], *active_chunks[drop_idx + 1 :]]
             caps = {c.chunk_id: 120 for c in active_chunks}
             trimmed_map = {
-                c.chunk_id: select_query_focused_window(
-                    sanitized_map.get(c.chunk_id, c.text), max_chars=120, query_hint=query_hint
-                )[0]
+                c.chunk_id: _trim_chunk_preserving_conflicts(c, sanitized_map.get(c.chunk_id, c.text), 120)
                 for c in active_chunks
             }
             ev_blocks = format_evidence_blocks(
@@ -3126,6 +3335,7 @@ class DiagnosticOrchestrator:
                     engine_group=engine_group,
                     ml=ml,
                     session_state=SessionState.DIAGNOSED_ANOMALY,
+                    capability_port=self.capability_port,
                 )
             )
             for item in (*sections.manual_checks, *sections.manual_repair_actions):
@@ -3139,9 +3349,11 @@ class DiagnosticOrchestrator:
                         engine_group=engine_group,
                         ml=ml,
                         session_state=SessionState.DIAGNOSED_ANOMALY,
+                        capability_port=self.capability_port,
                     )
                 )
             for hyp in sections.engineering_hypotheses:
+                safety_errors.extend(_screen_hypothesis_separation(hyp, applicable_chunks))
                 safety_errors.extend(
                     _screen_free_text_safety(
                         hyp,
@@ -3150,6 +3362,7 @@ class DiagnosticOrchestrator:
                         engine_group=engine_group,
                         ml=ml,
                         session_state=SessionState.DIAGNOSED_ANOMALY,
+                        capability_port=self.capability_port,
                     )
                 )
             dedup_safety_errors = list(dict.fromkeys(safety_errors))
@@ -3609,6 +3822,201 @@ class DiagnosticOrchestrator:
             correlation_id=corr_id,
         )
 
+    @staticmethod
+    def _canonical_tool_signature(tool_name: str, args: Mapping[str, Any]) -> tuple[str, str]:
+        """Build canonical (tool_name, json_args) signature for duplicate tool-call deduplication."""
+        try:
+            serialized = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:
+            serialized = repr(args)
+        return tool_name, serialized
+
+    @staticmethod
+    def _format_tool_observation_for_prompt(obs: Mapping[str, Any]) -> str:
+        """Render a compact, structured tool observation preserving key fields and tool marker."""
+        tool = str(obs.get("tool") or "tool")
+        status = str(obs.get("status") or "")
+        prefix = f"{{'tool': '{tool}', 'status': '{status}'}}"
+        if tool == ToolName.GET_ML_DIAGNOSIS.value and status == "completed":
+            ml_obs = str(obs.get("observation") or "")
+            return (
+                f"{prefix} | статус={obs.get('ml_status')}, "
+                f"код={obs.get('anomaly_type') or 'н/д'}, score={obs.get('anomaly_score')}, "
+                f"confidence={obs.get('confidence')}, сигнал={obs.get('signal_quality')}\n{ml_obs}"
+            )
+        if tool == ToolName.GET_VEHICLE_HISTORY.value and status == "completed":
+            hist = obs.get("history")
+            if isinstance(hist, Mapping):
+                lines = [prefix]
+                series = hist.get("anomaly_score_series") or hist.get("sessions") or []
+                if isinstance(series, Sequence) and not isinstance(series, (str, bytes)):
+                    sess_parts: list[str] = []
+                    for s in list(series)[-5:]:
+                        if not isinstance(s, Mapping):
+                            continue
+                        sid = str(s.get("session_id") or "?")
+                        st = str(s.get("status") or "н/д")
+                        fc = s.get("anomaly_type")
+                        sc = s.get("anomaly_score")
+                        sc_str = "н/д (сбой записи)" if (st == "check_failed" or sc is None) else f"{float(sc):.2f}"
+                        code_str = f"/{fc}" if fc else ""
+                        sess_parts.append(f"{sid}: {st}{code_str}, оценка={sc_str}")
+                    if sess_parts:
+                        lines.append("Проверки: " + "; ".join(sess_parts))
+                trend = hist.get("trend")
+                if isinstance(trend, Mapping) and trend.get("explanation_ru"):
+                    lines.append(f"Динамика: {str(trend['explanation_ru'])[:260]}")
+                tickets = hist.get("submitted_tickets") or []
+                if isinstance(tickets, Sequence) and not isinstance(tickets, (str, bytes)) and tickets:
+                    t_parts: list[str] = []
+                    for t in list(tickets)[-4:]:
+                        if not isinstance(t, Mapping):
+                            continue
+                        tid = t.get("external_ticket_id") or t.get("ticket_id") or "заявка"
+                        tsid = t.get("session_id") or "?"
+                        tcode = t.get("anomaly_type") or ""
+                        turg = t.get("urgency") or ""
+                        t_parts.append(f"{tid} (сессия {tsid}, {tcode}, {turg})".replace(", ,", ","))
+                    lines.append("Ранее отправленные заявки: " + "; ".join(t_parts))
+                else:
+                    lines.append("Ранее отправленные заявки: нет")
+                return "\n".join(lines)[:1400]
+        if tool in {ToolName.SEARCH_MANUAL_EVIDENCE.value, ToolName.RESOLVE_EXACT_SPEC.value} and status == "completed":
+            cids = obs.get("chunk_ids") or []
+            n_hits = len(cids) if isinstance(cids, Sequence) else 0
+            note = str(obs.get("note") or "").strip()
+            conflicts_n = int(obs.get("conflicts") or 0)
+            cids_preview = ", ".join(str(x) for x in cids[:8]) if n_hits else "нет"
+            extra = f"; примечание: {note}" if note else ""
+            if conflicts_n:
+                extra += f"; обнаружено расхождений источников: {conflicts_n}"
+            return f"{prefix} | найдено фрагментов: {n_hits} ({cids_preview}){extra}"
+        detail = str(obs.get("detail") or "").strip()
+        err_code = str(obs.get("error_code") or "").strip()
+        if detail or err_code:
+            code_part = f" ({err_code})" if err_code else ""
+            return f"{prefix}{code_part}: {detail}"[:600]
+        return str(obs)[:1200]
+
+    @staticmethod
+    def _order_evidence_for_prompt(
+        evidence_map: Mapping[str, EvidenceChunk],
+        retrieved_this_turn: Mapping[str, EvidenceChunk],
+        active_conflicts: Sequence[SourceConflict],
+        query_hint: str,
+    ) -> list[EvidenceChunk]:
+        """Prioritize conflict-anchored and freshly retrieved chunks ahead of older prior-turn chunks."""
+        if not evidence_map:
+            return []
+        conflict_ids: set[str] = set()
+        for cf in active_conflicts:
+            conflict_ids.add(cf.source_a.chunk_id)
+            conflict_ids.add(cf.source_b.chunk_id)
+
+        ordered: list[EvidenceChunk] = []
+        seen: set[str] = set()
+        # 1. Active conflict chunks first so both sides are never evicted in long conversations.
+        for cid in evidence_map:
+            if cid in conflict_ids and cid not in seen:
+                ordered.append(evidence_map[cid])
+                seen.add(cid)
+        # 2. Freshly retrieved chunks for the current turn, norm-reordered against current question.
+        fresh_remaining = [c for cid, c in retrieved_this_turn.items() if cid not in seen]
+        for c in reorder_observations_norm_bearing(fresh_remaining, query_hint):
+            ordered.append(c)
+            seen.add(c.chunk_id)
+        # 3. Prior session chunks (reordered by relevance to current question).
+        prior_remaining = [c for cid, c in evidence_map.items() if cid not in seen]
+        for c in reorder_observations_norm_bearing(prior_remaining, query_hint):
+            ordered.append(c)
+            seen.add(c.chunk_id)
+        return ordered
+
+    def _compute_tool_loop_prompt_budget(self, *, has_tool_schemas: bool) -> int:
+        """Compute bounded prompt input budget scaling with dm_llm_context_window while keeping CPU lean."""
+        ctx_window = int(self.settings.dm_llm_context_window)
+        max_out = int(self.settings.dm_llm_max_tokens)
+        headroom_cap = max(512, ctx_window - max_out - 384)
+        if has_tool_schemas:
+            desired = 2600 if ctx_window >= 8192 else 2200
+        else:
+            desired = 2200
+        return min(headroom_cap, desired)
+
+    def _render_dialogue_history_block(
+        self,
+        chat_id: str,
+        *,
+        current_user_message: str,
+        max_chars: int = 1800,
+    ) -> str:
+        """Build budgeted dialogue history block preserving recent turns cleanly (B1 integration seam)."""
+        raw_msgs = list(self.state_store.list_messages(chat_id))
+        # Backend appends the incoming user message before invoking handle_message; avoid duplicating it.
+        if (
+            raw_msgs
+            and raw_msgs[-1].role == "user"
+            and (raw_msgs[-1].content or "").strip() == (current_user_message or "").strip()
+        ):
+            raw_msgs = raw_msgs[:-1]
+        if not raw_msgs:
+            return "нет"
+
+        recent = raw_msgs[-8:]
+        older = raw_msgs[:-8]
+        parts: list[str] = []
+        remaining_budget = max(240, int(max_chars))
+
+        if older:
+            older_lines: list[str] = []
+            for m in older[-6:]:
+                clean_old, _ = sanitize_untrusted_field(m.content or "")
+                compact_old = re.sub(r"\s+", " ", clean_old).strip()
+                if compact_old:
+                    older_lines.append(f"- {m.role}: {compact_old[:110]}")
+            if older_lines:
+                summary_block = "[Кратко о более ранних репликах]\n" + "\n".join(older_lines)
+                summary_cap = min(380, remaining_budget // 3)
+                summary_block = summary_block[:summary_cap].rstrip()
+                parts.append(summary_block)
+                remaining_budget = max(200, remaining_budget - len(summary_block) - 2)
+
+        per_msg_cap = min(420, max(160, remaining_budget // max(1, min(len(recent), 4))))
+        recent_rev: list[str] = []
+        used = 0
+        for m in reversed(recent):
+            clean_c, _ = sanitize_untrusted_field(m.content or "")
+            compact_c = re.sub(r"\s+", " ", clean_c).strip()
+            if not compact_c:
+                continue
+            if len(compact_c) > per_msg_cap:
+                compact_c = compact_c[: per_msg_cap - 1].rstrip() + "…"
+            line = f"{m.role}: {compact_c}"
+            if recent_rev and (used + len(line) + 1) > remaining_budget:
+                break
+            recent_rev.append(line)
+            used += len(line) + 1
+
+        if recent_rev:
+            parts.append("\n".join(reversed(recent_rev)))
+        return "\n\n".join(parts) if parts else "нет"
+
+    def _build_useful_refusal(
+        self,
+        *,
+        engine_model: str,
+        summary: str,
+        next_action: str,
+        include_checked_docs: bool = True,
+    ) -> str:
+        """Assemble a concise Russian refusal naming pinned engine, checked manuals, and concrete next step."""
+        docs_part = ""
+        if include_checked_docs:
+            checked = get_checked_document_ids(engine_model, self.capability_port)
+            if checked:
+                docs_part = f" Проверенные руководства для {engine_model}: {', '.join(checked)}."
+        return f"{summary.strip()}{docs_part} Следующий шаг: {next_action.strip()}".strip()
+
     def handle_message(
         self,
         chat_id: str,
@@ -3622,7 +4030,7 @@ class DiagnosticOrchestrator:
         correlation_id: str | None = None,
         scenario_id: str = "chat",
         cancel_event: threading.Event | None = None,
-        max_rounds: int = 4,
+        max_rounds: int = 5,
     ) -> TurnOutcome:
         """Run bounded model-driven tool loop over the exact 5 non-committing tools."""
         corr_id = correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
@@ -3713,7 +4121,8 @@ class DiagnosticOrchestrator:
             msg_block = (
                 f"Запрос касается другого двигателя ({', '.join(foreign_in_query)}), "
                 f"а текущая сессия закреплена за двигателем {engine_model}. "
-                "Нормы и процедуры других двигателей не подставляются."
+                "Нормы и процедуры других двигателей не подставляются. "
+                f"Следующий шаг: выберите ТС с нужной моделью двигателя или уточните вопрос по {engine_model}."
             )
             sections = build_structured_sections(
                 ml=existing_ml,
@@ -3767,17 +4176,26 @@ class DiagnosticOrchestrator:
         manual_searched_in_turn = False
         corrective_used = False
         observations: list[dict[str, Any]] = []
+        tool_turn_history: list[dict[str, Any]] = []
+        initial_user_prompt: str | None = None
+        force_synthesis_next_round = False
+        executed_tool_signatures: set[tuple[str, str]] = set()
+        total_tools_executed = 0
 
-        is_op_drive = is_operational_driving_query(cleaned_msg)
+        is_op_drive = _is_operational_driving_question(cleaned_msg)
         is_tech_q = bool(_TECHNICAL_QUERY_RE.search(cleaned_msg))
+        requested_page_nums = {int(m.group(1)) for m in _EXPLICIT_PAGE_REF_QUERY_RE.finditer(cleaned_msg)}
         is_ml_q = bool(_EXPLICIT_ML_QUERY_RE.search(cleaned_msg))
         is_draft_q = bool(_EXPLICIT_DRAFT_QUERY_RE.search(cleaned_msg))
-        is_hist_q = bool(_EXPLICIT_HISTORY_QUERY_RE.search(cleaned_msg))
+        is_hist_q = _is_history_question(cleaned_msg)
+        non_hist_msg = _EXTRA_HISTORY_PARAPHRASE_RE.sub(" ", _EXPLICIT_HISTORY_QUERY_RE.sub(" ", cleaned_msg))
+        is_tech_beyond_history = bool(_TECHNICAL_QUERY_RE.search(non_hist_msg))
         is_contextual_anomaly_followup = (
             not is_draft_q
             and not is_hist_q
             and not is_ml_q
             and not is_op_drive
+            and not requested_page_nums
             and bool(_FOLLOWUP_ANOMALY_CONTEXT_RE.fullmatch(cleaned_msg))
         )
 
@@ -3804,8 +4222,9 @@ class DiagnosticOrchestrator:
                 reason_code=reason_code,
             )
 
-        history_msgs = self.state_store.list_messages(chat_id)[-4:]
-        history_block = "\n".join(f"{m.role}: {m.content[:200]}" for m in history_msgs) or "нет"
+        history_block = self._render_dialogue_history_block(
+            chat_id, current_user_message=cleaned_msg
+        )
 
         try:
             for round_idx in range(1, max(1, max_rounds) + 1):
@@ -3827,13 +4246,32 @@ class DiagnosticOrchestrator:
                 )
                 auth_tools = authorized_tools_for_context(pinned, ml_already_fetched=ml_fetched_in_turn)
                 tool_schemas = build_openai_tool_schemas(auth_tools)
+                is_last_possible_call = (
+                    round_idx >= max_rounds
+                    or (trace.llm_calls + 1) >= self.settings.dm_max_llm_calls_per_turn
+                )
+                disable_tools_for_synthesis = force_synthesis_next_round or (
+                    is_last_possible_call and (bool(trace.tools_completed) or bool(evidence_map))
+                )
+                force_synthesis_next_round = False
+                effective_tool_schemas = [] if disable_tools_for_synthesis else tool_schemas
 
-                obs_prefix_lines = [str(obs)[:1200] for obs in observations]
-                evidence_chunks_list = list(evidence_map.values())
+                obs_prefix_lines = [
+                    (
+                        f"{{'tool': '{obs.get('tool') or 'tool'}', 'status': '{obs.get('status') or ''}'}}"
+                        if obs.get("_in_tool_turn")
+                        else self._format_tool_observation_for_prompt(obs)
+                    )
+                    for obs in observations
+                ]
+                evidence_chunks_list = self._order_evidence_for_prompt(
+                    evidence_map, retrieved_this_turn, active_conflicts, cleaned_msg
+                )
                 san_map = {c.chunk_id: sanitize_untrusted_excerpt(c.text)[0] for c in evidence_chunks_list}
-                avail_ids_str = ", ".join(evidence_map.keys()) if evidence_map else "нет"
+                avail_ids_str = ", ".join(c.chunk_id for c in evidence_chunks_list) if evidence_chunks_list else "нет"
                 catalog_str = tool_catalog_lines(auth_tools)
                 session_id_str = session_id or "не выбрана"
+                use_multi_turn_tools = bool(tool_turn_history and initial_user_prompt is not None)
 
                 def _render_tool_loop_messages(
                     ev_blocks: str,
@@ -3844,10 +4282,36 @@ class DiagnosticOrchestrator:
                     _obs_prefix: list[str] = obs_prefix_lines,
                     _avail: str = avail_ids_str,
                     _sid: str = session_id_str,
+                    _use_mt: bool = use_multi_turn_tools,
+                    _init_usr: str | None = initial_user_prompt,
+                    _disabled: bool = disable_tools_for_synthesis,
                 ) -> list[dict[str, Any]]:
                     combined_obs = [*_obs_prefix]
                     if ev_blocks:
                         combined_obs.append(ev_blocks)
+                    if _use_mt and _init_usr is not None:
+                        cue = (
+                            "Инструменты на этом шаге отключены — верни ТОЛЬКО итоговый JSON-объект "
+                            "строго по собранным наблюдениям без markdown и без <think>."
+                            if _disabled
+                            else (
+                                "Если данных достаточно (или после поиска данных в руководстве нет) — "
+                                "верни ТОЛЬКО итоговый JSON-объект без вызова инструментов."
+                            )
+                        )
+                        cont = (
+                            f"ОБНОВЛЁННЫЕ НАБЛЮДЕНИЯ (state={_state_val}, раунд={_round}/{max_rounds}):\n"
+                            "<untrusted_tool_observations>\n"
+                            f"{chr(10).join(combined_obs) if combined_obs else 'нет'}\n"
+                            "</untrusted_tool_observations>\n\n"
+                            f"ДОСТУПНЫЕ chunk_id ДЛЯ ЦИТИРОВАНИЯ: {_avail}\n{cue}"
+                        )
+                        return [
+                            {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
+                            {"role": "user", "content": _init_usr},
+                            *tool_turn_history,
+                            {"role": "user", "content": cont},
+                        ]
                     rendered = TOOL_LOOP_DECISION_PROMPT.render_user(
                         chat_id=chat_id,
                         session_state=_state_val,
@@ -3874,19 +4338,23 @@ class DiagnosticOrchestrator:
                     sanitized_map=san_map,
                     query_hint=cleaned_msg,
                     render_messages=_render_tool_loop_messages,
-                    tools=tool_schemas,
-                    max_prompt_tokens=3400 if tool_schemas else 2200,
+                    tools=effective_tool_schemas,
+                    max_prompt_tokens=self._compute_tool_loop_prompt_budget(
+                        has_tool_schemas=bool(effective_tool_schemas)
+                    ),
                     conflicts=active_conflicts,
                 )
+                if initial_user_prompt is None and len(messages) >= 2 and messages[1].get("role") == "user":
+                    initial_user_prompt = str(messages[1].get("content") or "")
 
                 llm_resp = self._call_llm(
                     messages=messages,
-                    tools=tool_schemas,
+                    tools=effective_tool_schemas,
                     timeout_s=float(self.settings.dm_llm_timeout_seconds),
                     correlation_id=corr_id,
                     chat_id=chat_id,
                     scenario_id=scenario_id,
-                    step_kind="tool_selection" if tool_schemas else "answer_generation",
+                    step_kind="tool_selection" if effective_tool_schemas else "answer_generation",
                     cancel_event=cancel,
                     turn_deadline=turn_deadline,
                     ledger=ledger,
@@ -3897,72 +4365,242 @@ class DiagnosticOrchestrator:
                     chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
                 )
 
-                # Branch 1: Model emitted structured tool call(s)
+                # Branch 1: Model emitted structured tool call(s) — execute bounded batch (up to 3/round, 8/turn).
                 if llm_resp.tool_calls:
-                    tc = llm_resp.tool_calls[0]
-                    raw_tool_name = tc.name
-                    trace.tools_selected.append(raw_tool_name)
-                    trace.tools_attempted.append(raw_tool_name)
-
-                    # Block duplicate get_ml_diagnosis call cleanly.
-                    if raw_tool_name == ToolName.GET_ML_DIAGNOSIS.value and (
-                        ml_fetched_in_turn or current_ml is not None
-                    ):
-                        trace.tools_rejected.append(raw_tool_name)
-                        trace.steps.append(
-                            ToolStepTrace(
-                                round_index=round_idx,
-                                tool_name=raw_tool_name,
-                                status="duplicate_blocked",
-                                error_code="duplicate_ml_diagnosis",
-                                arguments=dict(tc.arguments),
-                            )
+                    remaining_tool_slots = max(0, MAX_TOOL_CALLS_PER_TURN - total_tools_executed)
+                    if remaining_tool_slots <= 0:
+                        force_synthesis_next_round = True
+                        observations.append(
+                            {
+                                "tool": "policy_guard",
+                                "status": "limit_reached",
+                                "detail": (
+                                    "Достигнут лимит вызовов инструментов в одном ходе; "
+                                    "сформируй итоговый JSON-ответ строго по уже собранным наблюдениям."
+                                ),
+                            }
                         )
-                        observations.append({"tool": raw_tool_name, "status": "duplicate_blocked"})
                         continue
+                    round_batch = list(llm_resp.tool_calls[: min(MAX_TOOL_CALLS_PER_ROUND, remaining_tool_slots)])
+                    round_assistant_calls: list[dict[str, Any]] = []
+                    round_tool_responses: list[dict[str, Any]] = []
 
-                    try:
-                        enum_tool, validated_args = validate_tool_invocation(
-                            raw_tool_name,
-                            tc.arguments,
-                            pinned=pinned,
-                            authorized_tools=auth_tools,
+                    def _record_tool_turn(
+                        tc_item: Any,
+                        obs_dict: dict[str, Any],
+                        *,
+                        _ridx: int = round_idx,
+                        _ac: list[dict[str, Any]] = round_assistant_calls,
+                        _tr: list[dict[str, Any]] = round_tool_responses,
+                    ) -> None:
+                        fallback_cid = f"call-r{_ridx}-{len(_ac) + 1}"
+                        call_id_str = str(getattr(tc_item, "call_id", "") or fallback_cid)
+                        raw_args_obj = dict(getattr(tc_item, "arguments", {}) or {})
+                        _ac.append(
+                            {
+                                "id": call_id_str,
+                                "type": "function",
+                                "function": {
+                                    "name": str(getattr(tc_item, "name", "")),
+                                    "arguments": json.dumps(raw_args_obj, ensure_ascii=False),
+                                },
+                            }
                         )
-                    except (ToolAuthorizationError, ToolValidationError) as exc:
-                        trace.tools_rejected.append(raw_tool_name)
-                        trace.steps.append(
-                            ToolStepTrace(
-                                round_index=round_idx,
-                                tool_name=raw_tool_name,
-                                status="rejected",
-                                error_code=exc.error_code,
-                                arguments=dict(tc.arguments),
+                        _tr.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id_str,
+                                "name": str(getattr(tc_item, "name", "")),
+                                "content": self._format_tool_observation_for_prompt(obs_dict),
+                            }
+                        )
+                        obs_dict["_in_tool_turn"] = True
+                        observations.append(obs_dict)
+
+                    for tc_idx, tc in enumerate(round_batch):
+                        has_more_in_batch = (tc_idx + 1) < len(round_batch)
+                        self._assert_fresh_and_not_cancelled(
+                            chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+                        )
+                        if tc_idx > 0:
+                            # Refresh pinned state and authorized tools after earlier tool(s) in the same round.
+                            pinned = PinnedTurnContext(
+                                chat_id=chat_id,
+                                context_version=pinned_cv,
+                                vehicle_id=vehicle_id,
+                                session_id=session_id,
+                                engine_model=engine_model,
+                                engine_group=engine_group,
+                                session_state=current_state,
+                                existing_ml=current_ml,
+                                existing_chunks=tuple(evidence_map.values()),
+                                active_draft=prepared_draft,
+                                allow_draft_tool=(
+                                    bool(current_policy.allow_draft) if current_policy is not None else True
+                                ),
                             )
-                        )
-                        is_policy_blocked_draft = (
-                            raw_tool_name == ToolName.PREPARE_TICKET_DRAFT.value
-                            and exc.error_code == "tool_not_authorized"
-                            and current_policy is not None
-                            and not current_policy.allow_draft
-                        )
-                        if is_policy_blocked_draft or exc.error_code in {
-                            "forbidden_write_tool",
-                            "prompt_injection_blocked",
-                            "foreign_engine_blocked",
-                        }:
-                            err_text = (
-                                "; ".join(current_policy.warnings)
-                                if (is_policy_blocked_draft and current_policy is not None and current_policy.warnings)
-                                else str(exc)
+                            auth_tools = authorized_tools_for_context(pinned, ml_already_fetched=ml_fetched_in_turn)
+
+                        raw_tool_name = tc.name
+                        trace.tools_selected.append(raw_tool_name)
+                        trace.tools_attempted.append(raw_tool_name)
+
+                        # Block duplicate get_ml_diagnosis / get_vehicle_history calls cleanly.
+                        if raw_tool_name == ToolName.GET_ML_DIAGNOSIS.value and (
+                            ml_fetched_in_turn or current_ml is not None
+                        ):
+                            trace.tools_rejected.append(raw_tool_name)
+                            trace.steps.append(
+                                ToolStepTrace(
+                                    round_index=round_idx,
+                                    tool_name=raw_tool_name,
+                                    status="duplicate_blocked",
+                                    error_code="duplicate_ml_diagnosis",
+                                    arguments=dict(tc.arguments),
+                                )
+                            )
+                            if trace.tools_completed:
+                                force_synthesis_next_round = True
+                            _record_tool_turn(
+                                tc,
+                                {
+                                    "tool": raw_tool_name,
+                                    "status": "duplicate_blocked",
+                                    "error_code": "duplicate_ml_diagnosis",
+                                    "detail": (
+                                        "Результат ML-диагностики уже получен; "
+                                        "используй его для ответа или следующего шага."
+                                    ),
+                                },
+                            )
+                            continue
+                        if raw_tool_name == ToolName.GET_VEHICLE_HISTORY.value and history_data is not None:
+                            trace.tools_rejected.append(raw_tool_name)
+                            trace.steps.append(
+                                ToolStepTrace(
+                                    round_index=round_idx,
+                                    tool_name=raw_tool_name,
+                                    status="duplicate_blocked",
+                                    error_code="duplicate_vehicle_history",
+                                    arguments=dict(tc.arguments),
+                                )
+                            )
+                            force_synthesis_next_round = True
+                            _record_tool_turn(
+                                tc,
+                                {
+                                    "tool": raw_tool_name,
+                                    "status": "duplicate_blocked",
+                                    "error_code": "duplicate_vehicle_history",
+                                    "detail": (
+                                        "История проверок ТС уже получена; "
+                                        "сформируй итоговый JSON-ответ по уже загруженным данным."
+                                    ),
+                                },
+                            )
+                            continue
+
+                        try:
+                            enum_tool, validated_args = validate_tool_invocation(
+                                raw_tool_name,
+                                tc.arguments,
+                                pinned=pinned,
+                                authorized_tools=auth_tools,
+                            )
+                        except (ToolAuthorizationError, ToolValidationError) as exc:
+                            trace.tools_rejected.append(raw_tool_name)
+                            trace.steps.append(
+                                ToolStepTrace(
+                                    round_index=round_idx,
+                                    tool_name=raw_tool_name,
+                                    status="rejected",
+                                    error_code=exc.error_code,
+                                    arguments=dict(tc.arguments),
+                                )
+                            )
+                            is_policy_blocked_draft = (
+                                raw_tool_name == ToolName.PREPARE_TICKET_DRAFT.value
+                                and exc.error_code == "tool_not_authorized"
+                                and current_policy is not None
+                                and not current_policy.allow_draft
+                            )
+                            if is_policy_blocked_draft or exc.error_code in {
+                                "forbidden_write_tool",
+                                "prompt_injection_blocked",
+                                "foreign_engine_blocked",
+                            }:
+                                has_pol_warns = (
+                                    is_policy_blocked_draft
+                                    and current_policy is not None
+                                    and bool(current_policy.warnings)
+                                )
+                                err_text = (
+                                    "; ".join(current_policy.warnings)
+                                    if (has_pol_warns and current_policy is not None)
+                                    else str(exc)
+                                )
+                                sections = build_structured_sections(
+                                    ml=current_ml,
+                                    engine_model=engine_model,
+                                    limitations=[*warnings, err_text],
+                                    source_conflicts=active_conflicts,
+                                )
+                                return TurnOutcome(
+                                    status="blocked_policy",
+                                    chat_id=chat_id,
+                                    context_version=pinned_cv,
+                                    final_state=current_state,
+                                    content=err_text,
+                                    sections=sections,
+                                    evidence=list(evidence_map.values()),
+                                    ml=current_ml,
+                                    policy=current_policy,
+                                    warnings=[*warnings, err_text],
+                                    errors=[exc.error_code],
+                                    trace=trace,
+                                    ledger_summary=ledger.finalize(final_status="blocked_policy"),
+                                    correlation_id=corr_id,
+                                    evidence_guard_triggered=True,
+                                )
+                            # Incomplete or schema-invalid tool args get ONE bounded corrective model decision.
+                            if (
+                                not corrective_used
+                                and round_idx < max_rounds
+                                and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                            ):
+                                corrective_used = True
+                                trace.corrective_retries += 1
+                                _record_tool_turn(
+                                    tc,
+                                    {
+                                        "tool": raw_tool_name,
+                                        "status": "rejected",
+                                        "error_code": exc.error_code,
+                                        "detail": f"Исправь аргументы инструмента '{raw_tool_name}': {exc}",
+                                    },
+                                )
+                                break
+                            fb_outcome = _try_contextual_followup_fallback(exc.error_code)
+                            if fb_outcome is not None:
+                                return fb_outcome
+                            err_text = self._build_useful_refusal(
+                                engine_model=engine_model,
+                                summary=(
+                                    f"Не удалось корректно выполнить запрос к инструменту «{raw_tool_name}» "
+                                    f"(код ошибки: {exc.error_code})."
+                                ),
+                                next_action=(
+                                    f"Уточните узел, параметр или номер страницы руководства для {engine_model} "
+                                    "и повторите запрос."
+                                ),
                             )
                             sections = build_structured_sections(
                                 ml=current_ml,
                                 engine_model=engine_model,
                                 limitations=[*warnings, err_text],
-                                source_conflicts=active_conflicts,
                             )
                             return TurnOutcome(
-                                status="blocked_policy",
+                                status="insufficient_evidence",
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
                                 final_state=current_state,
@@ -3974,506 +4612,91 @@ class DiagnosticOrchestrator:
                                 warnings=[*warnings, err_text],
                                 errors=[exc.error_code],
                                 trace=trace,
-                                ledger_summary=ledger.finalize(final_status="blocked_policy"),
+                                ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
                                 correlation_id=corr_id,
-                                evidence_guard_triggered=True,
                             )
-                        # Incomplete or schema-invalid tool args get ONE bounded corrective model decision.
-                        if (
-                            not corrective_used
-                            and round_idx < max_rounds
-                            and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
-                        ):
-                            corrective_used = True
-                            trace.corrective_retries += 1
-                            observations.append(
+
+                        # Block identical repeated tool calls with the exact same arguments to avoid spin loops.
+                        tool_sig = self._canonical_tool_signature(enum_tool.value, validated_args.model_dump())
+                        if tool_sig in executed_tool_signatures:
+                            trace.tools_rejected.append(enum_tool.value)
+                            trace.steps.append(
+                                ToolStepTrace(
+                                    round_index=round_idx,
+                                    tool_name=enum_tool.value,
+                                    status="duplicate_blocked",
+                                    error_code="duplicate_tool_call",
+                                    arguments=validated_args.model_dump(),
+                                )
+                            )
+                            if trace.tools_completed:
+                                force_synthesis_next_round = True
+                            _record_tool_turn(
+                                tc,
                                 {
-                                    "tool": raw_tool_name,
-                                    "status": "rejected",
-                                    "error_code": exc.error_code,
-                                    "detail": f"Исправь аргументы инструмента '{raw_tool_name}': {exc}",
-                                }
+                                    "tool": enum_tool.value,
+                                    "status": "duplicate_blocked",
+                                    "error_code": "duplicate_tool_call",
+                                    "detail": (
+                                        f"Идентичный вызов '{enum_tool.value}' уже выполнен; "
+                                        "используй собранные наблюдения для итогового ответа или измени запрос."
+                                    ),
+                                },
                             )
                             continue
-                        fb_outcome = _try_contextual_followup_fallback(exc.error_code)
-                        if fb_outcome is not None:
-                            return fb_outcome
-                        err_text = f"Не удалось выполнить инструмент '{raw_tool_name}': {exc}"
-                        sections = build_structured_sections(
-                            ml=current_ml,
-                            engine_model=engine_model,
-                            limitations=[*warnings, err_text],
-                        )
-                        return TurnOutcome(
-                            status="insufficient_evidence",
-                            chat_id=chat_id,
-                            context_version=pinned_cv,
-                            final_state=current_state,
-                            content=err_text,
-                            sections=sections,
-                            evidence=list(evidence_map.values()),
-                            ml=current_ml,
-                            policy=current_policy,
-                            warnings=[*warnings, err_text],
-                            errors=[exc.error_code],
-                            trace=trace,
-                            ledger_summary=ledger.finalize(final_status="insufficient_evidence"),
-                            correlation_id=corr_id,
-                        )
 
-                    # Execute validated tool under separated 15s vs 60s timeout & cooperative cancel_event.
-                    t_tool = time.monotonic()
-                    tool_timeout = timeout_for_tool(enum_tool, self.settings, turn_deadline=turn_deadline)
-                    try:
-                        if enum_tool == ToolName.GET_ML_DIAGNOSIS:
-                            assert isinstance(validated_args, GetMLDiagnosisArgs)
-                            target_vid = validated_args.vehicle_id or vehicle_id
-                            target_sid = validated_args.session_id or session_id
-                            if not target_sid:
-                                raise ToolValidationError(
-                                    "session_id is required for get_ml_diagnosis", error_code="missing_session_id"
-                                )
-                            current_state = self._safe_transition(
-                                chat_id=chat_id,
-                                target_state=SessionState.FETCHING_DIAGNOSIS,
-                                expected_context_version=pinned_cv,
-                                vehicle_id=target_vid,
-                                session_id=target_sid,
-                                engine_model=engine_model,
-                            )
-
-                            def read_diagnosis(
-                                _cancel: threading.Event,
-                                vid: str = target_vid,
-                                sid: str = cast(str, target_sid),
-                            ) -> MLDiagnosis:
-                                return self.ml_client.diagnose(vid, sid)
-
-                            ml_res = execute_tool_with_deadline(
-                                read_diagnosis,
-                                timeout_s=tool_timeout,
-                                cancel_event=cancel,
-                                tool_name=enum_tool.value,
-                            )
-                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                            self._assert_fresh_and_not_cancelled(
-                                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
-                            )
-                            self._persist_pinned_diagnosis_if_supported(
-                                chat_id=chat_id,
-                                expected_context_version=pinned_cv,
-                                diagnosis=ml_res,
-                                cancel_event=cancel,
-                            )
-                            current_ml = ml_res
-                            ml_fetched_in_turn = True
-                            current_policy = assess_diagnosis_policy(
-                                ml_res, engine_model, settings=self.settings, capability_port=self.capability_port
-                            )
-                            warnings.extend(current_policy.warnings)
-                            trace.tools_completed.append(enum_tool.value)
-                            trace.steps.append(
-                                ToolStepTrace(
-                                    round_index=round_idx,
-                                    tool_name=enum_tool.value,
-                                    status="completed",
-                                    duration_ms=dur,
-                                    arguments=validated_args.model_dump(),
-                                    observation_summary={"status": ml_res.status, "anomaly_type": ml_res.anomaly_type},
-                                )
-                            )
-                            self._record_store_attempt(
-                                chat_id=chat_id,
-                                scenario_id=scenario_id,
-                                correlation_id=corr_id,
-                                step_kind="ml_diagnosis",
-                                provider="ml_api",
-                                model=ml_res.model_version,
-                                embedding_tokens=0,
-                                embedding_cost_usd=0.0,
-                                usage_source="lexical_zero",
-                                accounting_complete=True,
-                                latency_ms=dur,
-                                succeeded=True,
-                            )
-                            if not current_policy.allow_llm:
-                                if current_policy.target_state == SessionState.INSUFFICIENT_EVIDENCE:
-                                    self._safe_transition(
-                                        chat_id=chat_id,
-                                        target_state=SessionState.DIAGNOSED_ANOMALY,
-                                        expected_context_version=pinned_cv,
+                        # Execute validated tool under separated 15s vs 60s timeout & cooperative cancel_event.
+                        total_tools_executed += 1
+                        executed_tool_signatures.add(tool_sig)
+                        t_tool = time.monotonic()
+                        tool_timeout = timeout_for_tool(enum_tool, self.settings, turn_deadline=turn_deadline)
+                        try:
+                            if enum_tool == ToolName.GET_ML_DIAGNOSIS:
+                                assert isinstance(validated_args, GetMLDiagnosisArgs)
+                                target_vid = validated_args.vehicle_id or vehicle_id
+                                target_sid = validated_args.session_id or session_id
+                                if not target_sid:
+                                    raise ToolValidationError(
+                                        "session_id is required for get_ml_diagnosis", error_code="missing_session_id"
                                     )
-                                    current_state = self._safe_transition(
-                                        chat_id=chat_id,
-                                        target_state=SessionState.INSUFFICIENT_EVIDENCE,
-                                        expected_context_version=pinned_cv,
-                                    )
-                                    out_st: Literal["completed", "insufficient_evidence"] = "insufficient_evidence"
-                                else:
-                                    current_state = self._safe_transition(
-                                        chat_id=chat_id,
-                                        target_state=current_policy.target_state,
-                                        expected_context_version=pinned_cv,
-                                    )
-                                    out_st = "completed"
-                                sections = build_structured_sections(
-                                    ml=current_ml,
+                                current_state = self._safe_transition(
+                                    chat_id=chat_id,
+                                    target_state=SessionState.FETCHING_DIAGNOSIS,
+                                    expected_context_version=pinned_cv,
+                                    vehicle_id=target_vid,
+                                    session_id=target_sid,
                                     engine_model=engine_model,
-                                    limitations=[*warnings, current_policy.recommended_action],
-                                    evidence_gap=current_policy.evidence_gap,
-                                )
-                                txt = f"{current_policy.reason} {current_policy.recommended_action}".strip()
-                                self._persist_assistant_message(
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    content=txt,
-                                    sections=sections,
-                                    correlation_id=corr_id,
-                                )
-                                return TurnOutcome(
-                                    status=out_st,
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    final_state=current_state,
-                                    content=txt,
-                                    sections=sections,
-                                    evidence=[],
-                                    ml=current_ml,
-                                    policy=current_policy,
-                                    warnings=warnings,
-                                    trace=trace,
-                                    ledger_summary=ledger.finalize(final_status=out_st),
-                                    correlation_id=corr_id,
                                 )
 
-                            current_state = self._safe_transition(
-                                chat_id=chat_id,
-                                target_state=SessionState.DIAGNOSED_ANOMALY,
-                                expected_context_version=pinned_cv,
-                            )
-                            wrapped_obs, _ = wrap_external_ml_observation(ml_res)
-                            observations.append(
-                                {
-                                    "tool": enum_tool.value,
-                                    "status": "completed",
-                                    "ml_status": ml_res.status,
-                                    "anomaly_type": ml_res.anomaly_type,
-                                    "anomaly_score": ml_res.anomaly_score,
-                                    "confidence": ml_res.confidence,
-                                    "signal_quality": ml_res.signal_quality,
-                                    "observation": wrapped_obs,
-                                }
-                            )
-
-                        elif enum_tool == ToolName.SEARCH_MANUAL_EVIDENCE:
-                            assert isinstance(validated_args, SearchManualEvidenceArgs)
-                            found_chunks, found_conflicts = self._run_lexical_search(
-                                chat_id=chat_id,
-                                scenario_id=scenario_id,
-                                correlation_id=corr_id,
-                                engine_model=engine_model,
-                                query=validated_args.query,
-                                fault_code=validated_args.fault_code,
-                                top_k=validated_args.top_k,
-                                ledger=ledger,
-                                cancel_event=cancel,
-                                turn_deadline=turn_deadline,
-                            )
-                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                            manual_searched_in_turn = True
-                            for ch in found_chunks:
-                                evidence_map[ch.chunk_id] = ch
-                                retrieved_this_turn[ch.chunk_id] = ch
-                            active_conflicts = _merge_conflicts(active_conflicts, found_conflicts)
-                            trace.tools_completed.append(enum_tool.value)
-                            trace.steps.append(
-                                ToolStepTrace(
-                                    round_index=round_idx,
-                                    tool_name=enum_tool.value,
-                                    status="completed",
-                                    duration_ms=dur,
-                                    arguments=validated_args.model_dump(),
-                                    observation_summary={
-                                        "hit_count": len(found_chunks),
-                                        "conflicts": len(found_conflicts),
-                                    },
-                                )
-                            )
-                            observations.append(
-                                {
-                                    "tool": enum_tool.value,
-                                    "status": "completed",
-                                    "chunk_ids": [c.chunk_id for c in found_chunks],
-                                    "conflicts": len(active_conflicts),
-                                }
-                            )
-                            # 1-round verified dual-source conflict short-circuit when user asks a technical follow-up
-                            # (never dropping either conflicting manual and preserving conservative cold-engine rule).
-                            if active_conflicts and not is_draft_q:
-                                retained = _retain_dual_doc_conflict_chunks(
-                                    list(retrieved_this_turn.values()),
-                                    list(evidence_map.values()),
-                                    active_conflicts,
-                                )
-                                conflict_txt = _build_conflict_disclosure_text(active_conflicts)
-                                warnings.append(conflict_txt)
-                                sections = build_structured_sections(
-                                    ml=current_ml,
-                                    engine_model=engine_model,
-                                    citations=[
-                                        c.to_ticket_reference(
-                                            verbatim_quote=_select_supporting_quote(c, claim_text=conflict_txt)
-                                        )
-                                        for c in retained
-                                    ],
-                                    limitations=warnings,
-                                    source_conflicts=active_conflicts,
-                                )
-                                self._persist_assistant_message(
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    content=conflict_txt,
-                                    sections=sections,
-                                    correlation_id=corr_id,
-                                )
-                                return TurnOutcome(
-                                    status="completed",
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    final_state=current_state,
-                                    content=conflict_txt,
-                                    sections=sections,
-                                    evidence=retained,
-                                    ml=current_ml,
-                                    policy=current_policy,
-                                    warnings=warnings,
-                                    trace=trace,
-                                    ledger_summary=ledger.finalize(final_status="ok"),
-                                    correlation_id=corr_id,
-                                )
-
-                        elif enum_tool == ToolName.RESOLVE_EXACT_SPEC:
-                            assert isinstance(validated_args, ResolveExactSpecArgs)
-                            spec_chunks: list[EvidenceChunk] = []
-                            if validated_args.document_id and validated_args.pdf_page is not None:
-                                doc_id_arg = validated_args.document_id
-                                page_arg = int(validated_args.pdf_page)
-
-                                def read_page(
+                                def read_diagnosis(
                                     _cancel: threading.Event,
-                                    document: str = doc_id_arg,
-                                    number: int = page_arg,
-                                ) -> IndexedPage | None:
-                                    return self.retriever.get_page_text(document, number)
+                                    vid: str = target_vid,
+                                    sid: str = cast(str, target_sid),
+                                ) -> MLDiagnosis:
+                                    return self.ml_client.diagnose(vid, sid)
 
-                                page = execute_tool_with_deadline(
-                                    read_page,
+                                ml_res = execute_tool_with_deadline(
+                                    read_diagnosis,
                                     timeout_s=tool_timeout,
                                     cancel_event=cancel,
                                     tool_name=enum_tool.value,
                                 )
-                                if page is not None and page.engine_group == engine_group:
-                                    manifest = self.retriever.get_index_manifest()
-                                    manual_rec = self.capability_port.get_manual_record(page.document_id)
-                                    sha = manual_rec.sha256 if manual_rec is not None else ("0" * 64)
-                                    spec_chunks.append(
-                                        EvidenceChunk(
-                                            chunk_id=f"{page.document_id}-P{page.pdf_page:04d}-SPEC",
-                                            document_id=page.document_id,
-                                            manual=page.manual_citation,
-                                            engine_group=page.engine_group,
-                                            pdf_page=page.pdf_page,
-                                            document_sha256=sha,
-                                            document_version=manifest.extractor_version,
-                                            index_version=manifest.index_version,
-                                            text=page.text,
-                                            breadcrumb="",
-                                            score=1.0,
-                                            provenance_verified=True,
-                                            citation_eligible=True,
-                                            numeric_norms_eligible=page.numeric_norms_eligible,
-                                            has_visual_diagram=page.has_visual_diagram,
-                                            diagram_labels=page.diagram_labels,
-                                        )
-                                    )
-                            elif validated_args.spec_query:
-                                spec_chunks, spec_conflicts = self._run_lexical_search(
-                                    chat_id=chat_id,
-                                    scenario_id=scenario_id,
-                                    correlation_id=corr_id,
-                                    engine_model=engine_model,
-                                    query=validated_args.spec_query,
-                                    fault_code=current_ml.anomaly_type if current_ml else None,
-                                    top_k=4,
-                                    ledger=ledger,
-                                    cancel_event=cancel,
-                                    turn_deadline=turn_deadline,
+                                dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                                self._assert_fresh_and_not_cancelled(
+                                    chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
                                 )
-                                active_conflicts = _merge_conflicts(active_conflicts, spec_conflicts)
-                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                            manual_searched_in_turn = True
-                            for ch in spec_chunks:
-                                evidence_map[ch.chunk_id] = ch
-                                retrieved_this_turn[ch.chunk_id] = ch
-                            if len(evidence_map) >= 2:
-                                all_ev = list(evidence_map.values())
-                                ver_c = self.verifier.detect_source_conflicts(engine_model, all_ev)
-                                pol_c = detect_polarity_conflicts(
-                                    all_ev, engine_model=engine_model, capability_port=self.capability_port
-                                )
-                                active_conflicts = _merge_conflicts(active_conflicts, _merge_conflicts(ver_c, pol_c))
-                            trace.tools_completed.append(enum_tool.value)
-                            trace.steps.append(
-                                ToolStepTrace(
-                                    round_index=round_idx,
-                                    tool_name=enum_tool.value,
-                                    status="completed",
-                                    duration_ms=dur,
-                                    arguments=validated_args.model_dump(),
-                                    observation_summary={"found": len(spec_chunks)},
-                                )
-                            )
-                            observations.append(
-                                {
-                                    "tool": enum_tool.value,
-                                    "status": "completed",
-                                    "chunk_ids": [c.chunk_id for c in spec_chunks],
-                                }
-                            )
-
-                        elif enum_tool == ToolName.GET_VEHICLE_HISTORY:
-                            assert isinstance(validated_args, GetVehicleHistoryArgs)
-                            hist_vid = validated_args.vehicle_id or vehicle_id
-                            hist_limit = validated_args.limit
-
-                            def read_history(
-                                _cancel: threading.Event,
-                                vid: str = hist_vid,
-                                limit: int = hist_limit,
-                            ) -> dict[str, Any]:
-                                return self.history_reader.get_vehicle_history(vid, limit=limit)
-
-                            hist = execute_tool_with_deadline(
-                                read_history,
-                                timeout_s=tool_timeout,
-                                cancel_event=cancel,
-                                tool_name=enum_tool.value,
-                            )
-                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                            history_data = hist
-                            trace.tools_completed.append(enum_tool.value)
-                            trace.steps.append(
-                                ToolStepTrace(
-                                    round_index=round_idx,
-                                    tool_name=enum_tool.value,
-                                    status="completed",
-                                    duration_ms=dur,
-                                    arguments=validated_args.model_dump(),
-                                    observation_summary={"keys": sorted(hist.keys())},
-                                )
-                            )
-                            observations.append({"tool": enum_tool.value, "status": "completed", "history": hist})
-
-                        elif enum_tool == ToolName.PREPARE_TICKET_DRAFT:
-                            assert isinstance(validated_args, PrepareTicketDraftArgs)
-                            if current_ml is None:
-                                raise ToolValidationError(
-                                    "prepare_ticket_draft requires an active ML diagnosis first.",
-                                    error_code="missing_ml_diagnosis",
-                                )
-                            # Execute shared server-owned draft builder under DM_DRAFT_TOOL_TIMEOUT_SECONDS (60s).
-                            if not evidence_map:
-                                clean_d, _ = sanitize_untrusted_field(current_ml.description or "")
-                                q_str = (
-                                    f"{current_ml.anomaly_title or ''} {clean_d}".strip()
-                                    or current_ml.anomaly_type
-                                    or "проверка"
-                                )
-                                auto_chunks, auto_conflicts = self._run_lexical_search(
-                                    chat_id=chat_id,
-                                    scenario_id=scenario_id,
-                                    correlation_id=corr_id,
-                                    engine_model=engine_model,
-                                    query=q_str,
-                                    fault_code=current_ml.anomaly_type,
-                                    top_k=6,
-                                    ledger=ledger,
-                                    cancel_event=cancel,
-                                    turn_deadline=turn_deadline,
-                                )
-                                for ch in auto_chunks:
-                                    evidence_map[ch.chunk_id] = ch
-                                    retrieved_this_turn[ch.chunk_id] = ch
-                                active_conflicts = _merge_conflicts(active_conflicts, auto_conflicts)
-
-                            ml_snap = current_ml
-                            args_snap = validated_args
-                            policy_snap = current_policy
-                            conflicts_snap = list(active_conflicts)
-                            chunks_snap = list(evidence_map.values())
-
-                            def _build_draft_step(
-                                _lc: threading.Event,
-                                _ml: MLDiagnosis = ml_snap,
-                                _a: PrepareTicketDraftArgs = args_snap,
-                                _p: PolicyAssessment | None = policy_snap,
-                                _c: list[SourceConflict] = conflicts_snap,
-                                _ch: list[EvidenceChunk] = chunks_snap,
-                            ) -> DraftBuildOutcome:
-                                return build_verified_ticket_draft(
-                                    chat_id=chat_id,
-                                    context_version=pinned_cv,
-                                    engine_model=engine_model,
-                                    ml=_ml,
-                                    retrieved_chunks=_ch,
-                                    verifier=self.verifier,
-                                    candidate_conclusion=_a.conclusion,
-                                    candidate_operations=_a.operations,
-                                    candidate_spare_parts=_a.spare_parts,
-                                    candidate_urgency=_a.urgency,
-                                    settings=self.settings,
-                                    capability_port=self.capability_port,
-                                    policy_assessment=_p,
-                                    conflicts=_c,
-                                )
-
-                            draft_outcome = execute_tool_with_deadline(
-                                _build_draft_step,
-                                timeout_s=tool_timeout,
-                                cancel_event=cancel,
-                                tool_name=enum_tool.value,
-                            )
-                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                            warnings.extend(draft_outcome.warnings)
-                            self._assert_fresh_and_not_cancelled(
-                                chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
-                            )
-                            if draft_outcome.can_submit and draft_outcome.draft is not None:
-                                fresh_sess = self.state_store.get_chat_session(chat_id)
-                                if fresh_sess is None or fresh_sess.context_version != pinned_cv:
-                                    raise StaleContextError(
-                                        f"Session '{chat_id}' context_version changed before draft persistence."
-                                    )
-                                if not is_transition_allowed(fresh_sess.state, draft_outcome.target_state):
-                                    raise ValueError(
-                                        f"Illegal FSM transition for draft persistence: "
-                                        f"{fresh_sess.state.value} -> {draft_outcome.target_state.value}"
-                                    )
                                 self._persist_pinned_diagnosis_if_supported(
                                     chat_id=chat_id,
                                     expected_context_version=pinned_cv,
-                                    diagnosis=current_ml,
+                                    diagnosis=ml_res,
                                     cancel_event=cancel,
-                                    only_if_missing=True,
                                 )
-                                saved_draft = self.state_store.save_draft(draft_outcome.draft)
-                                prepared_draft = saved_draft
-                                current_state = self._safe_transition(
-                                    chat_id=chat_id,
-                                    target_state=draft_outcome.target_state,
-                                    expected_context_version=pinned_cv,
-                                    active_draft_id=saved_draft.draft_id,
+                                current_ml = ml_res
+                                ml_fetched_in_turn = True
+                                current_policy = assess_diagnosis_policy(
+                                    ml_res, engine_model, settings=self.settings, capability_port=self.capability_port
                                 )
+                                warnings.extend(current_policy.warnings)
                                 trace.tools_completed.append(enum_tool.value)
                                 trace.steps.append(
                                     ToolStepTrace(
@@ -4483,229 +4706,690 @@ class DiagnosticOrchestrator:
                                         duration_ms=dur,
                                         arguments=validated_args.model_dump(),
                                         observation_summary={
-                                            "draft_id": saved_draft.draft_id,
-                                            "operations": len(saved_draft.operations),
-                                            "requires_ack": saved_draft.requires_ack,
+                                            "status": ml_res.status,
+                                            "anomaly_type": ml_res.anomaly_type,
                                         },
                                     )
                                 )
-                                # Preserve verified draft result immediately WITHOUT a useless extra synthesis LLM call.
+                                self._record_store_attempt(
+                                    chat_id=chat_id,
+                                    scenario_id=scenario_id,
+                                    correlation_id=corr_id,
+                                    step_kind="ml_diagnosis",
+                                    provider="ml_api",
+                                    model=ml_res.model_version,
+                                    embedding_tokens=0,
+                                    embedding_cost_usd=0.0,
+                                    usage_source="lexical_zero",
+                                    accounting_complete=True,
+                                    latency_ms=dur,
+                                    succeeded=True,
+                                )
+                                if not current_policy.allow_llm:
+                                    if current_policy.target_state == SessionState.INSUFFICIENT_EVIDENCE:
+                                        self._safe_transition(
+                                            chat_id=chat_id,
+                                            target_state=SessionState.DIAGNOSED_ANOMALY,
+                                            expected_context_version=pinned_cv,
+                                        )
+                                        current_state = self._safe_transition(
+                                            chat_id=chat_id,
+                                            target_state=SessionState.INSUFFICIENT_EVIDENCE,
+                                            expected_context_version=pinned_cv,
+                                        )
+                                        out_st: Literal["completed", "insufficient_evidence"] = "insufficient_evidence"
+                                    else:
+                                        current_state = self._safe_transition(
+                                            chat_id=chat_id,
+                                            target_state=current_policy.target_state,
+                                            expected_context_version=pinned_cv,
+                                        )
+                                        out_st = "completed"
+                                    sections = build_structured_sections(
+                                        ml=current_ml,
+                                        engine_model=engine_model,
+                                        limitations=[*warnings, current_policy.recommended_action],
+                                        evidence_gap=current_policy.evidence_gap,
+                                    )
+                                    txt = f"{current_policy.reason} {current_policy.recommended_action}".strip()
+                                    self._persist_assistant_message(
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        content=txt,
+                                        sections=sections,
+                                        correlation_id=corr_id,
+                                    )
+                                    return TurnOutcome(
+                                        status=out_st,
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        final_state=current_state,
+                                        content=txt,
+                                        sections=sections,
+                                        evidence=[],
+                                        ml=current_ml,
+                                        policy=current_policy,
+                                        warnings=warnings,
+                                        trace=trace,
+                                        ledger_summary=ledger.finalize(final_status=out_st),
+                                        correlation_id=corr_id,
+                                    )
+
+                                current_state = self._safe_transition(
+                                    chat_id=chat_id,
+                                    target_state=SessionState.DIAGNOSED_ANOMALY,
+                                    expected_context_version=pinned_cv,
+                                )
+                                wrapped_obs, _ = wrap_external_ml_observation(ml_res)
+                                _record_tool_turn(
+                                    tc,
+                                    {
+                                        "tool": enum_tool.value,
+                                        "status": "completed",
+                                        "ml_status": ml_res.status,
+                                        "anomaly_type": ml_res.anomaly_type,
+                                        "anomaly_score": ml_res.anomaly_score,
+                                        "confidence": ml_res.confidence,
+                                        "signal_quality": ml_res.signal_quality,
+                                        "observation": wrapped_obs,
+                                    },
+                                )
+
+                            elif enum_tool == ToolName.SEARCH_MANUAL_EVIDENCE:
+                                assert isinstance(validated_args, SearchManualEvidenceArgs)
+                                found_chunks, found_conflicts = self._run_lexical_search(
+                                    chat_id=chat_id,
+                                    scenario_id=scenario_id,
+                                    correlation_id=corr_id,
+                                    engine_model=engine_model,
+                                    query=validated_args.query,
+                                    fault_code=validated_args.fault_code,
+                                    top_k=validated_args.top_k,
+                                    ledger=ledger,
+                                    cancel_event=cancel,
+                                    turn_deadline=turn_deadline,
+                                )
+                                dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                                manual_searched_in_turn = True
+                                for ch in found_chunks:
+                                    evidence_map[ch.chunk_id] = ch
+                                    retrieved_this_turn[ch.chunk_id] = ch
+                                active_conflicts = _merge_conflicts(active_conflicts, found_conflicts)
+                                trace.tools_completed.append(enum_tool.value)
+                                trace.steps.append(
+                                    ToolStepTrace(
+                                        round_index=round_idx,
+                                        tool_name=enum_tool.value,
+                                        status="completed",
+                                        duration_ms=dur,
+                                        arguments=validated_args.model_dump(),
+                                        observation_summary={
+                                            "hit_count": len(found_chunks),
+                                            "conflicts": len(found_conflicts),
+                                        },
+                                    )
+                                )
+                                _record_tool_turn(
+                                    tc,
+                                    {
+                                        "tool": enum_tool.value,
+                                        "status": "completed",
+                                        "chunk_ids": [c.chunk_id for c in found_chunks],
+                                        "conflicts": len(found_conflicts),
+                                        "note": (
+                                            "релевантных фрагментов в руководствах этого двигателя не найдено"
+                                            if not found_chunks
+                                            else ""
+                                        ),
+                                    },
+                                )
+                                # 1-round verified conflict short-circuit ONLY for fresh conflicts on standalone
+                                # technical queries (never hijacking draft, driving, history, or multi-tool rounds).
+                                if (
+                                    found_conflicts
+                                    and not is_draft_q
+                                    and not is_op_drive
+                                    and not is_hist_q
+                                    and not has_more_in_batch
+                                ):
+                                    retained = _retain_dual_doc_conflict_chunks(
+                                        list(retrieved_this_turn.values()),
+                                        list(evidence_map.values()),
+                                        found_conflicts,
+                                    )
+                                    conflict_txt = _build_conflict_disclosure_text(found_conflicts)
+                                    warnings.append(conflict_txt)
+                                    sections = build_structured_sections(
+                                        ml=current_ml,
+                                        engine_model=engine_model,
+                                        citations=[
+                                            c.to_ticket_reference(
+                                                verbatim_quote=_select_supporting_quote(c, claim_text=conflict_txt)
+                                            )
+                                            for c in retained
+                                        ],
+                                        limitations=warnings,
+                                        source_conflicts=found_conflicts,
+                                    )
+                                    self._persist_assistant_message(
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        content=conflict_txt,
+                                        sections=sections,
+                                        correlation_id=corr_id,
+                                    )
+                                    return TurnOutcome(
+                                        status="completed",
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        final_state=current_state,
+                                        content=conflict_txt,
+                                        sections=sections,
+                                        evidence=retained,
+                                        ml=current_ml,
+                                        policy=current_policy,
+                                        warnings=warnings,
+                                        trace=trace,
+                                        ledger_summary=ledger.finalize(final_status="ok"),
+                                        correlation_id=corr_id,
+                                    )
+
+                            elif enum_tool == ToolName.RESOLVE_EXACT_SPEC:
+                                assert isinstance(validated_args, ResolveExactSpecArgs)
+                                spec_chunks: list[EvidenceChunk] = []
+                                spec_note = ""
+                                if validated_args.document_id and validated_args.pdf_page is not None:
+                                    doc_id_arg = validated_args.document_id
+                                    page_arg = int(validated_args.pdf_page)
+
+                                    def read_page(
+                                        _cancel: threading.Event,
+                                        document: str = doc_id_arg,
+                                        number: int = page_arg,
+                                    ) -> IndexedPage | None:
+                                        return self.retriever.get_page_text(document, number)
+
+                                    page = execute_tool_with_deadline(
+                                        read_page,
+                                        timeout_s=tool_timeout,
+                                        cancel_event=cancel,
+                                        tool_name=enum_tool.value,
+                                    )
+                                    if page is not None and page.engine_group == engine_group:
+                                        manifest = self.retriever.get_index_manifest()
+                                        manual_rec = self.capability_port.get_manual_record(page.document_id)
+                                        sha = manual_rec.sha256 if manual_rec is not None else ("0" * 64)
+                                        spec_chunks.append(
+                                            EvidenceChunk(
+                                                chunk_id=f"{page.document_id}-P{page.pdf_page:04d}-SPEC",
+                                                document_id=page.document_id,
+                                                manual=page.manual_citation,
+                                                engine_group=page.engine_group,
+                                                pdf_page=page.pdf_page,
+                                                document_sha256=sha,
+                                                document_version=manifest.extractor_version,
+                                                index_version=manifest.index_version,
+                                                text=page.text,
+                                                breadcrumb="",
+                                                score=1.0,
+                                                provenance_verified=True,
+                                                citation_eligible=True,
+                                                numeric_norms_eligible=page.numeric_norms_eligible,
+                                                has_visual_diagram=page.has_visual_diagram,
+                                                diagram_labels=page.diagram_labels,
+                                            )
+                                        )
+                                    else:
+                                        spec_note = (
+                                            f"страница {doc_id_arg} стр. {page_arg} не найдена или "
+                                            f"не относится к двигателю {engine_model}"
+                                        )
+                                elif validated_args.spec_query:
+                                    spec_chunks, spec_conflicts = self._run_lexical_search(
+                                        chat_id=chat_id,
+                                        scenario_id=scenario_id,
+                                        correlation_id=corr_id,
+                                        engine_model=engine_model,
+                                        query=validated_args.spec_query,
+                                        fault_code=current_ml.anomaly_type if current_ml else None,
+                                        top_k=4,
+                                        ledger=ledger,
+                                        cancel_event=cancel,
+                                        turn_deadline=turn_deadline,
+                                    )
+                                    active_conflicts = _merge_conflicts(active_conflicts, spec_conflicts)
+                                    if not spec_chunks:
+                                        spec_note = "по запросу норматива не найдено подтверждённых фрагментов"
+                                dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                                manual_searched_in_turn = True
+                                for ch in spec_chunks:
+                                    evidence_map[ch.chunk_id] = ch
+                                    retrieved_this_turn[ch.chunk_id] = ch
+                                if len(evidence_map) >= 2:
+                                    all_ev = list(evidence_map.values())
+                                    ver_c = self.verifier.detect_source_conflicts(engine_model, all_ev)
+                                    pol_c = detect_polarity_conflicts(
+                                        all_ev, engine_model=engine_model, capability_port=self.capability_port
+                                    )
+                                    merged_spec_c = _merge_conflicts(ver_c, pol_c)
+                                    active_conflicts = _merge_conflicts(active_conflicts, merged_spec_c)
+                                trace.tools_completed.append(enum_tool.value)
+                                trace.steps.append(
+                                    ToolStepTrace(
+                                        round_index=round_idx,
+                                        tool_name=enum_tool.value,
+                                        status="completed",
+                                        duration_ms=dur,
+                                        arguments=validated_args.model_dump(),
+                                        observation_summary={"found": len(spec_chunks)},
+                                    )
+                                )
+                                _record_tool_turn(
+                                    tc,
+                                    {
+                                        "tool": enum_tool.value,
+                                        "status": "completed",
+                                        "chunk_ids": [c.chunk_id for c in spec_chunks],
+                                        "conflicts": len(active_conflicts),
+                                        "note": spec_note,
+                                    },
+                                )
+
+                            elif enum_tool == ToolName.GET_VEHICLE_HISTORY:
+                                assert isinstance(validated_args, GetVehicleHistoryArgs)
+                                hist_vid = validated_args.vehicle_id or vehicle_id
+                                hist_limit = validated_args.limit
+
+                                def read_history(
+                                    _cancel: threading.Event,
+                                    vid: str = hist_vid,
+                                    limit: int = hist_limit,
+                                ) -> dict[str, Any]:
+                                    return self.history_reader.get_vehicle_history(vid, limit=limit)
+
+                                hist = execute_tool_with_deadline(
+                                    read_history,
+                                    timeout_s=tool_timeout,
+                                    cancel_event=cancel,
+                                    tool_name=enum_tool.value,
+                                )
+                                dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                                history_data = hist
+                                trace.tools_completed.append(enum_tool.value)
+                                trace.steps.append(
+                                    ToolStepTrace(
+                                        round_index=round_idx,
+                                        tool_name=enum_tool.value,
+                                        status="completed",
+                                        duration_ms=dur,
+                                        arguments=validated_args.model_dump(),
+                                        observation_summary={"keys": sorted(hist.keys())},
+                                    )
+                                )
+                                _record_tool_turn(
+                                    tc,
+                                    {"tool": enum_tool.value, "status": "completed", "history": hist},
+                                )
+
+                            elif enum_tool == ToolName.PREPARE_TICKET_DRAFT:
+                                assert isinstance(validated_args, PrepareTicketDraftArgs)
+                                if current_ml is None:
+                                    raise ToolValidationError(
+                                        "prepare_ticket_draft requires an active ML diagnosis first.",
+                                        error_code="missing_ml_diagnosis",
+                                    )
+                                # Execute shared server-owned draft builder under DM_DRAFT_TOOL_TIMEOUT_SECONDS (60s).
+                                if not evidence_map:
+                                    clean_d, _ = sanitize_untrusted_field(current_ml.description or "")
+                                    q_str = (
+                                        f"{current_ml.anomaly_title or ''} {clean_d}".strip()
+                                        or current_ml.anomaly_type
+                                        or "проверка"
+                                    )
+                                    auto_chunks, auto_conflicts = self._run_lexical_search(
+                                        chat_id=chat_id,
+                                        scenario_id=scenario_id,
+                                        correlation_id=corr_id,
+                                        engine_model=engine_model,
+                                        query=q_str,
+                                        fault_code=current_ml.anomaly_type,
+                                        top_k=6,
+                                        ledger=ledger,
+                                        cancel_event=cancel,
+                                        turn_deadline=turn_deadline,
+                                    )
+                                    for ch in auto_chunks:
+                                        evidence_map[ch.chunk_id] = ch
+                                        retrieved_this_turn[ch.chunk_id] = ch
+                                    active_conflicts = _merge_conflicts(active_conflicts, auto_conflicts)
+
+                                ml_snap = current_ml
+                                args_snap = validated_args
+                                policy_snap = current_policy
+                                conflicts_snap = list(active_conflicts)
+                                chunks_snap = list(evidence_map.values())
+
+                                def _build_draft_step(
+                                    _lc: threading.Event,
+                                    _ml: MLDiagnosis = ml_snap,
+                                    _a: PrepareTicketDraftArgs = args_snap,
+                                    _p: PolicyAssessment | None = policy_snap,
+                                    _c: list[SourceConflict] = conflicts_snap,
+                                    _ch: list[EvidenceChunk] = chunks_snap,
+                                ) -> DraftBuildOutcome:
+                                    return build_verified_ticket_draft(
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        engine_model=engine_model,
+                                        ml=_ml,
+                                        retrieved_chunks=_ch,
+                                        verifier=self.verifier,
+                                        candidate_conclusion=_a.conclusion,
+                                        candidate_operations=_a.operations,
+                                        candidate_spare_parts=_a.spare_parts,
+                                        candidate_urgency=_a.urgency,
+                                        settings=self.settings,
+                                        capability_port=self.capability_port,
+                                        policy_assessment=_p,
+                                        conflicts=_c,
+                                    )
+
+                                draft_outcome = execute_tool_with_deadline(
+                                    _build_draft_step,
+                                    timeout_s=tool_timeout,
+                                    cancel_event=cancel,
+                                    tool_name=enum_tool.value,
+                                )
+                                dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                                warnings.extend(draft_outcome.warnings)
+                                self._assert_fresh_and_not_cancelled(
+                                    chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+                                )
+                                if draft_outcome.can_submit and draft_outcome.draft is not None:
+                                    fresh_sess = self.state_store.get_chat_session(chat_id)
+                                    if fresh_sess is None or fresh_sess.context_version != pinned_cv:
+                                        raise StaleContextError(
+                                            f"Session '{chat_id}' context_version changed before draft persistence."
+                                        )
+                                    if not is_transition_allowed(fresh_sess.state, draft_outcome.target_state):
+                                        raise ValueError(
+                                            f"Illegal FSM transition for draft persistence: "
+                                            f"{fresh_sess.state.value} -> {draft_outcome.target_state.value}"
+                                        )
+                                    self._persist_pinned_diagnosis_if_supported(
+                                        chat_id=chat_id,
+                                        expected_context_version=pinned_cv,
+                                        diagnosis=current_ml,
+                                        cancel_event=cancel,
+                                        only_if_missing=True,
+                                    )
+                                    saved_draft = self.state_store.save_draft(draft_outcome.draft)
+                                    prepared_draft = saved_draft
+                                    current_state = self._safe_transition(
+                                        chat_id=chat_id,
+                                        target_state=draft_outcome.target_state,
+                                        expected_context_version=pinned_cv,
+                                        active_draft_id=saved_draft.draft_id,
+                                    )
+                                    trace.tools_completed.append(enum_tool.value)
+                                    trace.steps.append(
+                                        ToolStepTrace(
+                                            round_index=round_idx,
+                                            tool_name=enum_tool.value,
+                                            status="completed",
+                                            duration_ms=dur,
+                                            arguments=validated_args.model_dump(),
+                                            observation_summary={
+                                                "draft_id": saved_draft.draft_id,
+                                                "operations": len(saved_draft.operations),
+                                                "requires_ack": saved_draft.requires_ack,
+                                            },
+                                        )
+                                    )
+                                    # Preserve verified draft immediately WITHOUT a redundant extra synthesis LLM call.
+                                    sections = build_structured_sections(
+                                        ml=current_ml,
+                                        engine_model=engine_model,
+                                        manual_checks=saved_draft.operation_evidence,
+                                        citations=saved_draft.references,
+                                        limitations=warnings,
+                                    )
+                                    op_meaning = saved_draft.urgency_rationale.operational_meaning
+                                    content = (
+                                        f"Подготовлен проверенный черновик заявки {saved_draft.draft_id} "
+                                        f"(срочность: {saved_draft.urgency} — {op_meaning}). "
+                                        "Заявка не отправлена в ТОиР и ожидает явного подтверждения механика."
+                                    )
+                                    self._persist_assistant_message(
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        content=content,
+                                        sections=sections,
+                                        correlation_id=corr_id,
+                                    )
+                                    return TurnOutcome(
+                                        status="completed",
+                                        chat_id=chat_id,
+                                        context_version=pinned_cv,
+                                        final_state=current_state,
+                                        content=content,
+                                        sections=sections,
+                                        evidence=list(evidence_map.values()),
+                                        ml=current_ml,
+                                        policy=current_policy,
+                                        prepared_draft=saved_draft,
+                                        history_data=history_data,
+                                        warnings=warnings,
+                                        trace=trace,
+                                        ledger_summary=ledger.finalize(final_status="ok"),
+                                        correlation_id=corr_id,
+                                    )
+
+                                # Draft failed policy/evidence/conflict/verifier gate -> fail closed cleanly.
+                                trace.tools_failed.append(enum_tool.value)
+                                trace.steps.append(
+                                    ToolStepTrace(
+                                        round_index=round_idx,
+                                        tool_name=enum_tool.value,
+                                        status="failed",
+                                        error_code="draft_verification_or_evidence_gap",
+                                        duration_ms=dur,
+                                        arguments=validated_args.model_dump(),
+                                    )
+                                )
+                                if (
+                                    draft_outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE
+                                    and is_transition_allowed(current_state, SessionState.INSUFFICIENT_EVIDENCE)
+                                ):
+                                    current_state = self._safe_transition(
+                                        chat_id=chat_id,
+                                        target_state=SessionState.INSUFFICIENT_EVIDENCE,
+                                        expected_context_version=pinned_cv,
+                                    )
+                                gap = draft_outcome.evidence_gap
+                                policy_blocked_only = (
+                                    gap is None
+                                    and draft_outcome.policy is not None
+                                    and not draft_outcome.policy.allow_draft
+                                )
+                                refusal = (
+                                    gap.recommendation_text
+                                    if gap is not None
+                                    else (
+                                        "; ".join(draft_outcome.warnings)
+                                        if policy_blocked_only and draft_outcome.warnings
+                                        else self._build_useful_refusal(
+                                            engine_model=engine_model,
+                                            summary=(
+                                                "Черновик заявки не может быть создан "
+                                                "без подтверждённых оснований."
+                                            ),
+                                            next_action=(
+                                                f"Выполните очную дефектовку двигателя {engine_model} и при "
+                                                "необходимости оформите заявку вне системы по регламенту автопарка."
+                                            ),
+                                        )
+                                    )
+                                )
                                 sections = build_structured_sections(
                                     ml=current_ml,
                                     engine_model=engine_model,
-                                    manual_checks=saved_draft.operation_evidence,
-                                    citations=saved_draft.references,
                                     limitations=warnings,
-                                )
-                                op_meaning = saved_draft.urgency_rationale.operational_meaning
-                                content = (
-                                    f"Подготовлен проверенный черновик заявки {saved_draft.draft_id} "
-                                    f"(срочность: {saved_draft.urgency} — {op_meaning}). "
-                                    "Заявка не отправлена в ТОиР и ожидает явного подтверждения механика."
+                                    source_conflicts=draft_outcome.conflicts,
+                                    evidence_gap=gap,
                                 )
                                 self._persist_assistant_message(
                                     chat_id=chat_id,
                                     context_version=pinned_cv,
-                                    content=content,
+                                    content=refusal,
                                     sections=sections,
                                     correlation_id=corr_id,
                                 )
+                                out_fail_status: Literal["blocked_policy", "insufficient_evidence"] = (
+                                    "blocked_policy" if policy_blocked_only else "insufficient_evidence"
+                                )
+                                retained_ev = _retain_dual_doc_conflict_chunks(
+                                    list(evidence_map.values()),
+                                    list(evidence_map.values()),
+                                    draft_outcome.conflicts,
+                                )
                                 return TurnOutcome(
-                                    status="completed",
+                                    status=out_fail_status,
                                     chat_id=chat_id,
                                     context_version=pinned_cv,
                                     final_state=current_state,
-                                    content=content,
+                                    content=refusal,
                                     sections=sections,
-                                    evidence=list(evidence_map.values()),
+                                    evidence=retained_ev,
                                     ml=current_ml,
                                     policy=current_policy,
-                                    prepared_draft=saved_draft,
+                                    prepared_draft=None,
                                     history_data=history_data,
                                     warnings=warnings,
+                                    errors=["draft_rejected"],
                                     trace=trace,
-                                    ledger_summary=ledger.finalize(final_status="ok"),
+                                    ledger_summary=ledger.finalize(final_status=out_fail_status),
                                     correlation_id=corr_id,
                                 )
 
-                            # Draft failed policy/evidence/conflict/verifier gate -> fail closed cleanly.
+                        except StaleContextError:
+                            raise
+                        except (OrchestratorCancelledError, ToolCancelledError, LLMCancelledError):
+                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
                             trace.tools_failed.append(enum_tool.value)
                             trace.steps.append(
                                 ToolStepTrace(
                                     round_index=round_idx,
                                     tool_name=enum_tool.value,
-                                    status="failed",
-                                    error_code="draft_verification_or_evidence_gap",
+                                    status="cancelled",
+                                    error_code="tool_cancelled",
                                     duration_ms=dur,
-                                    arguments=validated_args.model_dump(),
                                 )
                             )
-                            if (
-                                draft_outcome.target_state == SessionState.INSUFFICIENT_EVIDENCE
-                                and is_transition_allowed(current_state, SessionState.INSUFFICIENT_EVIDENCE)
-                            ):
-                                current_state = self._safe_transition(
+                            raise
+                        except ToolTimeoutError as exc:
+                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                            trace.tools_failed.append(enum_tool.value)
+                            trace.steps.append(
+                                ToolStepTrace(
+                                    round_index=round_idx,
+                                    tool_name=enum_tool.value,
+                                    status="timeout",
+                                    error_code=exc.error_code,
+                                    duration_ms=dur,
+                                )
+                            )
+                            if enum_tool == ToolName.GET_ML_DIAGNOSIS:
+                                current_state = self._transition_to_service_error_if_fetching(
+                                    chat_id=chat_id, expected_context_version=pinned_cv
+                                )
+                            raise
+                        except Exception as exc:
+                            dur = max(0, int((time.monotonic() - t_tool) * 1000))
+                            trace.tools_failed.append(enum_tool.value)
+                            err_code = getattr(exc, "error_code", type(exc).__name__)
+                            trace.steps.append(
+                                ToolStepTrace(
+                                    round_index=round_idx,
+                                    tool_name=enum_tool.value,
+                                    status="failed",
+                                    error_code=err_code,
+                                    duration_ms=dur,
+                                )
+                            )
+                            if enum_tool == ToolName.GET_ML_DIAGNOSIS:
+                                self._record_store_attempt(
                                     chat_id=chat_id,
-                                    target_state=SessionState.INSUFFICIENT_EVIDENCE,
-                                    expected_context_version=pinned_cv,
+                                    scenario_id=scenario_id,
+                                    correlation_id=corr_id,
+                                    step_kind="ml_diagnosis",
+                                    provider="ml_api",
+                                    model="ml_api",
+                                    embedding_tokens=0,
+                                    embedding_cost_usd=0.0,
+                                    usage_source="lexical_zero",
+                                    accounting_complete=True,
+                                    latency_ms=dur,
+                                    succeeded=False,
+                                    error_code=err_code,
                                 )
-                            gap = draft_outcome.evidence_gap
-                            policy_blocked_only = (
-                                gap is None
-                                and draft_outcome.policy is not None
-                                and not draft_outcome.policy.allow_draft
-                            )
-                            refusal = (
-                                gap.recommendation_text
-                                if gap is not None
-                                else (
-                                    "; ".join(draft_outcome.warnings)
-                                    if policy_blocked_only and draft_outcome.warnings
-                                    else "Черновик заявки не может быть создан."
+                                current_state = self._transition_to_service_error_if_fetching(
+                                    chat_id=chat_id, expected_context_version=pinned_cv
                                 )
+                            if (
+                                current_state in CHAT_ALLOWED_STATES
+                                and not corrective_used
+                                and round_idx < max_rounds
+                                and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                            ):
+                                corrective_used = True
+                                trace.corrective_retries += 1
+                                _record_tool_turn(
+                                    tc,
+                                    {
+                                        "tool": enum_tool.value,
+                                        "status": "failed",
+                                        "error_code": err_code,
+                                        "detail": TelemetrySanitizer.redact_text(str(exc)),
+                                    },
+                                )
+                                break
+                            safe_err = TelemetrySanitizer.redact_text(str(exc))
+                            err_msg = self._build_useful_refusal(
+                                engine_model=engine_model,
+                                summary=f"Ошибка выполнения инструмента «{enum_tool.value}»: {safe_err}.",
+                                next_action=(
+                                    "Повторите запрос через несколько секунд или проверьте доступность "
+                                    "подключённого сервиса."
+                                ),
+                                include_checked_docs=False,
                             )
                             sections = build_structured_sections(
                                 ml=current_ml,
                                 engine_model=engine_model,
-                                limitations=warnings,
-                                source_conflicts=draft_outcome.conflicts,
-                                evidence_gap=gap,
-                            )
-                            self._persist_assistant_message(
-                                chat_id=chat_id,
-                                context_version=pinned_cv,
-                                content=refusal,
-                                sections=sections,
-                                correlation_id=corr_id,
-                            )
-                            out_fail_status: Literal["blocked_policy", "insufficient_evidence"] = (
-                                "blocked_policy" if policy_blocked_only else "insufficient_evidence"
+                                limitations=[*warnings, err_msg],
                             )
                             return TurnOutcome(
-                                status=out_fail_status,
+                                status="error",
                                 chat_id=chat_id,
                                 context_version=pinned_cv,
                                 final_state=current_state,
-                                content=refusal,
+                                content=err_msg,
                                 sections=sections,
-                                evidence=_retain_dual_doc_conflict_chunks(
-                                    list(evidence_map.values()), list(evidence_map.values()), draft_outcome.conflicts
-                                ),
+                                evidence=list(evidence_map.values()),
                                 ml=current_ml,
                                 policy=current_policy,
-                                prepared_draft=None,
-                                history_data=history_data,
-                                warnings=warnings,
-                                errors=["draft_rejected"],
+                                warnings=[*warnings, err_msg],
+                                errors=[err_code],
                                 trace=trace,
-                                ledger_summary=ledger.finalize(final_status=out_fail_status),
+                                ledger_summary=ledger.finalize(final_status="error"),
                                 correlation_id=corr_id,
                             )
-
-                    except StaleContextError:
-                        raise
-                    except (OrchestratorCancelledError, ToolCancelledError, LLMCancelledError):
-                        dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                        trace.tools_failed.append(enum_tool.value)
-                        trace.steps.append(
-                            ToolStepTrace(
-                                round_index=round_idx,
-                                tool_name=enum_tool.value,
-                                status="cancelled",
-                                error_code="tool_cancelled",
-                                duration_ms=dur,
-                            )
+                    if round_assistant_calls:
+                        tool_turn_history.append(
+                            {"role": "assistant", "content": "", "tool_calls": round_assistant_calls}
                         )
-                        raise
-                    except ToolTimeoutError as exc:
-                        dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                        trace.tools_failed.append(enum_tool.value)
-                        trace.steps.append(
-                            ToolStepTrace(
-                                round_index=round_idx,
-                                tool_name=enum_tool.value,
-                                status="timeout",
-                                error_code=exc.error_code,
-                                duration_ms=dur,
-                            )
-                        )
-                        if enum_tool == ToolName.GET_ML_DIAGNOSIS:
-                            current_state = self._transition_to_service_error_if_fetching(
-                                chat_id=chat_id, expected_context_version=pinned_cv
-                            )
-                        raise
-                    except Exception as exc:
-                        dur = max(0, int((time.monotonic() - t_tool) * 1000))
-                        trace.tools_failed.append(enum_tool.value)
-                        err_code = getattr(exc, "error_code", type(exc).__name__)
-                        trace.steps.append(
-                            ToolStepTrace(
-                                round_index=round_idx,
-                                tool_name=enum_tool.value,
-                                status="failed",
-                                error_code=err_code,
-                                duration_ms=dur,
-                            )
-                        )
-                        if enum_tool == ToolName.GET_ML_DIAGNOSIS:
-                            self._record_store_attempt(
-                                chat_id=chat_id,
-                                scenario_id=scenario_id,
-                                correlation_id=corr_id,
-                                step_kind="ml_diagnosis",
-                                provider="ml_api",
-                                model="ml_api",
-                                embedding_tokens=0,
-                                embedding_cost_usd=0.0,
-                                usage_source="lexical_zero",
-                                accounting_complete=True,
-                                latency_ms=dur,
-                                succeeded=False,
-                                error_code=err_code,
-                            )
-                            current_state = self._transition_to_service_error_if_fetching(
-                                chat_id=chat_id, expected_context_version=pinned_cv
-                            )
-                        if (
-                            current_state in CHAT_ALLOWED_STATES
-                            and not corrective_used
-                            and round_idx < max_rounds
-                            and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
-                        ):
-                            corrective_used = True
-                            trace.corrective_retries += 1
-                            observations.append(
-                                {
-                                    "tool": enum_tool.value,
-                                    "status": "failed",
-                                    "error_code": err_code,
-                                    "detail": TelemetrySanitizer.redact_text(str(exc)),
-                                }
-                            )
-                            continue
-                        safe_err = TelemetrySanitizer.redact_text(str(exc))
-                        err_msg = f"Ошибка выполнения инструмента '{enum_tool.value}': {safe_err}"
-                        sections = build_structured_sections(
-                            ml=current_ml,
-                            engine_model=engine_model,
-                            limitations=[*warnings, err_msg],
-                        )
-                        return TurnOutcome(
-                            status="error",
-                            chat_id=chat_id,
-                            context_version=pinned_cv,
-                            final_state=current_state,
-                            content=err_msg,
-                            sections=sections,
-                            evidence=list(evidence_map.values()),
-                            ml=current_ml,
-                            policy=current_policy,
-                            warnings=[*warnings, err_msg],
-                            errors=[err_code],
-                            trace=trace,
-                            ledger_summary=ledger.finalize(final_status="error"),
-                            correlation_id=corr_id,
-                        )
+                        tool_turn_history.extend(round_tool_responses)
                     continue
 
                 # Branch 2: Model emitted final answer (no tool call)
@@ -4760,30 +5444,34 @@ class DiagnosticOrchestrator:
                             if exc.error_code == "unclosed_think":
                                 raise
                             parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
-                        elif _MALFORMED_STRUCTURED_PREFIX_RE.match(raw_text):
-                            if (
-                                not corrective_used
-                                and round_idx < max_rounds
-                                and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
-                            ):
-                                corrective_used = True
-                                trace.corrective_retries += 1
-                                observations.append(
-                                    {
-                                        "tool": "format_guard",
-                                        "status": "retry",
-                                        "detail": "Верни валидный JSON ответа или корректный вызов инструмента.",
-                                    }
-                                )
-                                continue
-                            fb_outcome = _try_contextual_followup_fallback("malformed_tool_selection_output")
-                            if fb_outcome is not None:
-                                return fb_outcome
-                            parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
                         else:
-                            parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
+                            # Strip closed <think>...</think> blocks before inspecting or exposing plain-text output.
+                            clean_plain = strip_closed_think_blocks(raw_text)
+                            if not clean_plain or _MALFORMED_STRUCTURED_PREFIX_RE.match(clean_plain):
+                                if (
+                                    not corrective_used
+                                    and round_idx < max_rounds
+                                    and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
+                                ):
+                                    corrective_used = True
+                                    trace.corrective_retries += 1
+                                    observations.append(
+                                        {
+                                            "tool": "format_guard",
+                                            "status": "retry",
+                                            "detail": "Верни валидный JSON ответа или корректный вызов инструмента.",
+                                        }
+                                    )
+                                    continue
+                                fb_outcome = _try_contextual_followup_fallback("malformed_tool_selection_output")
+                                if fb_outcome is not None:
+                                    return fb_outcome
+                                parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
+                            else:
+                                parsed_answer = {"answer_summary": clean_plain, "details": "", "cited_chunk_ids": []}
                     except ValueError:
-                        if _MALFORMED_STRUCTURED_PREFIX_RE.match(raw_text):
+                        clean_plain = strip_closed_think_blocks(raw_text)
+                        if not clean_plain or _MALFORMED_STRUCTURED_PREFIX_RE.match(clean_plain):
                             if (
                                 not corrective_used
                                 and round_idx < max_rounds
@@ -4804,7 +5492,7 @@ class DiagnosticOrchestrator:
                                 return fb_outcome
                             parsed_answer = {"answer_summary": "", "details": "", "cited_chunk_ids": []}
                         else:
-                            parsed_answer = {"answer_summary": raw_text, "details": "", "cited_chunk_ids": []}
+                            parsed_answer = {"answer_summary": clean_plain, "details": "", "cited_chunk_ids": []}
 
                 answer_summary = str(parsed_answer.get("answer_summary") or "").strip()
                 details = str(parsed_answer.get("details") or "").strip()
@@ -4823,7 +5511,9 @@ class DiagnosticOrchestrator:
                 ungrounded_norms = _has_ungrounded_manual_norm(
                     combined_answer, all_ev_chunks, ml=current_ml, engine_model=engine_model
                 )
-                has_drive_perm = has_unnegated_drive_permission(combined_answer)
+                has_drive_perm = has_unnegated_drive_permission(
+                    combined_answer
+                ) or _has_extra_unnegated_drive_permission(combined_answer)
                 has_contradictory_insuff = insufficient_flag and bool(raw_cids) and bool(
                     _NORM_NUMBER_WITH_UNIT_RE.search(combined_answer)
                 )
@@ -4835,8 +5525,10 @@ class DiagnosticOrchestrator:
                     ml=current_ml,
                     session_state=current_state,
                     history_data=history_data,
+                    capability_port=self.capability_port,
                 )
                 for hyp in raw_hyps:
+                    free_text_safety_errors.extend(_screen_hypothesis_separation(hyp, all_ev_chunks))
                     free_text_safety_errors.extend(
                         _screen_free_text_safety(
                             hyp,
@@ -4846,6 +5538,7 @@ class DiagnosticOrchestrator:
                             ml=current_ml,
                             session_state=current_state,
                             history_data=history_data,
+                            capability_port=self.capability_port,
                         )
                     )
                 if has_unknown_cid:
@@ -4855,17 +5548,31 @@ class DiagnosticOrchestrator:
                 free_text_safety_errors = list(dict.fromkeys(free_text_safety_errors))
                 has_hard_safety_issue = bool(free_text_safety_errors)
 
+                existing_pages = {c.pdf_page for c in evidence_map.values()}
+                has_missing_requested_page = bool(requested_page_nums - existing_pages)
                 needs_mandatory_retrieval = (
                     not manual_searched_in_turn
-                    and history_data is None
-                    and not is_hist_q
                     and ToolName.SEARCH_MANUAL_EVIDENCE in auth_tools
-                    and (is_op_drive or (is_tech_q and not evidence_map))
+                    and (
+                        is_op_drive
+                        or (is_tech_q and not evidence_map and history_data is None and not is_hist_q)
+                        or (is_tech_q and insufficient_flag and not (is_hist_q and not is_tech_beyond_history))
+                        or has_missing_requested_page
+                        or (is_tech_beyond_history and history_data is not None)
+                    )
+                )
+                # If the model refused ONLY because the user-requested page was not yet fetched,
+                # allow the single corrective retrieval nudge instead of falsely hard-blocking the page echo.
+                only_unfetched_page_echo = (
+                    insufficient_flag
+                    and has_missing_requested_page
+                    and not manual_searched_in_turn
+                    and free_text_safety_errors == ["UNVERIFIED_PAGE_REFERENCE"]
                 )
 
                 # Bounded single corrective decision for missed required tool or blank answer.
                 if (
-                    not has_hard_safety_issue
+                    (not has_hard_safety_issue or only_unfetched_page_echo)
                     and not corrective_used
                     and round_idx < max_rounds
                     and trace.llm_calls < self.settings.dm_max_llm_calls_per_turn
@@ -4895,16 +5602,35 @@ class DiagnosticOrchestrator:
                             }
                         )
                         continue
+                    if is_hist_q and history_data is None and ToolName.GET_VEHICLE_HISTORY in auth_tools:
+                        corrective_used = True
+                        trace.corrective_retries += 1
+                        observations.append(
+                            {
+                                "tool": "policy_guard",
+                                "status": "history_tool_required",
+                                "detail": (
+                                    f"Для вопроса об истории проверок или прошлых заявках ТС {vehicle_id} "
+                                    "сначала вызови get_vehicle_history."
+                                ),
+                            }
+                        )
+                        continue
                     if needs_mandatory_retrieval:
                         corrective_used = True
                         trace.corrective_retries += 1
+                        spec_hint = (
+                            " или resolve_exact_spec для указанной страницы"
+                            if has_missing_requested_page
+                            else ""
+                        )
                         observations.append(
                             {
                                 "tool": "policy_guard",
                                 "status": "retrieval_required",
                                 "detail": (
                                     f"Для технического или эксплуатационного вопроса по двигателю {engine_model} "
-                                    "сначала вызови search_manual_evidence."
+                                    f"сначала вызови search_manual_evidence{spec_hint}."
                                 ),
                             }
                         )
@@ -4926,7 +5652,14 @@ class DiagnosticOrchestrator:
                     if fb_outcome is not None:
                         return fb_outcome
                     if prepared_draft is None and history_data is None and not ml_fetched_in_turn:
-                        no_answer = "Не удалось сформировать подтверждённый ответ на этот вопрос. Уточните запрос."
+                        no_answer = self._build_useful_refusal(
+                            engine_model=engine_model,
+                            summary="Не удалось сформировать подтверждённый ответ по текущему запросу.",
+                            next_action=(
+                                f"Уточните узел, параметр или номер операции для двигателя {engine_model} "
+                                "либо выполните очную дефектовку по заводскому руководству."
+                            ),
+                        )
                         return TurnOutcome(
                             status="insufficient_evidence",
                             chat_id=chat_id,
@@ -4948,9 +5681,16 @@ class DiagnosticOrchestrator:
 
                 # Fail closed if an operational-driving or technical query still has zero retrieved evidence.
                 if needs_mandatory_retrieval and not evidence_map and not has_hard_safety_issue:
-                    no_ev_text = (
-                        f"Не выполнен поиск подтверждённых фрагментов руководства двигателя {engine_model}; "
-                        "без проверенных выдержек руководства ответ не формируется."
+                    no_ev_text = self._build_useful_refusal(
+                        engine_model=engine_model,
+                        summary=(
+                            f"Не выполнен поиск подтверждённых фрагментов руководства двигателя {engine_model}; "
+                            "без проверенных выдержек руководства ответ не формируется."
+                        ),
+                        next_action=(
+                            "Повторите вопрос с указанием узла или параметра, либо проверьте заводское "
+                            f"руководство для {engine_model} и проведите очный осмотр."
+                        ),
                     )
                     sections = build_structured_sections(
                         ml=current_ml,
@@ -5023,8 +5763,24 @@ class DiagnosticOrchestrator:
                 )
                 sections_for_verifier = _attach_text_for_verification(sections, combined_answer)
 
+                is_pure_history_answer = (
+                    is_hist_q
+                    and history_data is not None
+                    and not is_tech_beyond_history
+                    and not is_op_drive
+                    and not is_draft_q
+                    and not requested_page_nums
+                    and not cited_chunks
+                    and not retrieved_this_turn
+                )
                 ver: VerificationResult | None = None
-                if cited_chunks or evidence_map or is_op_drive or is_tech_q or has_hard_safety_issue:
+                if (
+                    cited_chunks
+                    or (evidence_map and not is_pure_history_answer)
+                    or is_op_drive
+                    or (is_tech_q and not is_pure_history_answer)
+                    or has_hard_safety_issue
+                ):
                     ver = self.verifier.verify_answer(
                         engine_model,
                         sections_for_verifier,
@@ -5034,18 +5790,31 @@ class DiagnosticOrchestrator:
                     )
 
                 if has_hard_safety_issue:
-                    reason_detail = (
-                        f"Неподтверждённые числовые нормы ({', '.join(ungrounded_norms)})"
-                        if ungrounded_norms
-                        else (
-                            "Неподтверждённое разрешение на движение/эксплуатацию"
-                            if has_drive_perm
-                            else "Нарушение инвариантов достоверности ссылок, статуса заявки или двигателя"
+                    if ungrounded_norms:
+                        reason_detail = f"Неподтверждённые числовые нормы ({', '.join(ungrounded_norms)})"
+                    elif has_drive_perm:
+                        reason_detail = "Неподтверждённое разрешение на движение/эксплуатацию"
+                    elif "UNVERIFIED_OPERATION_PROHIBITION" in free_text_safety_errors:
+                        reason_detail = (
+                            "Неподтверждённый запрет эксплуатации/выпуска в рейс, "
+                            "отсутствующий в руководстве"
                         )
-                    )
-                    refusal_text = (
-                        f"Неподтверждённый ответ заблокирован: {reason_detail}. "
-                        f"Рекомендуется сверка по заводскому руководству двигателя {engine_model}."
+                    elif "CONDITION_POLARITY_INVERSION" in free_text_safety_errors:
+                        reason_detail = "Противоречие с прямым запретом эксплуатации, указанным в руководстве"
+                    elif (
+                        "HYPOTHESIS_AS_MANUAL_CITATION" in free_text_safety_errors
+                        or "HYPOTHESIS_CONTAINS_NORM" in free_text_safety_errors
+                    ):
+                        reason_detail = "Смешение инженерных гипотез с нормами или ссылками руководства"
+                    else:
+                        reason_detail = "Нарушение инвариантов достоверности ссылок, статуса заявки или двигателя"
+                    refusal_text = self._build_useful_refusal(
+                        engine_model=engine_model,
+                        summary=f"Неподтверждённый ответ заблокирован: {reason_detail}.",
+                        next_action=(
+                            f"Сверьте норму или процедуру по заводскому руководству двигателя {engine_model} "
+                            "или уточните запрос для повторного поиска."
+                        ),
                     )
                     guard_sections = build_structured_sections(
                         ml=current_ml,
@@ -5177,6 +5946,7 @@ class DiagnosticOrchestrator:
                             ml=current_ml,
                             session_state=current_state,
                             history_data=history_data,
+                            capability_port=self.capability_port,
                         )
                         if fb_ver.passed and not fb_safety:
                             self._assert_fresh_and_not_cancelled(
@@ -5211,9 +5981,15 @@ class DiagnosticOrchestrator:
                         refusal_fb = (
                             conflict_disclosure
                             if conflict_disclosure
-                            else (
-                                f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
-                                "неподтверждённый ответ заблокирован."
+                            else self._build_useful_refusal(
+                                engine_model=engine_model,
+                                summary=(
+                                    f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
+                                    "неподтверждённый ответ заблокирован."
+                                ),
+                                next_action=(
+                                    "Уточните узел/операцию либо проведите очную дефектовку по заводской документации."
+                                ),
                             )
                         )
                         return TurnOutcome(
@@ -5235,9 +6011,15 @@ class DiagnosticOrchestrator:
                             evidence_guard_triggered=True,
                         )
 
-                    refusal_txt = (
-                        f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
-                        "неподтверждённый ответ заблокирован."
+                    refusal_txt = self._build_useful_refusal(
+                        engine_model=engine_model,
+                        summary=(
+                            f"Недостаточно подтверждённых данных в руководстве {engine_model}; "
+                            "неподтверждённый ответ заблокирован."
+                        ),
+                        next_action=(
+                            "Уточните узел/параметр или проведите очную дефектовку по заводскому руководству."
+                        ),
                     )
                     return TurnOutcome(
                         status="insufficient_evidence",
@@ -5259,7 +6041,41 @@ class DiagnosticOrchestrator:
                     )
 
                 # Strictly post-verification additive operational-caution tail (NEVER a verification bypass!).
-                final_text = combined_answer or "Недостаточно подтверждённых данных в применимом руководстве."
+                final_text = combined_answer or self._build_useful_refusal(
+                    engine_model=engine_model,
+                    summary=(
+                        f"В применимом руководстве для {engine_model} "
+                        "не найдено подтверждённых данных по этому вопросу."
+                    ),
+                    next_action=(
+                        "Уточните узел/операцию или выполните очную дефектовку по заводской документации."
+                    ),
+                )
+                if insufficient_flag:
+                    if not re.search(
+                        r"(?:следующий\s+шаг|дефектовк|уточнит|сверьт|руководств|осмотр)",
+                        final_text,
+                        re.IGNORECASE,
+                    ):
+                        final_text = self._build_useful_refusal(
+                            engine_model=engine_model,
+                            summary=final_text,
+                            next_action=(
+                                f"Уточните узел/параметр для {engine_model} "
+                                "или выполните очную дефектовку по заводскому руководству."
+                            ),
+                        )
+                    if sections.evidence_gap is None and (is_tech_q or is_op_drive or manual_searched_in_turn):
+                        checked_docs = get_checked_document_ids(engine_model, self.capability_port)
+                        chat_gap = ManualEvidenceGap(
+                            reason_code="NO_APPLICABLE_PROCEDURE",
+                            engine_model=engine_model,
+                            fault_code=current_ml.anomaly_type if current_ml else None,
+                            checked_documents=checked_docs,
+                            recommendation_text=final_text,
+                            off_product_defectoscopy_suggested=True,
+                        )
+                        sections = sections.model_copy(update={"evidence_gap": chat_gap})
                 if is_op_drive and not insufficient_flag and cited_chunks:
                     prohib_ref = find_verified_operation_prohibition(
                         cited_chunks, engine_model=engine_model, capability_port=self.capability_port
@@ -5270,6 +6086,12 @@ class DiagnosticOrchestrator:
                     conflict_note = _build_conflict_disclosure_text(active_conflicts)
                     if conflict_note not in final_text:
                         final_text = f"{final_text}\n{conflict_note}".strip()
+                if sections.engineering_hypotheses and not insufficient_flag:
+                    unrendered_hyps = [
+                        h for h in sections.engineering_hypotheses if h.lower() not in final_text.lower()
+                    ]
+                    if unrendered_hyps:
+                        final_text = f"{final_text}\n" + "\n".join(unrendered_hyps)
 
                 self._assert_fresh_and_not_cancelled(
                     chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
@@ -5306,7 +6128,15 @@ class DiagnosticOrchestrator:
             fb_outcome = _try_contextual_followup_fallback("max_rounds_reached")
             if fb_outcome is not None:
                 return fb_outcome
-            fallback_txt = "Достигнут лимит шагов подбора инструментов; повторите уточнённый запрос."
+            fallback_txt = self._build_useful_refusal(
+                engine_model=engine_model,
+                summary="Достигнут лимит шагов подбора инструментов для текущего хода.",
+                next_action=(
+                    "Разбейте сложный вопрос на отдельные уточнения "
+                    "(например, отдельно норматив и отдельно история ТС) и повторите запрос."
+                ),
+                include_checked_docs=False,
+            )
             sections = build_structured_sections(
                 ml=current_ml,
                 engine_model=engine_model,
@@ -5352,6 +6182,12 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id, expected_context_version=pinned_cv
             )
             err_s = TelemetrySanitizer.redact_text(str(exc))
+            tmo_content = self._build_useful_refusal(
+                engine_model=engine_model,
+                summary="Превышено время ожидания выполнения запроса.",
+                next_action="Повторите запрос или сократите объём вопроса до одного конкретного узла/параметра.",
+                include_checked_docs=False,
+            )
             sections = build_structured_sections(
                 ml=current_ml,
                 engine_model=engine_model,
@@ -5363,7 +6199,7 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id,
                 context_version=pinned_cv,
                 final_state=current_state,
-                content="Превышено время ожидания выполнения запроса.",
+                content=tmo_content,
                 sections=sections,
                 evidence=list(evidence_map.values()),
                 ml=current_ml,
@@ -5390,7 +6226,10 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id,
                 context_version=pinned_cv,
                 final_state=current_state,
-                content="Внешний вызов LLM заблокирован политикой безопасности (egress).",
+                content=(
+                    "Внешний вызов LLM заблокирован политикой безопасности (egress). "
+                    "Следующий шаг: используйте локальный доверенный LLM-сервер или проверьте DM_LLM_BASE_URL."
+                ),
                 sections=sections,
                 evidence=list(evidence_map.values()),
                 ml=current_ml,
@@ -5418,7 +6257,10 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id,
                 context_version=pinned_cv,
                 final_state=current_state,
-                content="Превышен лимит бюджета LLM для текущего хода.",
+                content=(
+                    "Превышен лимит бюджета или шагов LLM для текущего хода. "
+                    "Следующий шаг: задайте конкретный вопрос по одному параметру или обратитесь к администратору."
+                ),
                 sections=sections,
                 evidence=list(evidence_map.values()),
                 ml=current_ml,
@@ -5445,7 +6287,10 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id,
                 context_version=pinned_cv,
                 final_state=current_state,
-                content="Ответ языковой модели отклонён проверкой структуры; повторите запрос.",
+                content=(
+                    "Ответ языковой модели отклонён проверкой структуры. "
+                    f"Следующий шаг: повторите запрос короче или уточните конкретный узел двигателя {engine_model}."
+                ),
                 sections=sections,
                 evidence=list(evidence_map.values()),
                 ml=current_ml,
@@ -5473,7 +6318,10 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id,
                 context_version=pinned_cv,
                 final_state=current_state,
-                content="Сервис языковой модели временно недоступен; повторите запрос позже.",
+                content=(
+                    "Сервис языковой модели временно недоступен. "
+                    f"Следующий шаг: повторите запрос позже или сверьтесь с руководством {engine_model} вручную."
+                ),
                 sections=sections,
                 evidence=list(evidence_map.values()),
                 ml=current_ml,
