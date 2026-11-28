@@ -152,6 +152,13 @@ class SearchManualEvidenceArgs(BaseModel):
             raise ValueError(f"Unsupported fault_code: {value!r}")
         return upper
 
+    @field_validator("top_k", mode="before")
+    @classmethod
+    def _val_top_k(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 6
+        return value
+
 
 class ResolveExactSpecArgs(BaseModel):
     """Arguments for resolve_exact_spec (exact page lookup or targeted specification search)."""
@@ -166,6 +173,13 @@ class ResolveExactSpecArgs(BaseModel):
     @classmethod
     def _val_doc_id(cls, value: object) -> str | None:
         return _clean_optional_id(value, "document_id")
+
+    @field_validator("pdf_page", mode="before")
+    @classmethod
+    def _val_pdf_page(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value
 
     @field_validator("spec_query", mode="before")
     @classmethod
@@ -195,6 +209,13 @@ class GetVehicleHistoryArgs(BaseModel):
     @classmethod
     def _val_vehicle_id(cls, value: object) -> str | None:
         return _clean_optional_id(value, "vehicle_id")
+
+    @field_validator("limit", mode="before")
+    @classmethod
+    def _val_limit(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return 5
+        return value
 
 
 class DraftReferenceArg(BaseModel):
@@ -544,12 +565,25 @@ def tool_catalog_lines(authorized_tools: Sequence[ToolName]) -> str:
 def build_openai_tool_schemas(authorized_tools: Sequence[ToolName]) -> list[dict[str, Any]]:
     """Build strict OpenAI-compatible function tool definitions limited to authorized_tools."""
     descriptions: dict[ToolName, str] = {
-        ToolName.GET_ML_DIAGNOSIS: "Fetch ML acoustic diagnosis for the pinned vehicle and session.",
-        ToolName.SEARCH_MANUAL_EVIDENCE: "Search same-engine maintenance manuals for verified diagnostic evidence.",
-        ToolName.RESOLVE_EXACT_SPEC: "Retrieve an exact manual page or specification within the locked engine group.",
-        ToolName.GET_VEHICLE_HISTORY: "Retrieve historical acoustic checks and past tickets for the pinned vehicle.",
+        ToolName.GET_ML_DIAGNOSIS: (
+            "Fetch current ML acoustic diagnosis result (status, fault code, score, confidence, signal quality) "
+            "for the pinned vehicle and session."
+        ),
+        ToolName.SEARCH_MANUAL_EVIDENCE: (
+            "Search verified maintenance/repair manuals strictly for the pinned engine model to find procedures, "
+            "tolerances, clearances, torques, pressures, causes, or operation rules."
+        ),
+        ToolName.RESOLVE_EXACT_SPEC: (
+            "Retrieve an exact PDF page by (document_id, pdf_page) or run a targeted numeric specification/table "
+            "lookup (spec_query) strictly within the pinned engine group."
+        ),
+        ToolName.GET_VEHICLE_HISTORY: (
+            "Retrieve chronological past acoustic check sessions, anomaly score dynamics, and previously submitted "
+            "TOiR tickets for the pinned vehicle."
+        ),
         ToolName.PREPARE_TICKET_DRAFT: (
-            "Prepare and verify a non-committing TOiR ticket draft for mechanic review. Does NOT submit."
+            "Prepare and deterministically verify a non-committing TOiR defectoscopy ticket draft for mechanic "
+            "review. Never submits to TOiR."
         ),
     }
     schemas: list[dict[str, Any]] = []

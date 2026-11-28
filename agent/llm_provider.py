@@ -201,14 +201,10 @@ def is_trusted_local_host(url: str, trusted_hosts: Sequence[str]) -> bool:
     return host in normalized_trusted
 
 
-def extract_json_object(raw: str) -> dict[str, Any]:
-    """Extract first balanced JSON object after stripping BOM, closed <think> blocks, stray </think>, and fences.
-
-    Fails closed with LLMSchemaError (a ValueError subclass) whenever content is empty,
-    contains any unclosed <think> block, or lacks a valid JSON object.
-    """
+def strip_closed_think_blocks(raw: str) -> str:
+    """Strip BOM, nested closed <think>...</think> blocks, and stray </think>; fail closed on unclosed <think>."""
     if not isinstance(raw, str) or not raw.strip():
-        raise LLMSchemaError("LLM returned empty content.", error_code="empty_content")
+        return ""
     cleaned = raw.lstrip("\ufeff")
     while True:
         stripped = _INNERMOST_THINK_BLOCK_RE.sub("", cleaned)
@@ -224,7 +220,18 @@ def extract_json_object(raw: str) -> dict[str, Any]:
         parts = _CLOSE_THINK_TAG_RE.split(cleaned)
         after = parts[-1].strip()
         cleaned = after if after else parts[0]
-    cleaned = cleaned.strip()
+    return cleaned.strip()
+
+
+def extract_json_object(raw: str) -> dict[str, Any]:
+    """Extract first balanced JSON object after stripping BOM, closed <think> blocks, stray </think>, and fences.
+
+    Fails closed with LLMSchemaError (a ValueError subclass) whenever content is empty,
+    contains any unclosed <think> block, or lacks a valid JSON object.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        raise LLMSchemaError("LLM returned empty content.", error_code="empty_content")
+    cleaned = strip_closed_think_blocks(raw)
     if not cleaned:
         raise LLMSchemaError(
             "LLM response contained no JSON content after stripping <think> tags.",
