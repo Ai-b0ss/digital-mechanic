@@ -236,6 +236,25 @@ class MockTOiR(http.server.BaseHTTPRequestHandler):
 class MockLLM(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
+    def do_GET(self):
+        if self.path in ("/v1/models", "/models"):
+            b = json.dumps({"object": "list", "data": [{"id": "e2e-local-model", "object": "model"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        if self.path == "/health":
+            b = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+        self.send_response(404)
+        self.end_headers()
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         req = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))

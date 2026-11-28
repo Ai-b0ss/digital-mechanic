@@ -6,6 +6,7 @@ import argparse
 import ast
 import hashlib
 import io
+import json
 import re
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -50,6 +52,26 @@ BANNED_IMPORT_ROOTS: frozenset[str] = frozenset(
 OFFICIAL_OEM_SHA256S: dict[str, str] = {m.sha256: m.document_id for m in OFFICIAL_MANUALS}
 OFFICIAL_OEM_FILENAMES: frozenset[str] = frozenset(m.filename.lower() for m in OFFICIAL_MANUALS)
 
+# Official customer mock archive and files must remain external outside public Git history.
+OFFICIAL_CUSTOMER_MOCK_SHA256S: dict[str, str] = {
+    "a76b22573a0b7185229827fe148d94c35a93a2b4ec8bc47daedbb3f100490e1e": "neurodvs_hackathon_mock_2026-11-16.zip",
+    "7011e79870b97cba26c08ea8323ba90a316b17bcde185693e59a2582db359ac8": "official_mock/data/vehicles.json",
+    "021bf7ffc72a659774bc23b43b21a5e26d47f9326fcd6bd2899e31589bb5fe35": "official_mock/data/fault_types.json",
+    "46db07d683b49afe6dcec3491daac384b7ba932c96a3a7b76c09e6396f340b3e": "official_mock/mock_ml/app.py",
+    "b457e4d85fb9672128c134785ff8afd0ed93e66e0191cec82043bac8149dfca8": "official_mock/mock_toir/app.py",
+    "08fb1671bbd15e058ce131220db05b39b2beac00b9990e07fba1410a58ed0274": "official_mock/openapi_ml.json",
+    "abd09f84013bc0929ea8d623a09e09e50c948b32c7db1d70aaa121b2bce4adf4": "official_mock/openapi_toir.json",
+}
+
+_CUSTOMER_MOCK_PATH_RE = re.compile(
+    r"(^|/)(?:data/mock|data/manuals|data/state|data/backups|mock_ml|mock_toir)(/|$)"
+    r"|neurodvs_hackathon_mock"
+    r"|(^|/)(?:openapi_ml|openapi_toir)\.json$",
+    re.IGNORECASE,
+)
+_FORBIDDEN_DOC_ARCHIVE_SUFFIXES: tuple[str, ...] = (".zip", ".docx", ".xlsx")
+_COPYLEFT_LICENSE_RE = re.compile(r"\b(?:agpl|gpl(?:v[123])?|copyleft)\b", re.IGNORECASE)
+
 _IGNORED_WORKTREE_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -71,9 +93,13 @@ _OEM_PDF_PATH_HINT_RE = re.compile(
 )
 _REQ_FILE_RE = re.compile(r"^requirements[\w.-]*\.(in|txt)$", re.IGNORECASE)
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("PRIVATE_KEY", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
-    ("OPENAI_KEY", re.compile(r"\bsk-[A-Za-z0-9]{24,}\b")),
-    ("GITHUB_PAT", re.compile(r"\bghp_[A-Za-z0-9]{30,}\b")),
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    ("OPENAI_KEY", re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b")),
+    ("GITHUB_PAT", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}\b")),
+    ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b")),
+    ("YANDEX_OAUTH", re.compile(r"\by0_[A-Za-z0-9_\-]{20,}\b")),
+    ("CUSTOMER_YANDEX_DISK_URL", re.compile(r"https?://disk\.yandex\.ru/d/[A-Za-z0-9_-]+", re.IGNORECASE)),
 )
 
 
@@ -222,8 +248,9 @@ def check_blob(
     source: str,
     banned_sha256s: Mapping[str, str] = OFFICIAL_OEM_SHA256S,
     banned_filenames: frozenset[str] = OFFICIAL_OEM_FILENAMES,
+    banned_mock_sha256s: Mapping[str, str] = OFFICIAL_CUSTOMER_MOCK_SHA256S,
 ) -> list[GateFinding]:
-    """Inspect a single file or Git blob against all license, OEM, and hygiene rules."""
+    """Inspect a single file or Git blob against all license, OEM, mock-pack, and hygiene rules."""
     findings: list[GateFinding] = []
     posix_path = rel_path.replace("\\", "/")
     while posix_path.startswith("./"):
@@ -242,6 +269,56 @@ def check_blob(
                 detail=f"Blob SHA-256 matches protected manual {banned_sha256s[digest]} ({digest})",
             )
         )
+
+    if digest in banned_mock_sha256s:
+        findings.append(
+            GateFinding(
+                rule="CUSTOMER_MOCK_SHA256",
+                source=source,
+                path=posix_path,
+                detail=f"Blob SHA-256 matches external customer mock artifact {banned_mock_sha256s[digest]} ({digest})",
+            )
+        )
+
+    if _CUSTOMER_MOCK_PATH_RE.search(posix_path):
+        findings.append(
+            GateFinding(
+                rule="CUSTOMER_MOCK_OR_DATA_PATH",
+                source=source,
+                path=posix_path,
+                detail="External customer mock/manual/runtime data path is forbidden in repository",
+            )
+        )
+
+    if name_lower.endswith(_FORBIDDEN_DOC_ARCHIVE_SUFFIXES):
+        findings.append(
+            GateFinding(
+                rule="FORBIDDEN_ARCHIVE_OR_OFFICE_DOC",
+                source=source,
+                path=posix_path,
+                detail=f"Archive or office document ({PurePosixPath(name_lower).suffix}) is forbidden in repository",
+            )
+        )
+
+    if name_lower == "package-lock.json":
+        try:
+            parsed_lock = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed_lock = None
+        if isinstance(parsed_lock, dict) and isinstance(parsed_lock.get("packages"), dict):
+            for pkg_key, pkg_meta in parsed_lock["packages"].items():
+                if not pkg_key or not isinstance(pkg_meta, dict):
+                    continue
+                lic = str(pkg_meta.get("license") or "")
+                if lic and _COPYLEFT_LICENSE_RE.search(lic):
+                    findings.append(
+                        GateFinding(
+                            rule="COPYLEFT_NODE_DEPENDENCY",
+                            source=source,
+                            path=posix_path,
+                            detail=f"Copyleft license {lic!r} on Node dependency {pkg_key!r}",
+                        )
+                    )
 
     if name_lower in banned_filenames:
         findings.append(
@@ -511,9 +588,36 @@ def run_gate(
     return findings
 
 
+def build_gate_report(
+    repo_root: Path,
+    *,
+    check_git_history_flag: bool = False,
+) -> dict[str, Any]:
+    """Run gate checks and return a structured machine-readable audit report."""
+    root = repo_root.resolve()
+    findings = run_gate(root, check_git_history_flag=check_git_history_flag)
+    history_commits: int | None = None
+    if check_git_history_flag:
+        rev_count = _run_git(root, ["rev-list", "--all", "--count"]).decode("utf-8", errors="replace").strip()
+        history_commits = int(rev_count) if rev_count.isdigit() else None
+    return {
+        "passed": not findings,
+        "repo_root": str(root),
+        "check_git_history": check_git_history_flag,
+        "git_commits_scanned": history_commits,
+        "protected_manual_hashes_checked": len(OFFICIAL_OEM_SHA256S),
+        "protected_customer_mock_hashes_checked": len(OFFICIAL_CUSTOMER_MOCK_SHA256S),
+        "findings_count": len(findings),
+        "findings": [
+            {"rule": f.rule, "source": f.source, "path": f.path, "detail": f.detail}
+            for f in findings
+        ],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify dependency licenses, OEM manual exclusions, and Git history hygiene."
+        description="Verify dependency licenses, OEM manual & mock exclusions, and Git history hygiene."
     )
     parser.add_argument(
         "--repo-root",
@@ -526,25 +630,37 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Also inspect all reachable Git blobs across full repository history.",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON audit output.",
+    )
     args = parser.parse_args(argv)
 
     try:
-        findings = run_gate(args.repo_root, check_git_history_flag=args.check_git_history)
+        report = build_gate_report(args.repo_root, check_git_history_flag=args.check_git_history)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    if findings:
-        for finding in findings:
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["passed"] else 1
+
+    if not report["passed"]:
+        for finding in report["findings"]:
             print(
-                f"FAIL [{finding.rule}] ({finding.source}) {finding.path}: {finding.detail}",
+                f"FAIL [{finding['rule']}] ({finding['source']}) {finding['path']}: {finding['detail']}",
                 file=sys.stderr,
             )
-        print(f"License gate failed with {len(findings)} finding(s).", file=sys.stderr)
+        print(f"License gate failed with {report['findings_count']} finding(s).", file=sys.stderr)
         return 1
 
     scope = "working tree + full Git history" if args.check_git_history else "working tree"
-    print(f"OK: license_gate passed ({scope}, {len(OFFICIAL_MANUALS)} protected manual hashes checked).")
+    print(
+        f"OK: license_gate passed ({scope}, {report['protected_manual_hashes_checked']} protected manual hashes "
+        f"and {report['protected_customer_mock_hashes_checked']} customer mock hashes checked)."
+    )
     return 0
 
 

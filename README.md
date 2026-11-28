@@ -143,7 +143,11 @@ docker compose --env-file .env \
   up --build -d
 ```
 
-Подробная эксплуатация HTTPS, прав UID/GID `10001:10001`, резервного копирования и восстановления описана в [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md).
+3. **Опциональный аутентифицированный доступ (Caddy Basic Auth или автономный режим):**
+   - На периметре Caddy — добавьте overlay `-f deploy/compose.auth.yaml` (монтирует [`deploy/Caddyfile.auth`](deploy/Caddyfile.auth)) и задайте `DM_BASIC_AUTH_USER` / `DM_BASIC_AUTH_HASH` в `.env`.
+   - Без Caddy (автономный запуск) — задайте в `.env` либо `DM_APP_BASIC_AUTH_USER` + `DM_APP_BASIC_AUTH_PASSWORD`, либо `DM_APP_ACCESS_TOKEN` (`Authorization: Bearer <token>` или `X-Access-Token`).
+
+Подробная эксплуатация HTTPS, прав UID/GID `10001:10001`, резервного копирования, восстановления и релизных ворот описана в [`docs/OPERATIONS_RUNBOOK.md`](docs/OPERATIONS_RUNBOOK.md) и [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md).
 
 ---
 
@@ -181,6 +185,24 @@ python -X utf8 -B scripts/ingest_manuals.py \
 ```
 
 Индексатор формирует временную директорию снапшота, проверяет контрольные суммы и атомарно переключает `data/index/CURRENT.json`.
+
+### Приватная воспроизводимая загрузка внешних материалов (URL + SHA-256)
+
+Для развёртывания нового стенда без хранения PDF, mock-архивов и индексов в Git используйте `scripts/fetch_external_materials.py`, задавая адреса и учётные данные исключительно через переменные окружения (`DM_EXTERNAL_MANIFEST_URL`, `DM_EXTERNAL_MANUALS_BASE_URL`, `DM_EXTERNAL_MOCK_ARCHIVE_URL`/`SHA256`, `DM_EXTERNAL_INDEX_ARCHIVE_URL`/`SHA256`, `DM_EXTERNAL_MATERIALS_TOKEN` и др., см. шаблон в [`.env.example`](.env.example)):
+
+```bash
+# Загрузка и проверка SHA-256 (HTTPS, запрет редиректов, защита от Zip-Slip):
+python -X utf8 -B scripts/fetch_external_materials.py \
+  --manuals-dir data/manuals \
+  --mock-dir data/mock \
+  --index-dir data/index
+
+# Только проверка уже размещённых локально материалов без сети:
+python -X utf8 -B scripts/fetch_external_materials.py \
+  --verify-only \
+  --manuals-dir data/manuals \
+  --index-dir data/index
+```
 
 ---
 
@@ -267,7 +289,7 @@ python -X utf8 -B scripts/ingest_manuals.py \
 | Метод и путь | Доступ | Назначение |
 |---|---|---|
 | `GET /`, `GET /robots.txt` | Публичный | Веб-интерфейс и запрет индексации поисковиками |
-| `GET /api/v1/health` | Публичный | Состояние сервисов ML/ТОиР, версия индекса, флаги `capabilities` и `confidence_policy` |
+| `GET /api/v1/health` | Публичный | Состояние сервисов ML/ТОиР/LLM (`ml_ok`, `toir_ok`, `llm_ok`, `llm`, `degraded_reasons`), версия индекса, `capabilities`, `confidence_policy`; `?strict=true` возвращает `503` при деградации |
 | `GET /api/v1/vehicles`, `GET /api/v1/vehicles/{vehicle_id}/sessions`, `GET /api/v1/fault-types` | Публичный каталог | Справочник ТС, записей проверок и кодов `F01..F14` |
 | `POST /api/v1/chats` | Выдаёт токен | Создание чат-сессии и однократная выдача `X-Chat-Token` |
 | `GET /api/v1/chats/{chat_id}` | `X-Chat-Token` | Текущее состояние FSM, история сообщений, активный черновик и отправки |
@@ -289,9 +311,10 @@ python -X utf8 -B scripts/ingest_manuals.py \
 | `python -X utf8 -B scripts/serve.py` | Запуск HTTP-сервера приложения (`uvicorn`) |
 | `python -X utf8 -B scripts/ingest_manuals.py --manuals-dir ... --index-dir ...` | Офлайн-разбор PDF, OCR и атомарная публикация снапшота индекса |
 | `python -X utf8 -B scripts/state.py [backup\|integrity\|restore\|recover]` | Онлайн-резервное копирование SQLite WAL, проверка целостности, восстановление и разбор незавершённых отправок |
-| `python -X utf8 -B scripts/smoke.py --local-loopback` | Сквозной HTTP smoke-тест (или `--base-url http://127.0.0.1:8000`) |
-| `python -X utf8 -B scripts/economics.py --db data/state/digital_mechanic.sqlite3` | Расчёт 4 таблиц экономики (полный сценарий, по шагам, разовая индексация, парк 50 ТС) |
-| `python -X utf8 -B scripts/license_gate.py --check-git-history` | Проверка лицензий зависимостей, отсутствия OEM PDF, производных индексов и секретов в дереве и истории Git |
+| `python -X utf8 -B scripts/fetch_external_materials.py` | Приватная загрузка и SHA-256 верификация внешних OEM PDF, mock-архива и снапшота индекса по URL из env |
+| `python -X utf8 -B scripts/smoke.py --local-loopback` | Сквозной HTTP smoke-тест (включая реальную и деградированную готовность LLM и закрытые `/docs`; или `--base-url http://127.0.0.1:8000`) |
+| `python -X utf8 -B scripts/economics.py --db data/state/digital_mechanic.sqlite3 --output-xlsx /tmp/economics.xlsx` | Расчёт 4 таблиц экономики (успешные/неуспешные пути, 11 шагов, разовая индексация, парк `50` ТС × `26` проверок × `2–3` вопроса) с экспортом JSON/MD/CSV/XLSX |
+| `python -X utf8 -B scripts/license_gate.py --check-git-history --json` | Проверка лицензий Python/Node, отсутствия OEM PDF, mock-архивов заказчика, производных индексов, секретов и ссылок в дереве и истории Git |
 | `python -X utf8 -B scripts/release_qa.py` | Мастер-проверка релиза (гигиена, архитектура, тесты, HTTP-семантика, экономика, проверка видео) |
 | `node tests/e2e_browser/playwright_customer_e2e.mjs --local-loopback` | Браузерные E2E-сценарии Playwright (`--base-url ... --mode live_external_stand` для живого стенда) |
 
@@ -323,4 +346,5 @@ python -X utf8 -B scripts/release_qa.py --with-browser-e2e
 - **Нет заявленной точности ML:** достоверность классификации полностью определяется внешним сервисом ML.
 - **Неопределённый исход отправки (`SUBMIT_UNKNOWN`):** при обрыве связи или таймауте во время `POST /tickets` повторная отправка заблокирована; механик или оператор обязан проверить статус заявки непосредственно в системе ТОиР.
 - **Конфиденциальность руководств и внешний egress:** внешняя отправка фрагментов руководств в облачные LLM заблокирована по умолчанию (`DM_ALLOW_EXTERNAL_MANUAL_EGRESS=0`); облачные тарифы в расчётах экономики помечены как `provisional_parametric_band` (параметрические диапазоны), а попытки с неизвестным учётом токенов отображаются как `UNKNOWN` (`null`), никогда не приравниваясь к `0`.
-- **Защита доступа к страницам:** в веб-интерфейсе и API отсутствуют массовая выгрузка руководств и растровые рендеры страниц; просмотр текста ограничен только страницами, процитированными в активной сессии (`403 MANUAL_PAGE_NOT_CITED`).
+- **Защита доступа к страницам и служебной документации:** интерактивные маршруты `/docs`, `/redoc` и `/openapi.json` отключены по умолчанию (`404`, включаются только явно через `DM_ENABLE_API_DOCS=1` для локальной отладки); в веб-интерфейсе и API отсутствуют массовая выгрузка руководств и растровые рендеры страниц, а просмотр текста ограничен только страницами, процитированными в активной сессии (`403 MANUAL_PAGE_NOT_CITED`).
+- **Наблюдаемость без утечек:** неразрешённые вопросы (`INSUFFICIENT_EVIDENCE`) и конфликты руководств фиксируются структурированными событиями `dm.support_event.v1` (`digital_mechanic.support`) только с обезличенными метаданными (без текста руководств, цитат, сырых промптов и ключей).

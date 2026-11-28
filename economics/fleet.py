@@ -94,12 +94,24 @@ class FleetScenarioAssumptions:
         return self.days_per_month / self.check_interval_days
 
     @property
+    def checks_per_vehicle_per_year_exact(self) -> float:
+        return self.checks_per_vehicle_per_month * 12.0
+
+    @property
+    def nominal_checks_per_vehicle_per_year(self) -> int:
+        return max(1, int(round(364.0 / self.check_interval_days)))
+
+    @property
     def monthly_checks(self) -> float:
         return float(self.vehicles_count) * self.checks_per_vehicle_per_month
 
     @property
     def annual_checks(self) -> float:
         return self.monthly_checks * 12.0
+
+    @property
+    def nominal_annual_checks(self) -> int:
+        return self.vehicles_count * self.nominal_checks_per_vehicle_per_year
 
 
 def build_unit_baselines_from_measurements(
@@ -641,6 +653,16 @@ def compute_fleet_economics(
                         bands_out["base"]["recurring_monthly_fleet_rub"],
                         bands_out["high"]["recurring_monthly_fleet_rub"],
                     ],
+                    "annual_fleet_usd": [
+                        bands_out["low"]["recurring_annual_fleet_usd"],
+                        bands_out["base"]["recurring_annual_fleet_usd"],
+                        bands_out["high"]["recurring_annual_fleet_usd"],
+                    ],
+                    "annual_fleet_rub": [
+                        bands_out["low"]["recurring_annual_fleet_rub"],
+                        bands_out["base"]["recurring_annual_fleet_rub"],
+                        bands_out["high"]["recurring_annual_fleet_rub"],
+                    ],
                 },
             }
         )
@@ -714,8 +736,11 @@ def compute_fleet_economics(
         "assumptions": {
             **asdict(a),
             "checks_per_vehicle_per_month": round(a.checks_per_vehicle_per_month, 4),
+            "checks_per_vehicle_per_year_exact": round(a.checks_per_vehicle_per_year_exact, 4),
+            "nominal_checks_per_vehicle_per_year": a.nominal_checks_per_vehicle_per_year,
             "monthly_checks_fleet": round(a.monthly_checks, 2),
             "annual_checks_fleet": round(a.annual_checks, 2),
+            "nominal_annual_checks_fleet": a.nominal_annual_checks,
         },
         "unit_baselines": {k: asdict(v) for k, v in unit_baselines.items()},
         "policy_gate_savings": {

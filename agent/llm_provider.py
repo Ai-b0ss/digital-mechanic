@@ -416,6 +416,16 @@ class EgressSafeLLMProvider:
             return trimmed
         return f"{trimmed}/chat/completions"
 
+    def _models_probe_url(self) -> str:
+        trimmed = self._settings.dm_llm_base_url.rstrip("/")
+        if trimmed.endswith("/chat/completions"):
+            return f"{trimmed[:-len('/chat/completions')]}/models"
+        return f"{trimmed}/models"
+
+    def _origin_health_probe_url(self) -> str:
+        parsed = urlsplit(self._settings.dm_llm_base_url.strip())
+        return f"{parsed.scheme}://{parsed.netloc}/health"
+
     def _is_external_endpoint(self) -> bool:
         return not is_trusted_local_host(
             self._settings.dm_llm_base_url,
@@ -1088,6 +1098,297 @@ class EgressSafeLLMProvider:
                     self._daily_reserved_in_flight_usd = max(
                         0.0, round(self._daily_reserved_in_flight_usd - reserved_usd, 12)
                     )
+
+    def readiness_status(self, *, timeout_s: float = 2.0) -> dict[str, Any]:
+        """Probe actual LLM endpoint readiness, egress policy, circuit breaker, and daily budget.
+
+        Executes a zero-generation-token probe (GET /models with /health fallback on 404/405),
+        never mutates circuit breaker or budget counters, and never exposes API keys or secrets.
+        """
+        validated = _parse_validated_http_endpoint(self._settings.dm_llm_base_url)
+        circuit_state = self._circuit_breaker.state
+        daily_cap = float(self._settings.dm_llm_daily_budget_usd)
+
+        with self._spend_lock:
+            self._reset_daily_budget_if_new_utc_day_locked()
+            committed_usd = float(self._daily_committed_usd)
+
+        remaining_usd = max(0.0, round(daily_cap - committed_usd, 6))
+
+        def _payload(
+            *,
+            ready: bool,
+            reason: str,
+            probe: str,
+            host: str | None,
+            is_external: bool,
+            egress_allowed: bool,
+            budget_ok: bool,
+        ) -> dict[str, Any]:
+            return {
+                "ready": ready,
+                "status": "ok" if ready else "degraded",
+                "reason": reason,
+                "probe": probe,
+                "provider": self._settings.dm_llm_provider,
+                "model": self._settings.dm_llm_model,
+                "endpoint_host": host,
+                "is_external": is_external,
+                "egress_allowed": egress_allowed,
+                "circuit_state": circuit_state,
+                "budget_ok": budget_ok,
+                "daily_budget_usd": round(daily_cap, 6),
+                "daily_budget_committed_usd": round(committed_usd, 6),
+                "daily_budget_remaining_usd": remaining_usd,
+            }
+
+        if validated is None:
+            return _payload(
+                ready=False,
+                reason="egress_invalid_url",
+                probe="none",
+                host=None,
+                is_external=True,
+                egress_allowed=False,
+                budget_ok=False,
+            )
+
+        scheme, host = validated
+        ip = _parse_ip_literal(host)
+        if ip is not None and _is_unsafe_ip(ip):
+            return _payload(
+                ready=False,
+                reason="egress_unsafe_ip",
+                probe="none",
+                host=host,
+                is_external=True,
+                egress_allowed=False,
+                budget_ok=False,
+            )
+
+        is_external = self._is_external_endpoint()
+        egress_allowed = (not is_external) or bool(self._settings.dm_allow_external_manual_egress)
+        if not egress_allowed:
+            return _payload(
+                ready=False,
+                reason="egress_blocked",
+                probe="none",
+                host=host,
+                is_external=is_external,
+                egress_allowed=False,
+                budget_ok=True,
+            )
+
+        tariff = self._pricing.resolve(
+            provider_name=self._settings.dm_llm_provider,
+            model=self._settings.dm_llm_model,
+            strict=False,
+        )
+        zero_cap_blocked = daily_cap == 0.0 and (
+            (tariff is not None and tariff.billing_mode != "lexical_zero")
+            or (tariff is None and is_external)
+        )
+        budget_ok = (not zero_cap_blocked) and (
+            daily_cap == 0.0 or committed_usd < daily_cap - BUDGET_COST_EPSILON
+        )
+
+        if circuit_state == "open":
+            return _payload(
+                ready=False,
+                reason="circuit_breaker_open",
+                probe="none",
+                host=host,
+                is_external=is_external,
+                egress_allowed=egress_allowed,
+                budget_ok=budget_ok,
+            )
+
+        if not budget_ok:
+            return _payload(
+                ready=False,
+                reason="daily_budget_exhausted",
+                probe="none",
+                host=host,
+                is_external=is_external,
+                egress_allowed=egress_allowed,
+                budget_ok=False,
+            )
+
+        eff_timeout = max(0.1, min(float(timeout_s), float(self._settings.dm_llm_timeout_seconds)))
+        http_timeout = httpx.Timeout(
+            connect=min(0.45, eff_timeout),
+            read=eff_timeout,
+            write=min(0.45, eff_timeout),
+            pool=min(0.45, eff_timeout),
+        )
+        headers = {"Accept": "application/json"}
+        if self._settings.dm_llm_api_key:
+            headers["Authorization"] = f"Bearer {self._settings.dm_llm_api_key}"
+
+        models_url = self._models_probe_url()
+        health_url = self._origin_health_probe_url()
+        client_kwargs: dict[str, Any] = {
+            "trust_env": False,
+            "follow_redirects": False,
+            "timeout": http_timeout,
+            "transport": self._transport,
+        }
+        # Avoid loading TLS CA bundles for plain http:// probes while keeping full TLS verification for https://.
+        if scheme == "http" and self._transport is None:
+            client_kwargs["verify"] = False
+        try:
+            with httpx.Client(**client_kwargs) as client:
+                resp = client.get(models_url, headers=headers)
+                if resp.status_code == 200:
+                    try:
+                        parsed_body = resp.json()
+                    except ValueError:
+                        return _payload(
+                            ready=False,
+                            reason="invalid_response",
+                            probe="models",
+                            host=host,
+                            is_external=is_external,
+                            egress_allowed=egress_allowed,
+                            budget_ok=budget_ok,
+                        )
+                    if isinstance(parsed_body, Mapping):
+                        return _payload(
+                            ready=True,
+                            reason="ok",
+                            probe="models",
+                            host=host,
+                            is_external=is_external,
+                            egress_allowed=egress_allowed,
+                            budget_ok=budget_ok,
+                        )
+                    return _payload(
+                        ready=False,
+                        reason="invalid_response",
+                        probe="models",
+                        host=host,
+                        is_external=is_external,
+                        egress_allowed=egress_allowed,
+                        budget_ok=budget_ok,
+                    )
+
+                if resp.status_code in (404, 405):
+                    h_resp = client.get(health_url, headers=headers)
+                    if h_resp.status_code == 200:
+                        raw_txt = h_resp.text.strip()
+                        if not raw_txt:
+                            return _payload(
+                                ready=True,
+                                reason="ok",
+                                probe="health",
+                                host=host,
+                                is_external=is_external,
+                                egress_allowed=egress_allowed,
+                                budget_ok=budget_ok,
+                            )
+                        try:
+                            h_body = h_resp.json()
+                        except ValueError:
+                            ok_txt = raw_txt.lower() in {"ok", "healthy", "ready"}
+                            return _payload(
+                                ready=ok_txt,
+                                reason="ok" if ok_txt else "invalid_response",
+                                probe="health",
+                                host=host,
+                                is_external=is_external,
+                                egress_allowed=egress_allowed,
+                                budget_ok=budget_ok,
+                            )
+                        if isinstance(h_body, Mapping):
+                            status_val = str(h_body.get("status", "ok")).strip().lower()
+                            unhealthy_tokens = (
+                                "error",
+                                "degraded",
+                                "loading",
+                                "unhealthy",
+                                "starting",
+                                "down",
+                                "fail",
+                            )
+                            is_unhealthy = any(
+                                status_val == tok
+                                or status_val.startswith(f"{tok}_")
+                                or status_val.startswith(f"{tok} ")
+                                for tok in unhealthy_tokens
+                            )
+                            is_ok = (not is_unhealthy) and ("error" not in h_body)
+                            return _payload(
+                                ready=is_ok,
+                                reason="ok" if is_ok else f"unhealthy_{status_val.replace(' ', '_')}",
+                                probe="health",
+                                host=host,
+                                is_external=is_external,
+                                egress_allowed=egress_allowed,
+                                budget_ok=budget_ok,
+                            )
+                    if 300 <= h_resp.status_code < 400:
+                        return _payload(
+                            ready=False,
+                            reason="redirect_blocked",
+                            probe="health",
+                            host=host,
+                            is_external=is_external,
+                            egress_allowed=egress_allowed,
+                            budget_ok=budget_ok,
+                        )
+                    return _payload(
+                        ready=False,
+                        reason=f"http_{h_resp.status_code}",
+                        probe="health",
+                        host=host,
+                        is_external=is_external,
+                        egress_allowed=egress_allowed,
+                        budget_ok=budget_ok,
+                    )
+
+                if 300 <= resp.status_code < 400:
+                    return _payload(
+                        ready=False,
+                        reason="redirect_blocked",
+                        probe="models",
+                        host=host,
+                        is_external=is_external,
+                        egress_allowed=egress_allowed,
+                        budget_ok=budget_ok,
+                    )
+                return _payload(
+                    ready=False,
+                    reason=f"http_{resp.status_code}",
+                    probe="models",
+                    host=host,
+                    is_external=is_external,
+                    egress_allowed=egress_allowed,
+                    budget_ok=budget_ok,
+                )
+        except httpx.TimeoutException:
+            return _payload(
+                ready=False,
+                reason="timeout",
+                probe="models",
+                host=host,
+                is_external=is_external,
+                egress_allowed=egress_allowed,
+                budget_ok=budget_ok,
+            )
+        except httpx.TransportError:
+            return _payload(
+                ready=False,
+                reason="unreachable",
+                probe="models",
+                host=host,
+                is_external=is_external,
+                egress_allowed=egress_allowed,
+                budget_ok=budget_ok,
+            )
+
+    def health_check(self, *, timeout_s: float = 2.0) -> bool:
+        """Return True iff the LLM endpoint passes egress, circuit, budget, and HTTP readiness checks."""
+        return bool(self.readiness_status(timeout_s=timeout_s)["ready"])
 
     def provider_metadata(self) -> dict[str, Any]:
         """Return secret-free provider configuration and circuit-breaker telemetry."""

@@ -11,6 +11,7 @@
 | Локальная разработка | `deploy/compose.yaml` | `127.0.0.1:${DM_PORT:-8000}` | Приложение + локальные или внешние ML/ТОиР/LLM |
 | Стендовый запуск с mock-сервисами | `deploy/compose.yaml` + `deploy/compose.customer.yaml` | `127.0.0.1:${DM_PORT:-8000}` | Приложение + изолированные `mock-ml:8001` и `mock-toir:8002` |
 | Публичный HTTPS-стенд | `deploy/compose.yaml` + `deploy/compose.customer.yaml` + `deploy/compose.prod.yaml` | `80/tcp`, `443/tcp`, `443/udp` (только `caddy`) | Полная изоляция приложения за Caddy с авто-HTTPS и фоновым backup |
+| Аутентифицированный HTTPS-стенд | `... + deploy/compose.prod.yaml + deploy/compose.auth.yaml` | `80/tcp`, `443/tcp`, `443/udp` (только `caddy`) | Включает обязательную Basic Auth на периметре (`deploy/Caddyfile.auth`) без правки базового `Caddyfile` |
 | Офлайн-индексация руководств | `deploy/compose.yaml --profile ingest` | Нет (`network_mode: none`) | Разбор 6 PDF и Tesseract OCR с публикацией снапшота в `/data/index` |
 
 ### Права каталогов на Linux-хосте
@@ -44,9 +45,20 @@ docker compose --env-file .env \
 
 ---
 
-## 2. Офлайн-индексация руководств и управление снапшотами
+## 2. Приватная загрузка материалов, офлайн-индексация и управление снапшотами
 
-Исходные PDF-файлы размещаются в `./data/manuals` вне Git. Индексация выполняется изолированно без сетевого доступа (`network_mode: none`):
+Исходные PDF-файлы, официальный mock-архив и производные индексы размещаются вне Git. Для воспроизводимого развёртывания из приватного HTTPS-хранилища задайте `DM_EXTERNAL_*` в `.env` (см. [`.env.example`](../.env.example)) и запустите:
+
+```bash
+python -X utf8 -B scripts/fetch_external_materials.py \
+  --manuals-dir data/manuals \
+  --mock-dir data/mock \
+  --index-dir data/index
+```
+
+Скрипт требует HTTPS (кроме loopback при явном тесте), отклоняет редиректы и небезопасные IP, проверяет SHA-256 до атомарной замены файлов, защищает распаковку ZIP от Zip-Slip и не выводит секреты/учётные данные в stdout/stderr. Для офлайн-проверки уже размещённых файлов выполните `scripts/fetch_external_materials.py --verify-only ...`.
+
+Индексация PDF выполняется изолированно без сетевого доступа (`network_mode: none`):
 
 ```bash
 docker compose --env-file .env \
@@ -94,7 +106,9 @@ docker run --rm \
 - Таймаут заголовков ответа `response_header_timeout 130s` (превышает `DM_TURN_TIMEOUT_SECONDS=120.0`).
 - Удаление заголовка `Authorization` при проксировании (`header_up -Authorization`) при сохранении `X-Chat-Token`.
 
-### Опциональная Basic-аутентификация на периметре
+### Опциональная аутентификация доступа (периметр Caddy или уровень приложения)
+
+**Вариант 1 — на периметре Caddy (рекомендуется для HTTPS-стенда):**
 
 1. Сгенерируйте bcrypt-хеш:
 
@@ -102,8 +116,23 @@ docker run --rm \
 docker run --rm caddy:2-alpine caddy hash-password --plaintext 'STRONG_PASSWORD'
 ```
 
-2. Добавьте `DM_BASIC_AUTH_USER` и `DM_BASIC_AUTH_HASH` (с заменой `$` на `$$`) в `.env` и раскомментируйте блок `basic_auth` в `deploy/Caddyfile`.
-3. Перезагрузите конфигурацию Caddy и проверьте, что запрос без пароля получает `401`, а с паролем передаёт `X-Chat-Token` без утечки `Authorization` в backend.
+2. Добавьте `DM_BASIC_AUTH_USER` и `DM_BASIC_AUTH_HASH` (с заменой каждого `$` на `$$`) в `.env` и подключите overlay `deploy/compose.auth.yaml` (монтирует `deploy/Caddyfile.auth` с активным `basic_auth` без изменения базового `deploy/Caddyfile`):
+
+```bash
+docker compose --env-file .env \
+  -f deploy/compose.yaml \
+  -f deploy/compose.customer.yaml \
+  -f deploy/compose.prod.yaml \
+  -f deploy/compose.auth.yaml \
+  up -d caddy
+```
+
+3. Проверьте, что запрос без пароля получает `401`, а с паролем передаёт `X-Chat-Token` без утечки `Authorization` в backend (`header_up -Authorization`).
+
+**Вариант 2 — на уровне самого FastAPI-приложения (для стендов без Caddy):**
+- Задайте `DM_APP_BASIC_AUTH_USER` и `DM_APP_BASIC_AUTH_PASSWORD` (HTTP Basic Auth) **либо** `DM_APP_ACCESS_TOKEN` (`Authorization: Bearer <token>` или `X-Access-Token`).
+- Маршруты `/api/v1/health` и `/robots.txt` остаются доступными для healthcheck; остальные маршруты возвращают `401 ACCESS_AUTH_REQUIRED` без утечки пароля/токена в логи.
+- Маршруты `/docs`, `/redoc`, `/openapi.json` отключены в самом FastAPI по умолчанию (`404`, включаются только при явном `DM_ENABLE_API_DOCS=1`).
 
 ### Работа за внешним TLS-терминатором
 
@@ -193,18 +222,19 @@ python -X utf8 -B scripts/release_qa.py --base-url "https://${DM_DOMAIN}" --exec
 ```
 
 2. **Проверка внешних маршрутов через HTTPS:**
-   - `GET https://${DM_DOMAIN}/api/v1/health` → `200`, `ml_ok=true`, `toir_ok=true`, непустой `index_version`;
+   - `GET https://${DM_DOMAIN}/api/v1/health` → `200`, `status="ok"`, `ml_ok=true`, `toir_ok=true`, `llm_ok=true`, непустой `index_version`, `degraded_reasons=[]`;
+   - `GET https://${DM_DOMAIN}/api/v1/health?strict=true` → `200` (при деградации любого контура, включая LLM/бюджет/circuit breaker/egress, возвращает `503`);
    - `GET https://${DM_DOMAIN}/robots.txt` → `200`, `Disallow: /`;
-   - `GET https://${DM_DOMAIN}/docs` и `GET https://${DM_DOMAIN}/openapi.json` → `404`;
+   - `GET https://${DM_DOMAIN}/docs`, `/redoc` и `/openapi.json` → `404` (как на Caddy, так и напрямую на приложении);
    - Проверка заголовков ответа: `X-Robots-Tag: noindex, nofollow`, `Content-Security-Policy` с `script-src 'self'`, `X-Correlation-ID`.
-3. **Проверка журналов:** убедитесь, что структурированные JSON-логи содержат `correlation_id` и **не содержат** токены `X-Chat-Token`, API-ключи или сырые фрагменты руководств.
-4. **Проверка бюджета LLM:** убедитесь, что задан `DM_LLM_DAILY_BUDGET_USD`, а `DM_ALLOW_EXTERNAL_MANUAL_EGRESS=0` (если внешний egress не согласован письменно).
+3. **Проверка журналов и событий эскалации:** убедитесь, что структурированные JSON-логи (`digital_mechanic` и `digital_mechanic.support` со схемой `dm.support_event.v1`) содержат `correlation_id`, не содержат `insecure_default_token_secret`, и **не содержат** токены `X-Chat-Token`, API-ключи, сырые пользовательские запросы или фрагменты руководств.
+4. **Проверка бюджета LLM и релизных ворот:** убедитесь, что задан `DM_LLM_DAILY_BUDGET_USD`, `DM_ALLOW_EXTERNAL_MANUAL_EGRESS=0` (если внешний egress не согласован письменно), и сверитесь с полным чек-листом в [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md).
 
 ### Диагностика инцидентов и план отката
 
 | Симптом | Причина | Действие оператора |
 |---|---|---|
-| `GET /api/v1/health` показывает `status=degraded` (`ml_ok=false` или `toir_ok=false`) | Недоступен ML или ТОиР сервис | Проверить контейнеры/доступность `DM_ML_API_URL` и `DM_TOIR_API_URL`, сетевые таймауты |
+| `GET /api/v1/health` показывает `status=degraded` (`ml_ok=false`, `toir_ok=false` или `llm_ok=false`) и `?strict=true` возвращает `503` | Недоступен ML, ТОиР или LLM сервис, сработал egress-блок, разомкнут circuit breaker или исчерпан `DM_LLM_DAILY_BUDGET_USD` | Проверить поле `llm.reason` и `degraded_reasons`, доступность `DM_ML_API_URL`, `DM_TOIR_API_URL`, `DM_LLM_BASE_URL` и сетевые таймауты |
 | `503 BUDGET_EXHAUSTED` | Достигнут `DM_LLM_DAILY_BUDGET_USD` или лимит вызовов хода | Проверить отчёт `scripts/economics.py`, убедиться в отсутствии паразитного трафика, при необходимости скорректировать лимит |
 | `504 TURN_TIMEOUT` / `504 DRAFT_TIMEOUT` | Задержка ответа LLM превышает `DM_LLM_TIMEOUT_SECONDS` / `DM_TURN_TIMEOUT_SECONDS` | Проверить загрузку LLM-сервера; сессия сохранена, механик может повторить запрос |
 | `502 TOIR_REJECTED` | Временная ошибка или отказ ТОиР | Состояние `SUBMIT_FAILED`: после устранения причины допустима повторная отправка подтверждённого черновика |
@@ -214,17 +244,18 @@ python -X utf8 -B scripts/release_qa.py --base-url "https://${DM_DOMAIN}" --exec
 
 ## 6. Расчёт экономики эксплуатации
 
-Для выгрузки 4-табличного отчёта (полный сценарий с повторами и `$0.00` лексическими запросами, разбивка по 11 шагам, отдельная разовая индексация и экстраполяция на парк из 50 ТС) выполните:
+Для выгрузки 4-табличного отчёта (полный сценарий с разделением успешных и неуспешных путей, повторами и `$0.00` лексическими запросами, разбивка по 11 шагам, отдельная разовая индексация и годовая экстраполяция на парк `50` ТС × `26` проверок × `2–3` вопроса) выполните:
 
 ```bash
 python -X utf8 -B scripts/economics.py \
   --db data/state/digital_mechanic.sqlite3 \
   --output-json /tmp/economics_report.json \
   --output-md /tmp/economics_report.md \
-  --output-csv /tmp/fleet_50_costs.csv
+  --output-csv /tmp/fleet_50_costs.csv \
+  --output-xlsx /tmp/economics_report.xlsx
 ```
 
-Храните сгенерированные отчёты вне репозитория Git. При отсутствии фактического учёта токенов у провайдера отчёт сохраняет значение `UNKNOWN` (`null`) и нижнюю границу известных расходов, никогда не подменяя неизвестные значения нулём.
+Храните сгенерированные отчёты вне репозитория Git. При отсутствии фактического учёта токенов у провайдера отчёт сохраняет значение `UNKNOWN` (`null`) и нижнюю границу известных расходов, никогда не подменяя неизвестные значения нулём. Подробный чек-лист публикации таблицы и сценария видео см. в [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md).
 
 ---
 
