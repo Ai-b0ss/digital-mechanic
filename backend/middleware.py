@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import anyio
 from fastapi import FastAPI, Header, Request, Response
@@ -26,6 +27,11 @@ from contracts.ports import StateStorePort
 
 CORRELATION_HEADER = "X-Correlation-ID"
 CHAT_TOKEN_HEADER = "X-Chat-Token"
+CHAT_ID_HEADER = "X-Chat-ID"
+OPERATOR_COOKIE_NAME = "dm_session"
+OPERATOR_SECURE_COOKIE_NAME = "__Host-dm_session"
+OPERATOR_COOKIE_TTL_SECONDS = 30 * 86400
+_STATE_CHANGING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 STRICT_CSP_HEADER = (
     "default-src 'self'; "
@@ -52,6 +58,13 @@ _FORBIDDEN_LOG_KEYS: frozenset[str] = frozenset(
         "api_key",
         "token_secret",
         "raw_token",
+        "cookie",
+        "set-cookie",
+        "dm_session",
+        "__host-dm_session",
+        "cookie_hash",
+        "operator_cookie",
+        "session_cookie",
     }
 )
 
@@ -232,6 +245,8 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
         correlation_id = sanitize_correlation_id(request.headers.get(CORRELATION_HEADER))
         request.state.correlation_id = correlation_id
         request.state.authenticated_chat_id = None
+        request.state.authenticated_user_id = None
+        request.state.operator_session_id = None
         request.state.error_code = None
 
         path = request.url.path
@@ -301,34 +316,204 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
         )
 
 
+def is_https_request(request: Request) -> bool:
+    """Return True when the incoming request arrived over HTTPS directly or via reverse proxy."""
+    if request.url.scheme.lower() == "https":
+        return True
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    first_proto = forwarded_proto.split(",")[0].strip().lower()
+    return first_proto == "https"
+
+
+def operator_cookie_name_for_request(request: Request) -> str:
+    """Use __Host-dm_session over HTTPS and dm_session over local HTTP loopback."""
+    return OPERATOR_SECURE_COOKIE_NAME if is_https_request(request) else OPERATOR_COOKIE_NAME
+
+
+def extract_operator_cookie(request: Request) -> str | None:
+    """Extract the HttpOnly operator session cookie without exposing it to JS or logs."""
+    cookies = request.cookies or {}
+    if is_https_request(request):
+        val = cookies.get(OPERATOR_SECURE_COOKIE_NAME) or cookies.get(OPERATOR_COOKIE_NAME)
+    else:
+        val = cookies.get(OPERATOR_COOKIE_NAME) or cookies.get(OPERATOR_SECURE_COOKIE_NAME)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def set_operator_auth_cookie(
+    response: Response,
+    request: Request,
+    raw_cookie: str,
+    *,
+    max_age: int = OPERATOR_COOKIE_TTL_SECONDS,
+) -> None:
+    """Set a hardened HttpOnly, SameSite=Lax operator session cookie (Secure + __Host- on HTTPS)."""
+    secure = is_https_request(request)
+    cookie_name = OPERATOR_SECURE_COOKIE_NAME if secure else OPERATOR_COOKIE_NAME
+    response.set_cookie(
+        key=cookie_name,
+        value=raw_cookie,
+        max_age=max(60, int(max_age)),
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+    )
+
+
+def clear_operator_auth_cookie(response: Response, request: Request) -> None:
+    """Expire operator session cookies and emit Clear-Site-Data for browser logout hygiene."""
+    secure = is_https_request(request)
+    response.set_cookie(
+        key=OPERATOR_COOKIE_NAME,
+        value="",
+        max_age=0,
+        expires=0,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+    )
+    if secure:
+        response.set_cookie(
+            key=OPERATOR_SECURE_COOKIE_NAME,
+            value="",
+            max_age=0,
+            expires=0,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=True,
+        )
+    response.headers["Clear-Site-Data"] = '"cookies", "storage"'
+
+
+def verify_same_origin_cookie_request(request: Request) -> None:
+    """Reject cross-site state-changing cookie requests via Fetch Metadata and Origin verification."""
+    if request.method.upper() not in _STATE_CHANGING_METHODS:
+        return
+    sec_fetch_site = request.headers.get("sec-fetch-site")
+    if sec_fetch_site is not None:
+        cleaned_site = sec_fetch_site.strip().lower()
+        if cleaned_site not in {"same-origin", "none"}:
+            request.state.error_code = "CSRF_FORBIDDEN"
+            raise APIError(
+                status_code=403,
+                code="CSRF_FORBIDDEN",
+                message_ru="Кросс-сайтовый запрос отклонён политикой безопасности.",
+                retryable=False,
+            )
+    origin = request.headers.get("origin")
+    if origin is not None:
+        cleaned_origin = origin.strip()
+        if not cleaned_origin or cleaned_origin.lower() == "null":
+            request.state.error_code = "CSRF_FORBIDDEN"
+            raise APIError(
+                status_code=403,
+                code="CSRF_FORBIDDEN",
+                message_ru="Недопустимый заголовок Origin для авторизованного запроса.",
+                retryable=False,
+            )
+        parsed_origin = urlparse(cleaned_origin)
+        expected_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+        origin_host = (parsed_origin.netloc or "").strip().lower()
+        if not origin_host or (expected_host and origin_host != expected_host):
+            request.state.error_code = "CSRF_FORBIDDEN"
+            raise APIError(
+                status_code=403,
+                code="CSRF_FORBIDDEN",
+                message_ru="Источник запроса (Origin) не совпадает с хостом сервиса.",
+                retryable=False,
+            )
+
+
+async def _authenticate_operator_cookie_request(
+    request: Request,
+    state_store: StateStorePort,
+) -> Any | None:
+    """Authenticate an HttpOnly operator session cookie if present; returns OperatorSession or None."""
+    raw_cookie = extract_operator_cookie(request)
+    if raw_cookie is None:
+        return None
+    verify_same_origin_cookie_request(request)
+    auth_fn = getattr(state_store, "authenticate_operator_cookie", None)
+    if not callable(auth_fn):
+        return None
+    op_session = await anyio.to_thread.run_sync(auth_fn, raw_cookie)
+    if op_session is None:
+        request.state.error_code = "UNAUTHORIZED"
+        raise APIError(
+            status_code=401,
+            code="UNAUTHORIZED",
+            message_ru="Сессия оператора недействительна или истекла.",
+            retryable=False,
+        )
+    request.state.authenticated_user_id = op_session.user_id
+    request.state.operator_session_id = op_session.operator_session_id
+    return op_session
+
+
 async def authenticate_chat_token_header(
     request: Request,
     state_store: StateStorePort,
     raw_token: str | None,
 ) -> str:
-    """Authenticate X-Chat-Token via StateStorePort.authenticate_token or raise 401 UNAUTHORIZED."""
-    if not isinstance(raw_token, str) or not raw_token.strip():
-        request.state.error_code = "UNAUTHORIZED"
-        raise APIError(
-            status_code=401,
-            code="UNAUTHORIZED",
-            message_ru="Требуется действительный заголовок X-Chat-Token.",
-            retryable=False,
+    """Authenticate X-Chat-Token (when supplied) or HttpOnly operator session cookie, returning chat_id."""
+    if raw_token is not None:
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            request.state.error_code = "UNAUTHORIZED"
+            raise APIError(
+                status_code=401,
+                code="UNAUTHORIZED",
+                message_ru="Требуется действительный заголовок X-Chat-Token.",
+                retryable=False,
+            )
+        authenticated_chat_id = await anyio.to_thread.run_sync(
+            state_store.authenticate_token,
+            raw_token.strip(),
         )
-    authenticated_chat_id = await anyio.to_thread.run_sync(
-        state_store.authenticate_token,
-        raw_token.strip(),
+        if authenticated_chat_id is None:
+            request.state.error_code = "UNAUTHORIZED"
+            raise APIError(
+                status_code=401,
+                code="UNAUTHORIZED",
+                message_ru="Недействительный токен доступа X-Chat-Token.",
+                retryable=False,
+            )
+        request.state.authenticated_chat_id = authenticated_chat_id
+        return authenticated_chat_id
+
+    op_session = await _authenticate_operator_cookie_request(request, state_store)
+    if op_session is not None:
+        requested_chat = request.headers.get(CHAT_ID_HEADER)
+        if isinstance(requested_chat, str) and requested_chat.strip():
+            target_chat = requested_chat.strip()
+            owns_fn = getattr(state_store, "user_owns_chat", None)
+            if not callable(owns_fn) or not await anyio.to_thread.run_sync(
+                owns_fn, op_session.user_id, target_chat
+            ):
+                request.state.error_code = "FORBIDDEN"
+                raise APIError(
+                    status_code=403,
+                    code="FORBIDDEN",
+                    message_ru="Текущая сессия оператора не имеет доступа к указанному чату.",
+                    retryable=False,
+                )
+            request.state.authenticated_chat_id = target_chat
+            return target_chat
+        if op_session.active_chat_id:
+            request.state.authenticated_chat_id = op_session.active_chat_id
+            return str(op_session.active_chat_id)
+
+    request.state.error_code = "UNAUTHORIZED"
+    raise APIError(
+        status_code=401,
+        code="UNAUTHORIZED",
+        message_ru="Требуется авторизация (X-Chat-Token или сессия оператора).",
+        retryable=False,
     )
-    if authenticated_chat_id is None:
-        request.state.error_code = "UNAUTHORIZED"
-        raise APIError(
-            status_code=401,
-            code="UNAUTHORIZED",
-            message_ru="Недействительный токен доступа X-Chat-Token.",
-            retryable=False,
-        )
-    request.state.authenticated_chat_id = authenticated_chat_id
-    return authenticated_chat_id
 
 
 async def authorize_chat_access(
@@ -337,17 +522,44 @@ async def authorize_chat_access(
     state_store: StateStorePort,
     raw_token: str | None,
 ) -> str:
-    """Authenticate X-Chat-Token and enforce strict chat_id ownership (401 vs 403)."""
-    authenticated_chat_id = await authenticate_chat_token_header(request, state_store, raw_token)
-    if authenticated_chat_id != chat_id:
+    """Authenticate caller and enforce strict chat_id ownership (401 unauthenticated vs 403 forbidden)."""
+    if raw_token is not None:
+        authenticated_chat_id = await authenticate_chat_token_header(request, state_store, raw_token)
+        if authenticated_chat_id != chat_id:
+            request.state.error_code = "FORBIDDEN"
+            raise APIError(
+                status_code=403,
+                code="FORBIDDEN",
+                message_ru="Токен доступа не принадлежит указанной чат-сессии.",
+                retryable=False,
+            )
+        return authenticated_chat_id
+
+    op_session = await _authenticate_operator_cookie_request(request, state_store)
+    if op_session is None:
+        request.state.error_code = "UNAUTHORIZED"
+        raise APIError(
+            status_code=401,
+            code="UNAUTHORIZED",
+            message_ru="Требуется авторизация (X-Chat-Token или сессия оператора).",
+            retryable=False,
+        )
+
+    owns_fn = getattr(state_store, "user_owns_chat", None)
+    is_owner = bool(
+        callable(owns_fn)
+        and await anyio.to_thread.run_sync(owns_fn, op_session.user_id, chat_id)
+    )
+    if not is_owner:
         request.state.error_code = "FORBIDDEN"
         raise APIError(
             status_code=403,
             code="FORBIDDEN",
-            message_ru="Токен доступа не принадлежит указанной чат-сессии.",
+            message_ru="Текущая сессия оператора не имеет доступа к указанной чат-сессии.",
             retryable=False,
         )
-    return authenticated_chat_id
+    request.state.authenticated_chat_id = chat_id
+    return chat_id
 
 
 def make_token_auth_dependency(

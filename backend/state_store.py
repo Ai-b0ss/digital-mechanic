@@ -11,9 +11,9 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from pydantic import ValidationError
 
@@ -22,13 +22,16 @@ from contracts.models import (
     AttemptRecord,
     ChatMessage,
     ChatSession,
+    DiagnosisStatus,
     MLDiagnosis,
+    OperatorSession,
     SessionState,
     StructuredDiagnosticSections,
     SubmissionRecord,
     SubmissionStatus,
     TicketDraft,
     TicketReference,
+    VehicleSessionContext,
     is_transition_allowed,
 )
 from contracts.ports import StateStorePort
@@ -49,6 +52,8 @@ CREATE TABLE IF NOT EXISTS chat_sessions (
     engine_model TEXT,
     active_draft_id TEXT,
     diagnosis_json TEXT,
+    owner_id TEXT,
+    conversation_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -62,7 +67,42 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     sections_json TEXT,
     cited_pages_json TEXT NOT NULL DEFAULT '[]',
     correlation_id TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    vehicle_id TEXT,
+    session_id TEXT,
+    conversation_id TEXT,
+    origin_context_version INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    operator_session_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    cookie_hash TEXT NOT NULL UNIQUE,
+    active_chat_id TEXT REFERENCES chat_sessions(chat_id),
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vehicle_contexts (
+    conversation_id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    chat_id TEXT NOT NULL REFERENCES chat_sessions(chat_id),
+    vehicle_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    engine_model TEXT,
+    state TEXT NOT NULL CHECK (state IN (
+        'IDLE','SELECTED','FETCHING_DIAGNOSIS','NORMAL','RECORDING_FAILURE',
+        'DIAGNOSED_ANOMALY','DRAFT_READY','NEEDS_ACK','INSUFFICIENT_EVIDENCE',
+        'SUBMITTING','SUBMITTED','SUBMIT_FAILED','SUBMIT_UNKNOWN',
+        'SERVICE_ERROR','CANCELLED','CLOSED'
+    )),
+    diagnosis_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_active_at TEXT NOT NULL,
+    UNIQUE(scope_key, vehicle_id, session_id)
 );
 
 CREATE TABLE IF NOT EXISTS ticket_drafts (
@@ -170,6 +210,27 @@ CREATE TABLE IF NOT EXISTS llm_attempts (
 CREATE INDEX IF NOT EXISTS idx_attempts_scenario ON llm_attempts(scenario_id, created_at);
 """
 
+_POST_MIGRATION_DDL: str = """
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_owner ON chat_sessions(owner_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON chat_messages(conversation_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_messages_vehicle_session ON chat_messages(chat_id, vehicle_id, session_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_cookie ON operator_sessions(cookie_hash);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_user ON operator_sessions(user_id, last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_vehicle_contexts_scope ON vehicle_contexts(scope_key, last_active_at);
+CREATE INDEX IF NOT EXISTS idx_vehicle_contexts_vehicle ON vehicle_contexts(vehicle_id, updated_at);
+"""
+
+_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("chat_sessions", "owner_id", "TEXT"),
+    ("chat_sessions", "conversation_id", "TEXT"),
+    ("chat_messages", "vehicle_id", "TEXT"),
+    ("chat_messages", "session_id", "TEXT"),
+    ("chat_messages", "conversation_id", "TEXT"),
+    ("chat_messages", "origin_context_version", "INTEGER"),
+)
+
+_DEFAULT_OPERATOR_SESSION_TTL_S = 30 * 86400
+
 _DRAFT_CONTENT_FIELDS: tuple[str, ...] = (
     "anomaly_type",
     "conclusion",
@@ -247,6 +308,39 @@ class LeaseFencingError(StateStoreError):
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _utc_future_iso(seconds: int) -> str:
+    return (datetime.now(UTC) + timedelta(seconds=max(60, int(seconds)))).isoformat().replace("+00:00", "Z")
+
+
+def _scope_key_for(owner_id: str | None, chat_id: str) -> str:
+    if isinstance(owner_id, str) and owner_id.strip():
+        return f"user:{owner_id.strip()}"
+    return f"chat:{chat_id}"
+
+
+def _checkpoint_context_state(state: SessionState, *, has_diagnosis: bool) -> SessionState:
+    """Map transient/unsubmitted-draft states to a clean durable resumable state (never restoring stale drafts)."""
+    if state in {SessionState.DRAFT_READY, SessionState.NEEDS_ACK, SessionState.SUBMIT_FAILED}:
+        return SessionState.DIAGNOSED_ANOMALY if has_diagnosis else SessionState.SELECTED
+    if state == SessionState.FETCHING_DIAGNOSIS:
+        return SessionState.CANCELLED
+    if state in {SessionState.IDLE, SessionState.CLOSED}:
+        return SessionState.SELECTED
+    return state
+
+
+def _migrate_legacy_columns(conn: sqlite3.Connection) -> None:
+    """Safely add additive columns to pre-existing SQLite databases before creating new indexes."""
+    cache: dict[str, set[str]] = {}
+    for table, column, col_def in _MIGRATION_COLUMNS:
+        if table not in cache:
+            cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
+            cache[table] = {str(c["name"]) for c in cols}
+        if column not in cache[table]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+            cache[table].add(column)
 
 
 def _extract_references_from_sections(
@@ -351,6 +445,9 @@ class _SQLiteConnectionPool:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for statement in _split_sql_statements(schema_ddl):
+                    conn.execute(statement)
+                _migrate_legacy_columns(conn)
+                for statement in _split_sql_statements(_POST_MIGRATION_DDL):
                     conn.execute(statement)
                 conn.execute("COMMIT")
             except Exception:
@@ -516,6 +613,8 @@ class SQLiteStateStore(StateStorePort):
             session_id=row["session_id"],
             engine_model=row["engine_model"],
             active_draft_id=row["active_draft_id"],
+            owner_id=row["owner_id"],
+            conversation_id=row["conversation_id"],
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
@@ -540,7 +639,181 @@ class SQLiteStateStore(StateStorePort):
             cited_pages=cited_pages,
             correlation_id=str(row["correlation_id"]),
             created_at=str(row["created_at"]),
+            vehicle_id=row["vehicle_id"],
+            session_id=row["session_id"],
+            conversation_id=row["conversation_id"],
         )
+
+    @staticmethod
+    def _row_to_operator_session(row: sqlite3.Row) -> OperatorSession:
+        return OperatorSession(
+            operator_session_id=str(row["operator_session_id"]),
+            user_id=str(row["user_id"]),
+            active_chat_id=row["active_chat_id"],
+            created_at=str(row["created_at"]),
+            last_seen_at=str(row["last_seen_at"]),
+            expires_at=str(row["expires_at"]),
+        )
+
+    @staticmethod
+    def _row_to_vehicle_context(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+    ) -> VehicleSessionContext:
+        conv_id = str(row["conversation_id"])
+        msg_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM chat_messages WHERE conversation_id = ?",
+            (conv_id,),
+        ).fetchone()
+        msg_count = int(msg_row["cnt"]) if msg_row is not None else 0
+
+        scope_key = str(row["scope_key"])
+        if scope_key.startswith("user:"):
+            owner_id = scope_key[5:]
+            sub_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM ticket_submissions ts
+                JOIN chat_sessions cs ON cs.chat_id = ts.chat_id
+                WHERE cs.owner_id = ? AND ts.vehicle_id = ? AND ts.session_id = ?
+                  AND ts.status = 'SUBMITTED'
+                """,
+                (owner_id, str(row["vehicle_id"]), str(row["session_id"])),
+            ).fetchone()
+        else:
+            sub_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM ticket_submissions
+                WHERE chat_id = ? AND vehicle_id = ? AND session_id = ?
+                  AND status = 'SUBMITTED'
+                """,
+                (str(row["chat_id"]), str(row["vehicle_id"]), str(row["session_id"])),
+            ).fetchone()
+        sub_count = int(sub_row["cnt"]) if sub_row is not None else 0
+
+        diag_status: DiagnosisStatus | None = None
+        anomaly_type: str | None = None
+        anomaly_score: float | None = None
+        diag_raw = row["diagnosis_json"]
+        if diag_raw is not None:
+            try:
+                diag_obj = MLDiagnosis.model_validate_json(diag_raw)
+                diag_status = diag_obj.status
+                anomaly_type = diag_obj.anomaly_type
+                anomaly_score = diag_obj.anomaly_score
+            except ValidationError:
+                pass
+
+        return VehicleSessionContext(
+            conversation_id=conv_id,
+            scope_key=scope_key,
+            chat_id=str(row["chat_id"]),
+            vehicle_id=str(row["vehicle_id"]),
+            session_id=str(row["session_id"]),
+            engine_model=row["engine_model"],
+            state=SessionState(str(row["state"])),
+            has_diagnosis=diag_raw is not None,
+            diagnosis_status=diag_status,
+            anomaly_type=anomaly_type,
+            anomaly_score=anomaly_score,
+            message_count=msg_count,
+            submitted_ticket_count=sub_count,
+            last_active_at=str(row["last_active_at"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _sync_active_vehicle_context(
+        conn: sqlite3.Connection,
+        *,
+        chat_id: str,
+        now: str,
+    ) -> str | None:
+        """Mirror current active chat_sessions vehicle/session state into durable vehicle_contexts."""
+        row = conn.execute(
+            "SELECT * FROM chat_sessions WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        if row is None or row["vehicle_id"] is None or row["session_id"] is None:
+            return None
+        scope_key = _scope_key_for(row["owner_id"], chat_id)
+        vid = str(row["vehicle_id"])
+        sid = str(row["session_id"])
+        cur_state = SessionState(str(row["state"]))
+        diag_json = row["diagnosis_json"]
+        durable_state = (
+            SessionState.SUBMITTING
+            if cur_state == SessionState.SUBMITTING
+            else _checkpoint_context_state(cur_state, has_diagnosis=diag_json is not None)
+        )
+        conv_id = row["conversation_id"]
+        existing = conn.execute(
+            """
+            SELECT conversation_id FROM vehicle_contexts
+            WHERE scope_key = ? AND vehicle_id = ? AND session_id = ?
+            """,
+            (scope_key, vid, sid),
+        ).fetchone()
+        if conv_id is None:
+            conv_id = (
+                str(existing["conversation_id"])
+                if existing is not None
+                else f"vctx-{uuid.uuid4().hex[:16]}"
+            )
+            conn.execute(
+                "UPDATE chat_sessions SET conversation_id = ? WHERE chat_id = ?",
+                (conv_id, chat_id),
+            )
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO vehicle_contexts (
+                    conversation_id, scope_key, chat_id, vehicle_id, session_id,
+                    engine_model, state, diagnosis_json, created_at, updated_at, last_active_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conv_id,
+                    scope_key,
+                    chat_id,
+                    vid,
+                    sid,
+                    row["engine_model"],
+                    durable_state.value,
+                    diag_json,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE vehicle_contexts
+                SET chat_id = ?,
+                    engine_model = ?,
+                    state = ?,
+                    diagnosis_json = ?,
+                    updated_at = ?,
+                    last_active_at = ?
+                WHERE scope_key = ? AND vehicle_id = ? AND session_id = ?
+                """,
+                (
+                    chat_id,
+                    row["engine_model"],
+                    durable_state.value,
+                    diag_json,
+                    now,
+                    now,
+                    scope_key,
+                    vid,
+                    sid,
+                ),
+            )
+        return str(conv_id)
 
     @staticmethod
     def _row_to_draft(row: sqlite3.Row) -> TicketDraft:
@@ -607,11 +880,19 @@ class SQLiteStateStore(StateStorePort):
             created_at=str(row["created_at"]),
         )
 
-    def create_chat_session(self) -> tuple[ChatSession, str]:
+    def create_chat_session(self, *, owner_id: str | None = None) -> tuple[ChatSession, str]:
         """Create a new IDLE chat session and return (session, plaintext_token_once)."""
+        return self._insert_chat_session(owner_id=owner_id)
+
+    def create_owned_chat_session(self, owner_id: str) -> tuple[ChatSession, str]:
+        """Create a new IDLE chat session explicitly owned by an authenticated operator."""
+        return self._insert_chat_session(owner_id=owner_id)
+
+    def _insert_chat_session(self, *, owner_id: str | None = None) -> tuple[ChatSession, str]:
         chat_id = f"chat-{uuid.uuid4().hex}"
         raw_token = secrets.token_urlsafe(32)
         token_hash = self._hash_token(raw_token)
+        clean_owner = owner_id.strip() if isinstance(owner_id, str) and owner_id.strip() else None
         now = _utc_now_iso()
 
         with self._write_tx() as conn:
@@ -620,11 +901,11 @@ class SQLiteStateStore(StateStorePort):
                 INSERT INTO chat_sessions (
                     chat_id, token_hash, state, context_version,
                     vehicle_id, session_id, engine_model, active_draft_id,
-                    diagnosis_json, created_at, updated_at
+                    diagnosis_json, owner_id, conversation_id, created_at, updated_at
                 )
-                VALUES (?, ?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                VALUES (?, ?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, ?)
                 """,
-                (chat_id, token_hash, SessionState.IDLE.value, now, now),
+                (chat_id, token_hash, SessionState.IDLE.value, clean_owner, now, now),
             )
             row = conn.execute(
                 "SELECT * FROM chat_sessions WHERE chat_id = ?",
@@ -632,6 +913,162 @@ class SQLiteStateStore(StateStorePort):
             ).fetchone()
         assert row is not None
         return self._row_to_chat_session(row), raw_token
+
+    def create_operator_session(
+        self,
+        *,
+        user_id: str | None = None,
+        ttl_seconds: int = _DEFAULT_OPERATOR_SESSION_TTL_S,
+    ) -> tuple[OperatorSession, ChatSession, str]:
+        """Create an authenticated operator session + owned chat bound to an HttpOnly cookie secret."""
+        resolved_user_id = (
+            user_id.strip()
+            if isinstance(user_id, str) and user_id.strip()
+            else f"op-{uuid.uuid4().hex[:16]}"
+        )
+        op_session_id = f"ops-{uuid.uuid4().hex}"
+        raw_cookie = secrets.token_urlsafe(32)
+        cookie_hash = self._hash_token(f"opcookie:{raw_cookie}")
+
+        chat_id = f"chat-{uuid.uuid4().hex}"
+        internal_chat_token_hash = self._hash_token(secrets.token_urlsafe(32))
+        now = _utc_now_iso()
+        expires_at = _utc_future_iso(ttl_seconds)
+
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions (
+                    chat_id, token_hash, state, context_version,
+                    vehicle_id, session_id, engine_model, active_draft_id,
+                    diagnosis_json, owner_id, conversation_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, ?)
+                """,
+                (chat_id, internal_chat_token_hash, SessionState.IDLE.value, resolved_user_id, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO operator_sessions (
+                    operator_session_id, user_id, cookie_hash, active_chat_id,
+                    created_at, last_seen_at, expires_at, revoked_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (op_session_id, resolved_user_id, cookie_hash, chat_id, now, now, expires_at),
+            )
+            chat_row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            op_row = conn.execute(
+                "SELECT * FROM operator_sessions WHERE operator_session_id = ?",
+                (op_session_id,),
+            ).fetchone()
+        assert chat_row is not None and op_row is not None
+        return self._row_to_operator_session(op_row), self._row_to_chat_session(chat_row), raw_cookie
+
+    def authenticate_operator_cookie(self, raw_cookie: str) -> OperatorSession | None:
+        """Verify an operator session cookie in constant time, rejecting expired or revoked sessions."""
+        if not isinstance(raw_cookie, str) or not raw_cookie.strip():
+            return None
+        candidate_hash = self._hash_token(f"opcookie:{raw_cookie.strip()}")
+        now = _utc_now_iso()
+        with self._read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM operator_sessions
+                WHERE cookie_hash = ?
+                """,
+                (candidate_hash,),
+            ).fetchone()
+        if row is None:
+            hmac.compare_digest(candidate_hash, "0" * 64)
+            return None
+        if not hmac.compare_digest(str(row["cookie_hash"]), candidate_hash):
+            return None
+        if row["revoked_at"] is not None:
+            return None
+        if str(row["expires_at"]) <= now:
+            return None
+        return self._row_to_operator_session(row)
+
+    def revoke_operator_cookie(self, raw_cookie: str) -> bool:
+        """Revoke an operator session cookie immediately in SQLite."""
+        if not isinstance(raw_cookie, str) or not raw_cookie.strip():
+            return False
+        candidate_hash = self._hash_token(f"opcookie:{raw_cookie.strip()}")
+        now = _utc_now_iso()
+        with self._write_tx() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE operator_sessions
+                SET revoked_at = ?, last_seen_at = ?
+                WHERE cookie_hash = ? AND revoked_at IS NULL
+                """,
+                (now, now, candidate_hash),
+            )
+            return cursor.rowcount > 0
+
+    def set_operator_active_chat(self, operator_session_id: str, chat_id: str) -> None:
+        """Update the operator session's active_chat_id after verifying ownership."""
+        now = _utc_now_iso()
+        with self._write_tx() as conn:
+            op_row = conn.execute(
+                "SELECT user_id FROM operator_sessions WHERE operator_session_id = ? AND revoked_at IS NULL",
+                (operator_session_id,),
+            ).fetchone()
+            if op_row is None:
+                raise SessionNotFoundError(f"Operator session not found: {operator_session_id!r}")
+            chat_row = conn.execute(
+                "SELECT owner_id FROM chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            if chat_row is None or chat_row["owner_id"] != op_row["user_id"]:
+                raise SessionNotFoundError(f"Owned chat session not found: {chat_id!r}")
+            conn.execute(
+                """
+                UPDATE operator_sessions
+                SET active_chat_id = ?, last_seen_at = ?
+                WHERE operator_session_id = ?
+                """,
+                (chat_id, now, operator_session_id),
+            )
+
+    def user_owns_chat(self, user_id: str, chat_id: str) -> bool:
+        """Return True iff chat_id exists and is owned by user_id."""
+        if not isinstance(user_id, str) or not user_id.strip() or not isinstance(chat_id, str) or not chat_id.strip():
+            return False
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT owner_id FROM chat_sessions WHERE chat_id = ?",
+                (chat_id.strip(),),
+            ).fetchone()
+        if row is None or row["owner_id"] is None:
+            return False
+        return hmac.compare_digest(str(row["owner_id"]), user_id.strip())
+
+    def get_chat_owner(self, chat_id: str) -> str | None:
+        """Return the owner_id for chat_id, or None for legacy unowned chats."""
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT owner_id FROM chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        return str(row["owner_id"]) if row is not None and row["owner_id"] is not None else None
+
+    def list_user_chats(self, user_id: str) -> list[ChatSession]:
+        """List all chats owned by user_id ordered by most recently updated."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM chat_sessions
+                WHERE owner_id = ?
+                ORDER BY updated_at DESC, chat_id ASC
+                """,
+                (user_id,),
+            ).fetchall()
+        return [self._row_to_chat_session(row) for row in rows]
 
     def authenticate_token(self, raw_token: str) -> str | None:
         """Resolve chat_id from raw X-Chat-Token using constant-time HMAC-SHA256 verification."""
@@ -725,6 +1162,7 @@ class SQLiteStateStore(StateStorePort):
                 """,
                 (diagnosis_json, now, chat_id, expected_context_version),
             )
+            self._sync_active_vehicle_context(conn, chat_id=chat_id, now=now)
 
     def load_session_diagnosis(self, chat_id: str) -> MLDiagnosis | None:
         """Load the pinned MLDiagnosis snapshot for a chat session if present."""
@@ -736,6 +1174,265 @@ class SQLiteStateStore(StateStorePort):
         if row is None or row["diagnosis_json"] is None:
             return None
         return MLDiagnosis.model_validate_json(row["diagnosis_json"])
+
+    def select_vehicle_context(
+        self,
+        chat_id: str,
+        *,
+        vehicle_id: str,
+        session_id: str,
+        engine_model: str,
+        expected_context_version: int,
+        reset: bool = False,
+    ) -> tuple[ChatSession, bool]:
+        """Atomically checkpoint the outgoing vehicle/session context and switch to or restore the target context.
+
+        Always advances context_version monotonically and clears active_draft_id so stale unsubmitted
+        drafts are never resurrected across switches while preserving past dialogue, citations, diagnosis,
+        and submission status per (scope, vehicle_id, session_id).
+        """
+        now = _utc_now_iso()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            if row is None:
+                raise SessionNotFoundError(f"Chat session not found: {chat_id!r}")
+
+            current_state = SessionState(str(row["state"]))
+            current_cv = int(row["context_version"])
+            if current_cv != expected_context_version:
+                raise ContextVersionConflictError(
+                    f"Context version conflict for chat {chat_id!r}: expected {expected_context_version}, "
+                    f"current {current_cv}"
+                )
+            if not is_transition_allowed(current_state, SessionState.SELECTED, context_switch=True):
+                raise InvalidStateTransitionError(
+                    f"Disallowed context switch from state {current_state.value}"
+                )
+
+            owner_id = row["owner_id"]
+            scope_key = _scope_key_for(owner_id, chat_id)
+
+            # 1. Checkpoint outgoing vehicle/session context (without preserving unsubmitted draft state).
+            out_vid = row["vehicle_id"]
+            out_sid = row["session_id"]
+            if out_vid is not None and out_sid is not None:
+                out_conv_id = row["conversation_id"]
+                if out_conv_id is None:
+                    existing_out = conn.execute(
+                        """
+                        SELECT conversation_id FROM vehicle_contexts
+                        WHERE scope_key = ? AND vehicle_id = ? AND session_id = ?
+                        """,
+                        (scope_key, str(out_vid), str(out_sid)),
+                    ).fetchone()
+                    out_conv_id = (
+                        str(existing_out["conversation_id"])
+                        if existing_out is not None
+                        else f"vctx-{uuid.uuid4().hex[:16]}"
+                    )
+                conn.execute(
+                    """
+                    UPDATE chat_messages
+                    SET vehicle_id = COALESCE(vehicle_id, ?),
+                        session_id = COALESCE(session_id, ?),
+                        conversation_id = ?,
+                        origin_context_version = COALESCE(origin_context_version, context_version)
+                    WHERE chat_id = ? AND context_version = ? AND conversation_id IS NULL
+                    """,
+                    (str(out_vid), str(out_sid), out_conv_id, chat_id, current_cv),
+                )
+                out_diag_json = row["diagnosis_json"]
+                out_durable_state = _checkpoint_context_state(
+                    current_state,
+                    has_diagnosis=out_diag_json is not None,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO vehicle_contexts (
+                        conversation_id, scope_key, chat_id, vehicle_id, session_id,
+                        engine_model, state, diagnosis_json, created_at, updated_at, last_active_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key, vehicle_id, session_id) DO UPDATE SET
+                        chat_id = excluded.chat_id,
+                        engine_model = excluded.engine_model,
+                        state = excluded.state,
+                        diagnosis_json = excluded.diagnosis_json,
+                        updated_at = excluded.updated_at,
+                        last_active_at = excluded.last_active_at
+                    """,
+                    (
+                        out_conv_id,
+                        scope_key,
+                        chat_id,
+                        str(out_vid),
+                        str(out_sid),
+                        row["engine_model"],
+                        out_durable_state.value,
+                        out_diag_json,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+
+            # 2. Monotonically advance context_version and always drop any active unsubmitted draft.
+            next_cv = current_cv + 1
+            existing_target = conn.execute(
+                """
+                SELECT * FROM vehicle_contexts
+                WHERE scope_key = ? AND vehicle_id = ? AND session_id = ?
+                """,
+                (scope_key, vehicle_id, session_id),
+            ).fetchone()
+
+            restored = False
+            if existing_target is not None and not reset:
+                restored = True
+                target_conv_id = str(existing_target["conversation_id"])
+                target_diag_json = existing_target["diagnosis_json"]
+                target_state = _checkpoint_context_state(
+                    SessionState(str(existing_target["state"])),
+                    has_diagnosis=target_diag_json is not None,
+                )
+                # Reconcile terminal submission truth for this (scope, vehicle, session).
+                if owner_id is not None:
+                    sub_rows = conn.execute(
+                        """
+                        SELECT ts.status FROM ticket_submissions ts
+                        JOIN chat_sessions cs ON cs.chat_id = ts.chat_id
+                        WHERE cs.owner_id = ? AND ts.vehicle_id = ? AND ts.session_id = ?
+                          AND ts.status IN ('SUBMITTED', 'SUBMIT_UNKNOWN')
+                        """,
+                        (str(owner_id), vehicle_id, session_id),
+                    ).fetchall()
+                else:
+                    sub_rows = conn.execute(
+                        """
+                        SELECT status FROM ticket_submissions
+                        WHERE chat_id = ? AND vehicle_id = ? AND session_id = ?
+                          AND status IN ('SUBMITTED', 'SUBMIT_UNKNOWN')
+                        """,
+                        (chat_id, vehicle_id, session_id),
+                    ).fetchall()
+                sub_statuses = {str(r["status"]) for r in sub_rows}
+                if SubmissionStatus.SUBMITTED.value in sub_statuses:
+                    target_state = SessionState.SUBMITTED
+                elif SubmissionStatus.SUBMIT_UNKNOWN.value in sub_statuses:
+                    target_state = SessionState.SUBMIT_UNKNOWN
+
+                # Rebind restored conversation messages to active (chat_id, next_cv) while keeping
+                # ticket_drafts.context_version immutable so prior drafts stay permanently stale.
+                conn.execute(
+                    """
+                    UPDATE chat_messages
+                    SET chat_id = ?,
+                        context_version = ?,
+                        origin_context_version = COALESCE(origin_context_version, context_version)
+                    WHERE conversation_id = ?
+                    """,
+                    (chat_id, next_cv, target_conv_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE vehicle_contexts
+                    SET chat_id = ?,
+                        engine_model = ?,
+                        state = ?,
+                        updated_at = ?,
+                        last_active_at = ?
+                    WHERE conversation_id = ?
+                    """,
+                    (chat_id, engine_model, target_state.value, now, now, target_conv_id),
+                )
+            else:
+                target_conv_id = f"vctx-{uuid.uuid4().hex[:16]}"
+                target_state = SessionState.SELECTED
+                target_diag_json = None
+                if existing_target is not None:
+                    conn.execute(
+                        """
+                        UPDATE vehicle_contexts
+                        SET conversation_id = ?,
+                            chat_id = ?,
+                            engine_model = ?,
+                            state = ?,
+                            diagnosis_json = NULL,
+                            updated_at = ?,
+                            last_active_at = ?
+                        WHERE scope_key = ? AND vehicle_id = ? AND session_id = ?
+                        """,
+                        (
+                            target_conv_id,
+                            chat_id,
+                            engine_model,
+                            target_state.value,
+                            now,
+                            now,
+                            scope_key,
+                            vehicle_id,
+                            session_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO vehicle_contexts (
+                            conversation_id, scope_key, chat_id, vehicle_id, session_id,
+                            engine_model, state, diagnosis_json, created_at, updated_at, last_active_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                        """,
+                        (
+                            target_conv_id,
+                            scope_key,
+                            chat_id,
+                            vehicle_id,
+                            session_id,
+                            engine_model,
+                            target_state.value,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET state = ?,
+                    context_version = ?,
+                    vehicle_id = ?,
+                    session_id = ?,
+                    engine_model = ?,
+                    active_draft_id = NULL,
+                    diagnosis_json = ?,
+                    conversation_id = ?,
+                    updated_at = ?
+                WHERE chat_id = ? AND context_version = ?
+                """,
+                (
+                    target_state.value,
+                    next_cv,
+                    vehicle_id,
+                    session_id,
+                    engine_model,
+                    target_diag_json,
+                    target_conv_id,
+                    now,
+                    chat_id,
+                    expected_context_version,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+        assert updated is not None
+        return self._row_to_chat_session(updated), restored
 
     def transition_state(
         self,
@@ -784,11 +1481,17 @@ class SQLiteStateStore(StateStorePort):
                 next_engine_model = engine_model
                 next_active_draft_id = active_draft_id
                 next_diagnosis_json = None
+                next_conversation_id: str | None = (
+                    f"vctx-{uuid.uuid4().hex[:16]}"
+                    if (vehicle_id is not None and session_id is not None)
+                    else None
+                )
             else:
                 next_vehicle_id = vehicle_id if vehicle_id is not None else row["vehicle_id"]
                 next_session_id = session_id if session_id is not None else row["session_id"]
                 next_engine_model = engine_model if engine_model is not None else row["engine_model"]
                 next_diagnosis_json = row["diagnosis_json"]
+                next_conversation_id = row["conversation_id"]
                 if active_draft_id == "":
                     next_active_draft_id = None
                 elif active_draft_id is not None:
@@ -808,6 +1511,7 @@ class SQLiteStateStore(StateStorePort):
                     engine_model = ?,
                     active_draft_id = ?,
                     diagnosis_json = ?,
+                    conversation_id = ?,
                     updated_at = ?
                 WHERE chat_id = ? AND context_version = ?
                 """,
@@ -819,11 +1523,14 @@ class SQLiteStateStore(StateStorePort):
                     next_engine_model,
                     next_active_draft_id,
                     next_diagnosis_json,
+                    next_conversation_id,
                     now,
                     chat_id,
                     expected_context_version,
                 ),
             )
+            if not increment_context:
+                self._sync_active_vehicle_context(conn, chat_id=chat_id, now=now)
             updated = conn.execute(
                 "SELECT * FROM chat_sessions WHERE chat_id = ?",
                 (chat_id,),
@@ -832,7 +1539,7 @@ class SQLiteStateStore(StateStorePort):
         return self._row_to_chat_session(updated)
 
     def append_message(self, chat_id: str, message: ChatMessage) -> ChatMessage:
-        """Append a message bound to the active context_version with lossless sections and citations."""
+        """Append a message bound to the active context_version and vehicle conversation_id."""
         if message.chat_id != chat_id:
             raise ValueError(
                 f"ChatMessage.chat_id {message.chat_id!r} does not match target chat_id {chat_id!r}"
@@ -843,10 +1550,14 @@ class SQLiteStateStore(StateStorePort):
             [[doc_id, page] for doc_id, page in merged_pages],
             ensure_ascii=False,
         )
+        now = _utc_now_iso()
 
         with self._write_tx() as conn:
             row = conn.execute(
-                "SELECT state, context_version FROM chat_sessions WHERE chat_id = ?",
+                """
+                SELECT state, context_version, vehicle_id, session_id, conversation_id
+                FROM chat_sessions WHERE chat_id = ?
+                """,
                 (chat_id,),
             ).fetchone()
             if row is None:
@@ -866,13 +1577,50 @@ class SQLiteStateStore(StateStorePort):
                     f"(current {current_cv})"
                 )
 
+            if (
+                message.vehicle_id is not None
+                and row["vehicle_id"] is not None
+                and message.vehicle_id != row["vehicle_id"]
+            ):
+                raise ContextVersionConflictError(
+                    f"Message vehicle_id {message.vehicle_id!r} does not match active {row['vehicle_id']!r}"
+                )
+            if (
+                message.session_id is not None
+                and row["session_id"] is not None
+                and message.session_id != row["session_id"]
+            ):
+                raise ContextVersionConflictError(
+                    f"Message session_id {message.session_id!r} does not match active {row['session_id']!r}"
+                )
+            if (
+                message.conversation_id is not None
+                and row["conversation_id"] is not None
+                and message.conversation_id != row["conversation_id"]
+            ):
+                raise ContextVersionConflictError(
+                    f"Message conversation_id {message.conversation_id!r} does not match active "
+                    f"{row['conversation_id']!r}"
+                )
+
+            msg_vid = message.vehicle_id if message.vehicle_id is not None else row["vehicle_id"]
+            msg_sid = message.session_id if message.session_id is not None else row["session_id"]
+            msg_conv_id = (
+                message.conversation_id
+                if message.conversation_id is not None
+                else row["conversation_id"]
+            )
+            if msg_conv_id is None and msg_vid is not None and msg_sid is not None:
+                msg_conv_id = self._sync_active_vehicle_context(conn, chat_id=chat_id, now=now)
+
             cursor = conn.execute(
                 """
                 INSERT INTO chat_messages (
                     chat_id, context_version, role, content,
-                    sections_json, cited_pages_json, correlation_id, created_at
+                    sections_json, cited_pages_json, correlation_id, created_at,
+                    vehicle_id, session_id, conversation_id, origin_context_version
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chat_id,
@@ -883,21 +1631,47 @@ class SQLiteStateStore(StateStorePort):
                     cited_pages_json,
                     message.correlation_id,
                     message.created_at,
+                    msg_vid,
+                    msg_sid,
+                    msg_conv_id,
+                    message.context_version,
                 ),
             )
             assigned_id = int(cast(int, cursor.lastrowid))
+            if msg_conv_id is not None:
+                conn.execute(
+                    "UPDATE vehicle_contexts SET last_active_at = ?, updated_at = ? WHERE conversation_id = ?",
+                    (now, now, msg_conv_id),
+                )
 
         return message.model_copy(
-            update={"message_id": assigned_id, "cited_pages": merged_pages}
+            update={
+                "message_id": assigned_id,
+                "cited_pages": merged_pages,
+                "vehicle_id": msg_vid,
+                "session_id": msg_sid,
+                "conversation_id": msg_conv_id,
+            }
         )
 
     def list_messages(self, chat_id: str) -> list[ChatMessage]:
-        """List all persisted messages for a chat ordered by message_id."""
+        """List persisted messages for the active vehicle/session conversation of chat_id ordered by message_id."""
         with self._read_conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM chat_messages WHERE chat_id = ? ORDER BY message_id ASC",
+            sess = conn.execute(
+                "SELECT conversation_id FROM chat_sessions WHERE chat_id = ?",
                 (chat_id,),
-            ).fetchall()
+            ).fetchone()
+            conv_id = sess["conversation_id"] if sess is not None else None
+            if conv_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM chat_messages WHERE conversation_id = ? ORDER BY message_id ASC",
+                    (str(conv_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM chat_messages WHERE chat_id = ? ORDER BY message_id ASC",
+                    (chat_id,),
+                ).fetchall()
         return [self._row_to_chat_message(row) for row in rows]
 
     def list_session_citations(
@@ -906,7 +1680,7 @@ class SQLiteStateStore(StateStorePort):
         *,
         context_version: int | None = None,
     ) -> list[TicketReference]:
-        """Return the complete deduplicated set of cited TicketReferences in a chat session."""
+        """Return the complete deduplicated set of cited TicketReferences for the active chat context."""
         refs: list[TicketReference] = []
         seen: set[TicketReference] = set()
 
@@ -916,7 +1690,45 @@ class SQLiteStateStore(StateStorePort):
                 refs.append(ref)
 
         with self._read_conn() as conn:
-            if context_version is not None:
+            sess = conn.execute(
+                "SELECT conversation_id, context_version FROM chat_sessions WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            conv_id = sess["conversation_id"] if sess is not None else None
+            active_cv = int(sess["context_version"]) if sess is not None else None
+
+            if conv_id is not None:
+                if context_version is not None:
+                    msg_rows = conn.execute(
+                        """
+                        SELECT sections_json FROM chat_messages
+                        WHERE conversation_id = ? AND context_version = ? AND sections_json IS NOT NULL
+                        ORDER BY message_id ASC
+                        """,
+                        (str(conv_id), context_version),
+                    ).fetchall()
+                else:
+                    msg_rows = conn.execute(
+                        """
+                        SELECT sections_json FROM chat_messages
+                        WHERE conversation_id = ? AND sections_json IS NOT NULL
+                        ORDER BY message_id ASC
+                        """,
+                        (str(conv_id),),
+                    ).fetchall()
+                draft_cv = context_version if context_version is not None else active_cv
+                if draft_cv is not None:
+                    draft_rows = conn.execute(
+                        """
+                        SELECT draft_json FROM ticket_drafts
+                        WHERE chat_id = ? AND context_version = ?
+                        ORDER BY created_at ASC, draft_id ASC
+                        """,
+                        (chat_id, draft_cv),
+                    ).fetchall()
+                else:
+                    draft_rows = []
+            elif context_version is not None:
                 msg_rows = conn.execute(
                     """
                     SELECT sections_json FROM chat_messages
@@ -964,16 +1776,42 @@ class SQLiteStateStore(StateStorePort):
         return refs
 
     def is_page_cited_in_chat(self, chat_id: str, document_id: str, pdf_page: int) -> bool:
-        """Return True iff (document_id, pdf_page) has been cited in chat_id messages or drafts."""
+        """Return True iff (document_id, pdf_page) has been cited in the active context of chat_id."""
         if not isinstance(document_id, str) or not document_id.strip() or pdf_page < 1:
             return False
         target = (document_id.strip(), int(pdf_page))
 
         with self._read_conn() as conn:
-            msg_rows = conn.execute(
-                "SELECT cited_pages_json, sections_json FROM chat_messages WHERE chat_id = ?",
+            sess = conn.execute(
+                "SELECT conversation_id, context_version FROM chat_sessions WHERE chat_id = ?",
                 (chat_id,),
-            ).fetchall()
+            ).fetchone()
+            conv_id = sess["conversation_id"] if sess is not None else None
+            active_cv = int(sess["context_version"]) if sess is not None else None
+
+            if conv_id is not None:
+                msg_rows = conn.execute(
+                    "SELECT cited_pages_json, sections_json FROM chat_messages WHERE conversation_id = ?",
+                    (str(conv_id),),
+                ).fetchall()
+                draft_rows = (
+                    conn.execute(
+                        "SELECT draft_json FROM ticket_drafts WHERE chat_id = ? AND context_version = ?",
+                        (chat_id, active_cv),
+                    ).fetchall()
+                    if active_cv is not None
+                    else []
+                )
+            else:
+                msg_rows = conn.execute(
+                    "SELECT cited_pages_json, sections_json FROM chat_messages WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchall()
+                draft_rows = conn.execute(
+                    "SELECT draft_json FROM ticket_drafts WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchall()
+
             for row in msg_rows:
                 if row["cited_pages_json"]:
                     for pair in json.loads(row["cited_pages_json"]):
@@ -985,10 +1823,6 @@ class SQLiteStateStore(StateStorePort):
                         if (ref.document_id, ref.pdf_page) == target:
                             return True
 
-            draft_rows = conn.execute(
-                "SELECT draft_json FROM ticket_drafts WHERE chat_id = ?",
-                (chat_id,),
-            ).fetchall()
             for row in draft_rows:
                 draft = TicketDraft.model_validate_json(row["draft_json"])
                 for ref in _extract_references_from_draft(draft):
@@ -1594,6 +2428,7 @@ class SQLiteStateStore(StateStorePort):
                 """,
                 (target_session_state.value, now, str(row["chat_id"])),
             )
+            self._sync_active_vehicle_context(conn, chat_id=str(row["chat_id"]), now=now)
 
             updated = conn.execute(
                 "SELECT * FROM ticket_submissions WHERE submission_id = ?",
@@ -1604,7 +2439,7 @@ class SQLiteStateStore(StateStorePort):
         return self._row_to_submission(updated)
 
     def recover_orphaned_submissions(self) -> int:
-        """Convert orphaned SUBMITTING rows and sessions to SUBMIT_UNKNOWN on startup."""
+        """Convert orphaned SUBMITTING rows, sessions, and vehicle contexts to SUBMIT_UNKNOWN on startup."""
         now = _utc_now_iso()
         with self._write_tx() as conn:
             cursor = conn.execute(
@@ -1628,6 +2463,15 @@ class SQLiteStateStore(StateStorePort):
                 """,
                 (now,),
             )
+            conn.execute(
+                """
+                UPDATE vehicle_contexts
+                SET state = 'SUBMIT_UNKNOWN',
+                    updated_at = ?
+                WHERE state = 'SUBMITTING'
+                """,
+                (now,),
+            )
         return recovered_count
 
     def list_submitted_tickets_for_vehicle(self, vehicle_id: str) -> list[SubmissionRecord]:
@@ -1643,6 +2487,57 @@ class SQLiteStateStore(StateStorePort):
             ).fetchall()
         return [self._row_to_submission(row) for row in rows]
 
+    def list_submitted_tickets_for_vehicle_enriched(
+        self,
+        vehicle_id: str,
+        *,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List SUBMITTED tickets for vehicle_id enriched with anomaly_type, urgency, and conclusion."""
+        bounded = max(1, min(int(limit), 50))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM ticket_submissions
+                WHERE vehicle_id = ? AND status = 'SUBMITTED'
+                ORDER BY created_at ASC, submission_id ASC
+                """,
+                (vehicle_id,),
+            ).fetchall()
+        enriched: list[dict[str, Any]] = []
+        for row in rows[-bounded:]:
+            anomaly_type: str | None = None
+            urgency: str | None = None
+            conclusion: str | None = None
+            try:
+                payload = json.loads(row["payload_json"])
+                if isinstance(payload, dict):
+                    raw_at = payload.get("anomaly_type")
+                    if isinstance(raw_at, str) and raw_at.strip():
+                        anomaly_type = raw_at.strip()
+                    raw_urg = payload.get("urgency")
+                    if isinstance(raw_urg, str) and raw_urg.strip():
+                        urgency = raw_urg.strip()
+                    raw_concl = payload.get("conclusion")
+                    if isinstance(raw_concl, str) and raw_concl.strip():
+                        conclusion = raw_concl.strip()[:280]
+            except (ValueError, TypeError):
+                pass
+            enriched.append(
+                {
+                    "submission_id": str(row["submission_id"]),
+                    "external_ticket_id": row["external_ticket_id"],
+                    "session_id": str(row["session_id"]),
+                    "draft_id": str(row["draft_id"]),
+                    "status": str(row["status"]),
+                    "anomaly_type": anomaly_type,
+                    "urgency": urgency,
+                    "conclusion": conclusion,
+                    "created_at": str(row["created_at"]),
+                }
+            )
+        return enriched
+
     def list_submissions_for_chat(self, chat_id: str) -> list[SubmissionRecord]:
         """List all submission attempts recorded for a chat ordered chronologically."""
         with self._read_conn() as conn:
@@ -1655,6 +2550,218 @@ class SQLiteStateStore(StateStorePort):
                 (chat_id,),
             ).fetchall()
         return [self._row_to_submission(row) for row in rows]
+
+    def list_submissions_for_vehicle_session(
+        self,
+        *,
+        vehicle_id: str,
+        session_id: str,
+        chat_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> list[SubmissionRecord]:
+        """List submissions strictly scoped to (vehicle_id, session_id) within the caller's scope."""
+        with self._read_conn() as conn:
+            if owner_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT ts.* FROM ticket_submissions ts
+                    JOIN chat_sessions cs ON cs.chat_id = ts.chat_id
+                    WHERE cs.owner_id = ? AND ts.vehicle_id = ? AND ts.session_id = ?
+                    ORDER BY ts.created_at ASC, ts.lease_generation ASC, ts.submission_id ASC
+                    """,
+                    (owner_id, vehicle_id, session_id),
+                ).fetchall()
+            elif chat_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ticket_submissions
+                    WHERE chat_id = ? AND vehicle_id = ? AND session_id = ?
+                    ORDER BY created_at ASC, lease_generation ASC, submission_id ASC
+                    """,
+                    (chat_id, vehicle_id, session_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM ticket_submissions
+                    WHERE vehicle_id = ? AND session_id = ?
+                    ORDER BY created_at ASC, lease_generation ASC, submission_id ASC
+                    """,
+                    (vehicle_id, session_id),
+                ).fetchall()
+        return [self._row_to_submission(row) for row in rows]
+
+    def list_vehicle_contexts(
+        self,
+        *,
+        chat_id: str | None = None,
+        owner_id: str | None = None,
+        vehicle_id: str | None = None,
+    ) -> list[VehicleSessionContext]:
+        """List persisted vehicle/session conversation contexts within the caller's authorization scope."""
+        with self._read_conn() as conn:
+            resolved_owner = owner_id
+            if resolved_owner is None and chat_id is not None:
+                c_row = conn.execute(
+                    "SELECT owner_id FROM chat_sessions WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchone()
+                if c_row is not None and c_row["owner_id"] is not None:
+                    resolved_owner = str(c_row["owner_id"])
+
+            if resolved_owner is not None:
+                scope_key = _scope_key_for(resolved_owner, chat_id or "")
+            elif chat_id is not None:
+                scope_key = _scope_key_for(None, chat_id)
+            else:
+                return []
+
+            if vehicle_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM vehicle_contexts
+                    WHERE scope_key = ? AND vehicle_id = ?
+                    ORDER BY last_active_at DESC, conversation_id ASC
+                    """,
+                    (scope_key, vehicle_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM vehicle_contexts
+                    WHERE scope_key = ?
+                    ORDER BY last_active_at DESC, conversation_id ASC
+                    """,
+                    (scope_key,),
+                ).fetchall()
+            return [self._row_to_vehicle_context(conn, row) for row in rows]
+
+    def list_messages_for_vehicle(
+        self,
+        *,
+        vehicle_id: str,
+        chat_id: str | None = None,
+        owner_id: str | None = None,
+        exclude_conversation_id: str | None = None,
+        limit: int = 30,
+    ) -> list[ChatMessage]:
+        """Return messages strictly bound to vehicle_id within the caller's authorized scope."""
+        bounded = max(1, min(int(limit), 200))
+        with self._read_conn() as conn:
+            resolved_owner = owner_id
+            if resolved_owner is None and chat_id is not None:
+                c_row = conn.execute(
+                    "SELECT owner_id FROM chat_sessions WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchone()
+                if c_row is not None and c_row["owner_id"] is not None:
+                    resolved_owner = str(c_row["owner_id"])
+
+            params: list[Any]
+            if resolved_owner is not None:
+                scope_key = _scope_key_for(resolved_owner, chat_id or "")
+                sql = """
+                    SELECT cm.* FROM chat_messages cm
+                    JOIN vehicle_contexts vc ON vc.conversation_id = cm.conversation_id
+                    WHERE vc.scope_key = ? AND cm.vehicle_id = ?
+                """
+                params = [scope_key, vehicle_id]
+            elif chat_id is not None:
+                sql = """
+                    SELECT cm.* FROM chat_messages cm
+                    WHERE cm.chat_id = ? AND cm.vehicle_id = ?
+                """
+                params = [chat_id, vehicle_id]
+            else:
+                return []
+
+            if exclude_conversation_id is not None:
+                sql += " AND (cm.conversation_id IS NULL OR cm.conversation_id != ?)"
+                params.append(exclude_conversation_id)
+            sql += " ORDER BY cm.message_id DESC LIMIT ?"
+            params.append(bounded)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        rows.reverse()
+        return [self._row_to_chat_message(row) for row in rows]
+
+    def list_diagnosed_sessions_for_vehicle(
+        self,
+        vehicle_id: str,
+        *,
+        chat_id: str | None = None,
+        owner_id: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Return persisted ML diagnoses captured in vehicle_contexts for vehicle_id (scoped if provided)."""
+        bounded = max(1, min(int(limit), 50))
+        with self._read_conn() as conn:
+            resolved_owner = owner_id
+            if resolved_owner is None and chat_id is not None:
+                c_row = conn.execute(
+                    "SELECT owner_id FROM chat_sessions WHERE chat_id = ?",
+                    (chat_id,),
+                ).fetchone()
+                if c_row is not None and c_row["owner_id"] is not None:
+                    resolved_owner = str(c_row["owner_id"])
+
+            if resolved_owner is not None:
+                rows = conn.execute(
+                    """
+                    SELECT session_id, diagnosis_json, updated_at
+                    FROM vehicle_contexts
+                    WHERE scope_key = ? AND vehicle_id = ? AND diagnosis_json IS NOT NULL
+                    ORDER BY updated_at ASC, session_id ASC
+                    """,
+                    (_scope_key_for(resolved_owner, chat_id or ""), vehicle_id),
+                ).fetchall()
+            elif chat_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT session_id, diagnosis_json, updated_at
+                    FROM vehicle_contexts
+                    WHERE scope_key = ? AND vehicle_id = ? AND diagnosis_json IS NOT NULL
+                    ORDER BY updated_at ASC, session_id ASC
+                    """,
+                    (_scope_key_for(None, chat_id), vehicle_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT session_id, diagnosis_json, updated_at
+                    FROM vehicle_contexts
+                    WHERE vehicle_id = ? AND diagnosis_json IS NOT NULL
+                    ORDER BY updated_at ASC, session_id ASC
+                    """,
+                    (vehicle_id,),
+                ).fetchall()
+
+        out: list[dict[str, Any]] = []
+        seen_sessions: set[str] = set()
+        for row in reversed(rows):
+            sid = str(row["session_id"])
+            if sid in seen_sessions:
+                continue
+            try:
+                diag = MLDiagnosis.model_validate_json(row["diagnosis_json"])
+            except ValidationError:
+                continue
+            seen_sessions.add(sid)
+            out.append(
+                {
+                    "session_id": diag.session_id,
+                    "recorded_at": str(row["updated_at"]),
+                    "status": diag.status,
+                    "signal_quality": diag.signal_quality,
+                    "anomaly_score": diag.anomaly_score,
+                    "confidence": diag.confidence,
+                    "anomaly_type": diag.anomaly_type,
+                    "anomaly_title": diag.anomaly_title,
+                }
+            )
+            if len(out) >= bounded:
+                break
+        out.reverse()
+        return out
 
     def record_attempt(self, record: AttemptRecord) -> None:
         """Persist a pipeline step AttemptRecord, preserving NULL for unknown tokens/costs."""

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import anyio
-from fastapi import Body, Depends, FastAPI, Header, Request
+from fastapi import Body, Depends, FastAPI, Header, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -58,11 +58,15 @@ from backend.manual_pages import create_manual_pages_router
 from backend.middleware import (
     APIError,
     SecurityAndObservabilityMiddleware,
+    clear_operator_auth_cookie,
     emit_http_log,
+    extract_operator_cookie,
     get_correlation_id,
     make_chat_owner_dependency,
     make_token_auth_dependency,
     register_exception_handlers,
+    set_operator_auth_cookie,
+    verify_same_origin_cookie_request,
 )
 from backend.ml_client import MLClient
 from backend.state_store import (
@@ -196,6 +200,7 @@ class SelectContextRequest(BaseModel):
 
     vehicle_id: str = Field(..., min_length=1, max_length=128)
     session_id: str = Field(..., min_length=1, max_length=128)
+    reset: bool = False
 
     @field_validator("vehicle_id", "session_id", mode="before")
     @classmethod
@@ -296,6 +301,97 @@ class PatchDraftRequest(BaseModel):
         return cleaned
 
 
+def _summarize_vehicle_history_dynamics(
+    score_series: Sequence[Mapping[str, Any]],
+    submitted_tickets: Sequence[Mapping[str, Any]],
+) -> tuple[str, list[str]]:
+    """Compute factual check-to-check comparison notes and trend without fabricating failure dates or coercing None."""
+    notes: list[str] = []
+    valid_points: list[Mapping[str, Any]] = []
+    failed_sessions: list[str] = []
+    for entry in score_series:
+        sid = str(entry.get("session_id") or "")
+        status = entry.get("status")
+        score = entry.get("anomaly_score")
+        if status == "check_failed" or score is None:
+            if sid:
+                failed_sessions.append(sid)
+            continue
+        valid_points.append(entry)
+
+    trend_direction = "insufficient_data"
+    if len(valid_points) >= 2:
+        prev = valid_points[-2]
+        latest = valid_points[-1]
+        prev_score = float(prev["anomaly_score"])
+        latest_score = float(latest["anomaly_score"])
+        delta = latest_score - prev_score
+        prev_sid = str(prev.get("session_id") or "")
+        latest_sid = str(latest.get("session_id") or "")
+        prev_status = str(prev.get("status") or "unknown")
+        latest_status = str(latest.get("status") or "unknown")
+        prev_code = prev.get("anomaly_type")
+        latest_code = latest.get("anomaly_type")
+
+        if delta >= 0.08 or (prev_status == "normal" and latest_status == "anomaly"):
+            trend_direction = "worsening"
+        elif delta <= -0.08 or (prev_status == "anomaly" and latest_status == "normal"):
+            trend_direction = "improving"
+        else:
+            trend_direction = "stable"
+
+        prev_tag = f"{prev_status}" + (f"/{prev_code}" if prev_code else "")
+        latest_tag = f"{latest_status}" + (f"/{latest_code}" if latest_code else "")
+        notes.append(
+            f"Сравнение последних валидных проверок: {prev_sid} ({prev_tag}, оценка {prev_score:.2f}) -> "
+            f"{latest_sid} ({latest_tag}, оценка {latest_score:.2f}, изменение {delta:+.2f})."
+        )
+        if len(valid_points) >= 3:
+            first = valid_points[0]
+            first_score = float(first["anomaly_score"])
+            total_delta = latest_score - first_score
+            notes.append(
+                f"Динамика по {len(valid_points)} валидным проверкам ({first.get('session_id')} -> {latest_sid}): "
+                f"{first_score:.2f} -> {latest_score:.2f} ({total_delta:+.2f})."
+            )
+    elif len(valid_points) == 1:
+        only = valid_points[0]
+        only_tag = str(only.get("status") or "unknown") + (
+            f"/{only['anomaly_type']}" if only.get("anomaly_type") else ""
+        )
+        notes.append(
+            f"Зафиксирована 1 валидная проверка: {only.get('session_id')} "
+            f"({only_tag}, оценка {float(only['anomaly_score']):.2f})."
+        )
+
+    fault_counts: dict[str, int] = {}
+    for pt in valid_points:
+        code = pt.get("anomaly_type")
+        if isinstance(code, str) and code.strip():
+            fault_counts[code.strip().upper()] = fault_counts.get(code.strip().upper(), 0) + 1
+    repeated = [f"{code} ({cnt}x)" for code, cnt in sorted(fault_counts.items()) if cnt >= 2]
+    if repeated:
+        notes.append(f"Повторяющиеся коды аномалий в истории ТС: {', '.join(repeated)}.")
+
+    if failed_sessions:
+        notes.append(
+            f"Сессии со сбоем записи (check_failed, метрики отсутствуют / null): {', '.join(failed_sessions)}."
+        )
+
+    if submitted_tickets:
+        ticket_parts: list[str] = []
+        for t in submitted_tickets[-3:]:
+            tid = t.get("external_ticket_id") or t.get("submission_id")
+            tsid = t.get("session_id")
+            tcode = t.get("anomaly_type")
+            turg = t.get("urgency")
+            extra = ", ".join(p for p in (tcode, turg) if p)
+            ticket_parts.append(f"{tid} (сессия {tsid}" + (f", {extra}" if extra else "") + ")")
+        notes.append(f"Ранее отправленные заявки ТОиР ({len(submitted_tickets)}): {'; '.join(ticket_parts)}.")
+
+    return trend_direction, notes
+
+
 class CatalogStoreHistoryReader(HistoryReaderPort):
     """Default HistoryReaderPort backed by FleetCatalogPort and StateStorePort."""
 
@@ -304,45 +400,143 @@ class CatalogStoreHistoryReader(HistoryReaderPort):
         self._state_store = state_store
 
     def get_vehicle_history(self, vehicle_id: str, limit: int = 5) -> dict[str, Any]:
-        """Return recent recorded inspection sessions and submitted tickets for a vehicle."""
+        """Return recent recorded inspection sessions, enriched tickets, and factual B1 comparisons."""
         bounded_limit = max(1, min(int(limit), 20))
         vehicle = self._catalog.get_vehicle(vehicle_id)
         all_sessions = self._catalog.list_sessions(vehicle_id)
         recent_sessions = all_sessions[-bounded_limit:]
-        submitted = self._state_store.list_submitted_tickets_for_vehicle(vehicle_id)
-        recent_tickets = submitted[-bounded_limit:]
 
-        score_series = [
-            {
-                "session_id": sess.session_id,
-                "recorded_at": sess.recorded_at,
-                "status": sess.status,
-                "signal_quality": sess.signal_quality,
-                "anomaly_score": sess.anomaly_score,
-                "confidence": sess.confidence,
-                "anomaly_type": sess.anomaly_type,
+        # Merge any persisted runtime ML diagnoses from vehicle_contexts for this vehicle_id
+        # without ever coercing check_failed None metrics to 0.
+        diag_by_session: dict[str, dict[str, Any]] = {}
+        diag_lister = getattr(self._state_store, "list_diagnosed_sessions_for_vehicle", None)
+        if callable(diag_lister):
+            for rec in diag_lister(vehicle_id, limit=bounded_limit):
+                sid = str(rec.get("session_id") or "")
+                if sid:
+                    diag_by_session[sid] = rec
+
+        score_series: list[dict[str, Any]] = []
+        sessions_out: list[dict[str, Any]] = []
+        seen_sids: set[str] = set()
+        for sess in recent_sessions:
+            seen_sids.add(sess.session_id)
+            diag_rec = diag_by_session.get(sess.session_id)
+            status = sess.status if sess.status is not None else (diag_rec.get("status") if diag_rec else None)
+            sig_q = (
+                sess.signal_quality
+                if sess.signal_quality is not None
+                else (diag_rec.get("signal_quality") if diag_rec else None)
+            )
+            a_score = (
+                sess.anomaly_score
+                if sess.anomaly_score is not None
+                else (diag_rec.get("anomaly_score") if diag_rec else None)
+            )
+            conf = (
+                sess.confidence
+                if sess.confidence is not None
+                else (diag_rec.get("confidence") if diag_rec else None)
+            )
+            a_type = (
+                sess.anomaly_type
+                if sess.anomaly_type is not None
+                else (diag_rec.get("anomaly_type") if diag_rec else None)
+            )
+            if status == "check_failed":
+                a_score = None
+                conf = None
+                a_type = None
+            sess_dict = sess.model_dump(mode="json")
+            sess_dict.update(
+                {
+                    "status": status,
+                    "signal_quality": sig_q,
+                    "anomaly_score": a_score,
+                    "confidence": conf,
+                    "anomaly_type": a_type,
+                }
+            )
+            sessions_out.append(sess_dict)
+            score_series.append(
+                {
+                    "session_id": sess.session_id,
+                    "recorded_at": sess.recorded_at,
+                    "status": status,
+                    "signal_quality": sig_q,
+                    "anomaly_score": a_score,
+                    "confidence": conf,
+                    "anomaly_type": a_type,
+                    "anomaly_title": diag_rec.get("anomaly_title") if diag_rec else None,
+                }
+            )
+
+        for sid, diag_rec in diag_by_session.items():
+            if sid in seen_sids:
+                continue
+            st_val = diag_rec.get("status")
+            entry = {
+                "session_id": sid,
+                "recorded_at": diag_rec.get("recorded_at"),
+                "status": st_val,
+                "signal_quality": diag_rec.get("signal_quality"),
+                "anomaly_score": None if st_val == "check_failed" else diag_rec.get("anomaly_score"),
+                "confidence": None if st_val == "check_failed" else diag_rec.get("confidence"),
+                "anomaly_type": None if st_val == "check_failed" else diag_rec.get("anomaly_type"),
+                "anomaly_title": None if st_val == "check_failed" else diag_rec.get("anomaly_title"),
             }
-            for sess in recent_sessions
-        ]
-        return {
-            "vehicle_id": vehicle_id,
-            "found": vehicle is not None,
-            "vehicle": vehicle.model_dump(mode="json") if vehicle is not None else None,
-            "sessions": [sess.model_dump(mode="json") for sess in recent_sessions],
-            "anomaly_score_series": score_series,
-            "submitted_tickets": [
+            score_series.append(entry)
+            sessions_out.append(
+                {
+                    "session_id": sid,
+                    "vehicle_id": vehicle_id,
+                    "recorded_at": diag_rec.get("recorded_at") or "",
+                    "status": entry["status"],
+                    "signal_quality": entry["signal_quality"],
+                    "anomaly_score": entry["anomaly_score"],
+                    "confidence": entry["confidence"],
+                    "anomaly_type": entry["anomaly_type"],
+                }
+            )
+        if len(score_series) > bounded_limit:
+            score_series = score_series[-bounded_limit:]
+            sessions_out = sessions_out[-bounded_limit:]
+
+        enriched_lister = getattr(self._state_store, "list_submitted_tickets_for_vehicle_enriched", None)
+        submitted_raw = self._state_store.list_submitted_tickets_for_vehicle(vehicle_id)
+        if callable(enriched_lister):
+            recent_tickets_out = list(enriched_lister(vehicle_id, limit=bounded_limit))
+        else:
+            recent_tickets_out = [
                 {
                     "submission_id": item.submission_id,
                     "external_ticket_id": item.external_ticket_id,
                     "session_id": item.session_id,
                     "draft_id": item.draft_id,
                     "status": item.status.value,
+                    "anomaly_type": None,
+                    "urgency": None,
+                    "conclusion": None,
                     "created_at": item.created_at,
                 }
-                for item in recent_tickets
-            ],
-            "total_sessions": len(all_sessions),
-            "total_submitted_tickets": len(submitted),
+                for item in submitted_raw[-bounded_limit:]
+            ]
+
+        trend_direction, comparison_notes = _summarize_vehicle_history_dynamics(
+            score_series,
+            recent_tickets_out,
+        )
+        return {
+            "vehicle_id": vehicle_id,
+            "found": vehicle is not None,
+            "vehicle": vehicle.model_dump(mode="json") if vehicle is not None else None,
+            "sessions": sessions_out,
+            "anomaly_score_series": score_series,
+            "submitted_tickets": recent_tickets_out,
+            "trend_direction": trend_direction,
+            "comparison_notes": comparison_notes,
+            "total_sessions": max(len(all_sessions), len(sessions_out)),
+            "total_submitted_tickets": len(submitted_raw),
         }
 
     def get_fleet_summary(self) -> dict[str, Any]:
@@ -472,6 +666,9 @@ def _project_message(message: ChatMessage) -> dict[str, Any]:
         "cited_pages": [[doc_id, page] for doc_id, page in message.cited_pages],
         "correlation_id": message.correlation_id,
         "created_at": message.created_at,
+        "vehicle_id": message.vehicle_id,
+        "session_id": message.session_id,
+        "conversation_id": message.conversation_id,
     }
 
 
@@ -730,15 +927,35 @@ class _AppContainer:
             except (InvalidStateTransitionError, ContextVersionConflictError, StaleDraftError):
                 pass
 
-    def list_chat_submissions(self, chat_id: str, vehicle_id: str | None) -> list[SubmissionRecord]:
+    def list_chat_submissions(
+        self,
+        chat_id: str,
+        vehicle_id: str | None,
+        *,
+        session_id: str | None = None,
+        owner_id: str | None = None,
+    ) -> list[SubmissionRecord]:
+        scoped_lister = getattr(self.state_store, "list_submissions_for_vehicle_session", None)
+        if vehicle_id and session_id and callable(scoped_lister):
+            return list(
+                scoped_lister(
+                    vehicle_id=vehicle_id,
+                    session_id=session_id,
+                    chat_id=chat_id,
+                    owner_id=owner_id,
+                )
+            )
         chat_lister = getattr(self.state_store, "list_submissions_for_chat", None)
         if callable(chat_lister):
-            return list(chat_lister(chat_id))
+            all_subs = list(chat_lister(chat_id))
+            if vehicle_id and session_id:
+                return [s for s in all_subs if s.vehicle_id == vehicle_id and s.session_id == session_id]
+            return all_subs
         if vehicle_id:
             return [
                 rec
                 for rec in self.state_store.list_submitted_tickets_for_vehicle(vehicle_id)
-                if rec.chat_id == chat_id
+                if rec.chat_id == chat_id and (session_id is None or rec.session_id == session_id)
             ]
         return []
 
@@ -1333,6 +1550,102 @@ def create_app(
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     require_chat_owner = make_chat_owner_dependency(container.state_store)
+    require_token = make_token_auth_dependency(container.state_store)
+
+    def _build_vehicle_memory_projection(vehicle_id: str | None) -> dict[str, Any] | None:
+        if not vehicle_id:
+            return None
+        try:
+            hist = container.history_reader.get_vehicle_history(vehicle_id, limit=5)
+        except Exception:
+            return None
+        if not isinstance(hist, Mapping):
+            return None
+        series = hist.get("anomaly_score_series") or hist.get("sessions") or []
+        tickets = hist.get("submitted_tickets") or []
+        trend = hist.get("trend_direction")
+        notes = hist.get("comparison_notes")
+        if not isinstance(trend, str) or not isinstance(notes, list):
+            trend, notes = _summarize_vehicle_history_dynamics(
+                series if isinstance(series, Sequence) else (),
+                tickets if isinstance(tickets, Sequence) else (),
+            )
+        return {
+            "vehicle_id": vehicle_id,
+            "recent_inspections": list(series)[-5:] if isinstance(series, Sequence) else [],
+            "submitted_tickets": list(tickets)[-5:] if isinstance(tickets, Sequence) else [],
+            "trend_direction": trend,
+            "comparison_notes": list(notes),
+            "total_inspections": int(hist.get("total_sessions") or len(series)),
+            "total_submitted_tickets": int(hist.get("total_submitted_tickets") or len(tickets)),
+        }
+
+    def _build_chat_snapshot(chat_id: str, *, restored: bool = False) -> dict[str, Any]:
+        session = container.state_store.get_chat_session(chat_id)
+        if session is None:
+            raise APIError(
+                status_code=404,
+                code="NOT_FOUND",
+                message_ru="Чат-сессия не найдена.",
+                retryable=False,
+            )
+        messages = container.state_store.list_messages(chat_id)
+        diagnosis = container.load_pinned_ml(chat_id)
+        active_draft: TicketDraft | None = None
+        draft_stale = False
+        if session.active_draft_id is not None:
+            boundary_fn = getattr(container.state_store, "verify_draft_for_boundary", None)
+            try:
+                if callable(boundary_fn):
+                    try:
+                        current_idx_ver: str | None = container.current_index_version()
+                    except Exception:
+                        current_idx_ver = None
+                    active_draft = boundary_fn(
+                        chat_id,
+                        session.active_draft_id,
+                        expected_context_version=session.context_version,
+                        expected_ml=diagnosis,
+                        expected_index_version=current_idx_ver,
+                    )
+                else:
+                    active_draft = container.state_store.load_draft(chat_id, session.active_draft_id)
+            except (StaleDraftError, ContextVersionConflictError, DraftNotFoundError):
+                active_draft = None
+                draft_stale = True
+        submissions = container.list_chat_submissions(
+            chat_id,
+            session.vehicle_id,
+            session_id=session.session_id,
+            owner_id=session.owner_id,
+        )
+        list_ctx_fn = getattr(container.state_store, "list_vehicle_contexts", None)
+        contexts = (
+            list_ctx_fn(chat_id=chat_id, owner_id=session.owner_id)
+            if callable(list_ctx_fn)
+            else []
+        )
+        return {
+            "chat_id": session.chat_id,
+            "conversation_id": session.conversation_id,
+            "owner_id": session.owner_id,
+            "state": session.state.value,
+            "context_version": session.context_version,
+            "vehicle_id": session.vehicle_id,
+            "session_id": session.session_id,
+            "engine_model": session.engine_model,
+            "active_draft_id": None if draft_stale else session.active_draft_id,
+            "diagnosis": diagnosis.model_dump(mode="json") if diagnosis is not None else None,
+            "messages": [_project_message(msg) for msg in messages],
+            "active_draft": _project_draft(active_draft),
+            "draft_stale": draft_stale,
+            "submissions": [_project_submission(sub) for sub in submissions],
+            "vehicle_contexts": [ctx.model_dump(mode="json") for ctx in contexts],
+            "vehicle_memory": _build_vehicle_memory_projection(session.vehicle_id),
+            "restored": restored,
+            "created_at": session.created_at,
+            "updated_at": session.updated_at,
+        }
 
     # ------------------------------------------------------------------
     # Public UI, Anti-Scraping, Health & Catalog Routes
@@ -1423,8 +1736,173 @@ def create_app(
         }
 
     # ------------------------------------------------------------------
+    # Operator Browser Session Auth (HttpOnly Cookie, Zero Token Exposure)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/v1/auth/session")
+    async def bootstrap_or_restore_operator_session(
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        verify_same_origin_cookie_request(request)
+        raw_cookie = extract_operator_cookie(request)
+
+        def _resolve_or_create() -> tuple[dict[str, Any], str | None, bool]:
+            auth_fn = getattr(container.state_store, "authenticate_operator_cookie", None)
+            if raw_cookie is not None and callable(auth_fn):
+                existing = auth_fn(raw_cookie)
+                if existing is not None:
+                    active_cid = existing.active_chat_id
+                    owns_fn = getattr(container.state_store, "user_owns_chat", None)
+                    if (
+                        not active_cid
+                        or not callable(owns_fn)
+                        or not owns_fn(existing.user_id, active_cid)
+                        or container.state_store.get_chat_session(active_cid) is None
+                    ):
+                        create_owned = getattr(container.state_store, "create_owned_chat_session", None)
+                        if callable(create_owned):
+                            new_chat, _ = create_owned(existing.user_id)
+                        else:
+                            new_chat, _ = container.state_store.create_chat_session()
+                        set_active = getattr(container.state_store, "set_operator_active_chat", None)
+                        if callable(set_active):
+                            set_active(existing.operator_session_id, new_chat.chat_id)
+                        active_cid = new_chat.chat_id
+                    snap = _build_chat_snapshot(active_cid, restored=True)
+                    return (
+                        {
+                            "user_id": existing.user_id,
+                            "authenticated": True,
+                            "auth_mode": "httponly_cookie",
+                            **snap,
+                        },
+                        None,
+                        True,
+                    )
+
+            create_op = getattr(container.state_store, "create_operator_session", None)
+            if not callable(create_op):
+                raise APIError(
+                    status_code=501,
+                    code="AUTH_SESSION_UNSUPPORTED",
+                    message_ru="Хранилище не поддерживает cookie-сессии оператора.",
+                    retryable=False,
+                )
+            op_sess, chat_sess, new_cookie = create_op()
+            snap = _build_chat_snapshot(chat_sess.chat_id, restored=False)
+            return (
+                {
+                    "user_id": op_sess.user_id,
+                    "authenticated": True,
+                    "auth_mode": "httponly_cookie",
+                    **snap,
+                },
+                new_cookie,
+                False,
+            )
+
+        payload_out, issued_cookie, restored_flag = await anyio.to_thread.run_sync(_resolve_or_create)
+        if issued_cookie is not None:
+            set_operator_auth_cookie(response, request, issued_cookie)
+            response.status_code = 201
+        else:
+            response.status_code = 200
+        request.state.authenticated_user_id = payload_out.get("user_id")
+        request.state.authenticated_chat_id = payload_out.get("chat_id")
+        payload_out["restored"] = restored_flag
+        return payload_out
+
+    @app.get("/api/v1/auth/session")
+    async def get_operator_session(request: Request) -> dict[str, Any]:
+        raw_cookie = extract_operator_cookie(request)
+        if raw_cookie is None:
+            raise APIError(
+                status_code=401,
+                code="UNAUTHORIZED",
+                message_ru="Активная сессия оператора отсутствует.",
+                retryable=False,
+            )
+
+        def _load_op() -> dict[str, Any]:
+            auth_fn = getattr(container.state_store, "authenticate_operator_cookie", None)
+            existing = auth_fn(raw_cookie) if callable(auth_fn) else None
+            if existing is None or not existing.active_chat_id:
+                raise APIError(
+                    status_code=401,
+                    code="UNAUTHORIZED",
+                    message_ru="Сессия оператора недействительна или истекла.",
+                    retryable=False,
+                )
+            snap = _build_chat_snapshot(existing.active_chat_id, restored=True)
+            return {
+                "user_id": existing.user_id,
+                "authenticated": True,
+                "auth_mode": "httponly_cookie",
+                **snap,
+            }
+
+        payload_out = await anyio.to_thread.run_sync(_load_op)
+        request.state.authenticated_user_id = payload_out.get("user_id")
+        request.state.authenticated_chat_id = payload_out.get("chat_id")
+        return payload_out
+
+    @app.post("/api/v1/auth/logout")
+    async def logout_operator_session(
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        verify_same_origin_cookie_request(request)
+        raw_cookie = extract_operator_cookie(request)
+        if raw_cookie is not None:
+            revoke_fn = getattr(container.state_store, "revoke_operator_cookie", None)
+            if callable(revoke_fn):
+                await anyio.to_thread.run_sync(revoke_fn, raw_cookie)
+        clear_operator_auth_cookie(response, request)
+        return {"authenticated": False, "logged_out": True}
+
+    # ------------------------------------------------------------------
     # Chat Session Lifecycle & Selection
     # ------------------------------------------------------------------
+
+    @app.get("/api/v1/chats")
+    async def list_authorized_chats(
+        request: Request,
+        caller_chat_id: str = Depends(require_token),
+    ) -> dict[str, Any]:
+        user_id = getattr(request.state, "authenticated_user_id", None)
+
+        def _load_list() -> dict[str, Any]:
+            if isinstance(user_id, str) and user_id:
+                list_chats_fn = getattr(container.state_store, "list_user_chats", None)
+                chats = list_chats_fn(user_id) if callable(list_chats_fn) else []
+                list_ctx_fn = getattr(container.state_store, "list_vehicle_contexts", None)
+                contexts = list_ctx_fn(owner_id=user_id) if callable(list_ctx_fn) else []
+            else:
+                sess = container.state_store.get_chat_session(caller_chat_id)
+                chats = [sess] if sess is not None else []
+                list_ctx_fn = getattr(container.state_store, "list_vehicle_contexts", None)
+                contexts = list_ctx_fn(chat_id=caller_chat_id) if callable(list_ctx_fn) else []
+            return {
+                "active_chat_id": caller_chat_id,
+                "chats": [
+                    {
+                        "chat_id": c.chat_id,
+                        "conversation_id": c.conversation_id,
+                        "state": c.state.value,
+                        "context_version": c.context_version,
+                        "vehicle_id": c.vehicle_id,
+                        "session_id": c.session_id,
+                        "engine_model": c.engine_model,
+                        "created_at": c.created_at,
+                        "updated_at": c.updated_at,
+                    }
+                    for c in chats
+                ],
+                "vehicle_contexts": [ctx.model_dump(mode="json") for ctx in contexts],
+            }
+
+        return await anyio.to_thread.run_sync(_load_list)
 
     @app.post("/api/v1/chats", status_code=201)
     async def create_chat() -> dict[str, Any]:
@@ -1442,51 +1920,16 @@ def create_app(
         chat_id: str,
         _owner: str = Depends(require_chat_owner),
     ) -> dict[str, Any]:
-        def _load_chat_snapshot() -> dict[str, Any]:
-            session = container.state_store.get_chat_session(chat_id)
-            if session is None:
-                raise APIError(
-                    status_code=404,
-                    code="NOT_FOUND",
-                    message_ru="Чат-сессия не найдена.",
-                    retryable=False,
-                )
-            messages = container.state_store.list_messages(chat_id)
-            active_draft: TicketDraft | None = None
-            draft_stale = False
-            if session.active_draft_id is not None:
-                try:
-                    active_draft = container.state_store.load_draft(chat_id, session.active_draft_id)
-                except StaleDraftError:
-                    draft_stale = True
-            diagnosis = container.load_pinned_ml(chat_id)
-            submissions = container.list_chat_submissions(chat_id, session.vehicle_id)
-            return {
-                "chat_id": session.chat_id,
-                "state": session.state.value,
-                "context_version": session.context_version,
-                "vehicle_id": session.vehicle_id,
-                "session_id": session.session_id,
-                "engine_model": session.engine_model,
-                "active_draft_id": session.active_draft_id,
-                "diagnosis": diagnosis.model_dump(mode="json") if diagnosis is not None else None,
-                "messages": [_project_message(msg) for msg in messages],
-                "active_draft": _project_draft(active_draft),
-                "draft_stale": draft_stale,
-                "submissions": [_project_submission(sub) for sub in submissions],
-                "created_at": session.created_at,
-                "updated_at": session.updated_at,
-            }
-
-        return await anyio.to_thread.run_sync(_load_chat_snapshot)
+        return await anyio.to_thread.run_sync(lambda: _build_chat_snapshot(chat_id, restored=False))
 
     @app.post("/api/v1/chats/{chat_id}/select")
     async def select_vehicle_session(
         chat_id: str,
         payload: SelectContextRequest,
+        request: Request,
         _owner: str = Depends(require_chat_owner),
     ) -> dict[str, Any]:
-        def _do_select() -> ChatSession:
+        def _do_select() -> dict[str, Any]:
             vehicle = container.catalog.get_vehicle(payload.vehicle_id)
             if vehicle is None:
                 raise APIError(
@@ -1530,17 +1973,29 @@ def create_app(
                         retryable=False,
                     )
                 container.signal_cancel(chat_id)
+                select_ctx_fn = getattr(container.state_store, "select_vehicle_context", None)
                 try:
-                    updated = container.state_store.transition_state(
-                        chat_id,
-                        SessionState.SELECTED,
-                        expected_context_version=session.context_version,
-                        increment_context=True,
-                        vehicle_id=vehicle.vehicle_id,
-                        session_id=payload.session_id,
-                        engine_model=vehicle.engine_model,
-                        active_draft_id=None,
-                    )
+                    if callable(select_ctx_fn):
+                        updated, restored = select_ctx_fn(
+                            chat_id,
+                            vehicle_id=vehicle.vehicle_id,
+                            session_id=payload.session_id,
+                            engine_model=vehicle.engine_model,
+                            expected_context_version=session.context_version,
+                            reset=payload.reset,
+                        )
+                    else:
+                        updated = container.state_store.transition_state(
+                            chat_id,
+                            SessionState.SELECTED,
+                            expected_context_version=session.context_version,
+                            increment_context=True,
+                            vehicle_id=vehicle.vehicle_id,
+                            session_id=payload.session_id,
+                            engine_model=vehicle.engine_model,
+                            active_draft_id=None,
+                        )
+                        restored = False
                 except InvalidStateTransitionError as exc:
                     raise APIError(
                         status_code=409,
@@ -1556,19 +2011,16 @@ def create_app(
                         retryable=True,
                     ) from exc
                 container.prune_chat_evidence(chat_id, keep_context_version=updated.context_version)
-                return updated
+                op_sid = getattr(request.state, "operator_session_id", None)
+                set_active_fn = getattr(container.state_store, "set_operator_active_chat", None)
+                if isinstance(op_sid, str) and op_sid and callable(set_active_fn):
+                    try:
+                        set_active_fn(op_sid, chat_id)
+                    except SessionNotFoundError:
+                        pass
+                return _build_chat_snapshot(chat_id, restored=restored)
 
-        updated_session = await anyio.to_thread.run_sync(_do_select)
-        return {
-            "chat_id": updated_session.chat_id,
-            "state": updated_session.state.value,
-            "context_version": updated_session.context_version,
-            "vehicle_id": updated_session.vehicle_id,
-            "session_id": updated_session.session_id,
-            "engine_model": updated_session.engine_model,
-            "active_draft_id": updated_session.active_draft_id,
-            "updated_at": updated_session.updated_at,
-        }
+        return await anyio.to_thread.run_sync(_do_select)
 
     # ------------------------------------------------------------------
     # Diagnosis, Chat Messages & Cooperative Cancellation
@@ -1750,6 +2202,7 @@ def create_app(
         return {
             "status": outcome.status,
             "chat_id": chat_id,
+            "conversation_id": fresh.conversation_id if fresh is not None else session.conversation_id,
             "state": final_state.value,
             "context_version": fresh.context_version if fresh is not None else outcome.context_version,
             "content": outcome.content,
@@ -1832,6 +2285,9 @@ def create_app(
                         cited_pages=[],
                         correlation_id=correlation_id,
                         created_at=_utc_now_iso(),
+                        vehicle_id=cur_sess.vehicle_id,
+                        session_id=cur_sess.session_id,
+                        conversation_id=cur_sess.conversation_id,
                     )
                     container.state_store.append_message(chat_id, user_msg)
                 existing_ml = container.load_pinned_ml(chat_id)
@@ -2096,6 +2552,7 @@ def create_app(
         return {
             "status": eff_status,
             "chat_id": chat_id,
+            "conversation_id": fresh.conversation_id if fresh is not None else session.conversation_id,
             "state": final_state.value,
             "context_version": fresh.context_version if fresh is not None else outcome.context_version,
             "content": eff_content,
