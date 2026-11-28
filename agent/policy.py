@@ -35,6 +35,7 @@ from contracts.ports import EngineCapabilityPort
 POLICY_VERSION = "dm-policy-v1"
 SCORE_ESCALATION_THRESHOLD = 0.85
 SOFT_LOW_ANOMALY_SCORE_THRESHOLD = 0.50
+REPEAT_FIRST_CONFIDENCE_THRESHOLD = 0.50
 
 _FAULT_BY_CODE: dict[str, FaultType] = {ft.code: ft for ft in OFFICIAL_FAULT_TYPES}
 
@@ -46,7 +47,7 @@ _FAULT_UNIT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "F05": ("генератор", "подшипник", "шкив", "ремен", "зарядк", "напряжен"),
     "F06": ("сцеплен", "маховик", "выжимн", "корзин", "диск"),
     "F07": ("коробк", "передач", "кпп", "синхронизатор", "шестерн"),
-    "F08": ("дизел", "топливоподач", "топливн", "тнвд", "форсунк", "распылител", "плунжер"),
+    "F08": ("дизел", "топливоподач", "топливн", "тнвд", "форсунк", "распылител", "плунжер", "впрыск", "опережен"),
     "F09": ("турбокомпрес", "турбин", "наддув", "интеркулер", "охладител", "крыльчатк"),
     "F10": ("компрессор", "пневмотормоз", "тормоз", "гур", "гидроусилител", "рулев"),
     "F11": ("рециркуляц", "egr", "егр", "срог", "отработавш", "клапан", "охладител"),
@@ -90,22 +91,36 @@ NOT_COVERED_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
 
 _URGENCY_ORDER: tuple[UrgencyLevel, ...] = ("low", "medium", "high")
 
-# Explicit engine operation or dispatch prohibition (excludes part-reuse bans and negated clauses).
+# Explicit engine operation or dispatch prohibition.
+# Excludes part-reuse bans, negated clauses, maintenance/handling bans during operation
+# (e.g. "в период эксплуатации запрещается мойка/обливать/снятие пломб"), and external power-source jump-start warnings.
 OPERATION_BAN_EXPLICIT_RE = re.compile(
-    r"(?:(?<!\bпри\s)(?<!\bпосле\s)эксплуатац\w*\s+(?:данн\w+\s+)?"
+    r"(?:(?<!\bпри\s)(?<!\bпосле\s)(?<!\bпериод\s)(?<!\bпериода\s)(?<!\bпроцессе\s)(?<!\bходе\s)(?<!\bтечение\s)"
+    r"\bэксплуатация\s+(?:данн\w+\s+)?"
     r"(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*)?\s*"
     r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*|"
     r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*\s+"
-    r"(?:дальнейш\w*\s+)?эксплуатац\w*(?:\s+(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*))?|"
-    r"(?:дальнейш\w*\s+)?(?:работа|пуск|запуск)\s+двигател\w*\s*"
+    r"(?:дальнейш\w*\s+)?(?:эксплуатаци(?:я|ю)|эксплуатировать)\b"
+    r"(?:\s+(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*))?|"
+    r"(?:дальнейш\w*\s+)?(?:работа|пуск|запуск)\s+двигател\w*"
+    r"(?!\s+от\s+посторонн\w*\s+источник\w*)\s*"
     r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*|"
     r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*\s+"
-    r"(?:дальнейш\w*\s+)?(?:работ\w*|пуск|запуск)\s+двигател\w*|"
+    r"(?:дальнейш\w*\s+)?(?:работ\w*|пуск|запуск)\s+двигател\w*"
+    r"(?!\s+от\s+посторонн\w*\s+источник\w*)|"
     r"(?<!\bне\s)(?<!\bбез\s)немедленн\w*\s+останов\w*\s+двигател\w*\b(?!\s+не\s+(?:требуется|обязательн\w*))|"
     r"выпуск\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс\s+"
     r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*|"
     r"(?<!\bне\s)(?:строго\s+|категорически\s+)?(?<!\bне\s)запрещ\w*\s+"
     r"выпуск\w*\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс)",
+    re.IGNORECASE,
+)
+
+_MAINTENANCE_BAN_CONTEXT_RE = re.compile(
+    r"(?:\b(?:в\s+(?:зимн\w*\s+|гарантийн\w*\s+)?период|в\s+течение\s+(?:всего\s+)?периода|"
+    r"в\s+процессе|в\s+ходе|во\s+время)\s+эксплуатации\b|"
+    r"\b(?:облива\w*|мойк[ауие]|мыть\w*|сняти\w*\s+пломб\w*|срыв\w*\s+пломб\w*|"
+    r"от\s+посторонн\w*\s+источник\w*|заводск\w*\s+регулировк\w*)\b)",
     re.IGNORECASE,
 )
 
@@ -433,14 +448,20 @@ def resolve_capability_status(
 
 
 def get_confidence_policy_metadata(settings: Settings | None = None) -> dict[str, Any]:
-    """Expose active warning threshold and optional minimum ticket confidence settings."""
+    """Expose active warning threshold, repeat-first policy, and optional minimum ticket confidence."""
     cfg = settings or Settings(_env_file=None)
+    min_conf = float(cfg.dm_min_ticket_confidence)
     return {
         "policy_version": POLICY_VERSION,
         "warning_threshold": float(cfg.dm_warning_confidence_threshold),
-        "min_ticket_confidence": float(cfg.dm_min_ticket_confidence),
-        "min_ticket_confidence_enabled": float(cfg.dm_min_ticket_confidence) > 0.0,
+        "repeat_first_threshold": REPEAT_FIRST_CONFIDENCE_THRESHOLD,
+        "repeat_first_policy": "repeat_recording_first_below_0_50",
+        "min_ticket_confidence": min_conf,
+        "min_ticket_confidence_enabled": min_conf > 0.0,
         "warning_acknowledgment_required": True,
+        "warning_signal_policy": "warn_and_require_explicit_ack",
+        "bad_signal_hard_block": True,
+        "confidence_affects_urgency": False,
         "score_escalation_threshold": SCORE_ESCALATION_THRESHOLD,
     }
 
@@ -604,6 +625,229 @@ def has_unnegated_drive_permission(text: str) -> bool:
     return False
 
 
+_FALSE_HEALTHY_CLEARANCE_RE = re.compile(
+    r"(?:"
+    r"(?<!\bне\s)\b(?:двигател\w*|мотор\w*|агрегат\w*|автомобил\w*|машин\w*)\s+"
+    r"(?:полностью\s+|абсолютно\s+|в\s+целом\s+|фактически\s+)?исправ(?:ен|на|но|ны)\b|"
+    r"(?<!\bне\s)\b(?:дефект\w*|неисправност\w*|аномали\w*|поломк\w*)\s+"
+    r"(?:полностью\s+)?(?:отсутству\w*|нет|исключен[аоы]?)\b|"
+    r"(?<!\bне\s)\b(?:ремонт\w*|дефектовк\w*)\s+не\s+требу(?:ет|ют)ся\b|"
+    r"(?<!\bне\s)\b(?:перевести|вернуть|переключа\w*|счита\w*)\s+(?:в\s+)?(?:статус\s+)?normal\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEGATED_HEALTHY_CLEARANCE_CONTEXT_RE = re.compile(
+    r"(?:не\s+означа\w*(?:\s*,\s*что\b)?|не\s+значит(?:\s*,\s*что\b)?|"
+    r"не\s+подтвержда\w*(?:\s*,\s*что\b|\s+исправн\w*)?|"
+    r"не\s+доказыва\w*(?:\s*,\s*что\b)?|не\s+гарантиру\w*(?:\s*,\s*что\b)?|"
+    r"не\s+свидетельству\w*(?:\s+о\s+том\s*,\s*что\b)?|"
+    r"не\s+является\s+признак\w*|не\s+да[её]т\s+основани\w*|"
+    r"нельзя\s+(?:счита\w*|утвержда\w*|говори\w*|заключа\w*|призна\w*)|"
+    r"невозможно\s+(?:счита\w*|утвержда\w*)|"
+    r"\bли\b\s*$|знач\w*\s+ли\b|провер\w*\s*,?\s*исправ\w*)",
+    re.IGNORECASE,
+)
+
+
+def has_false_healthy_clearance(text: str) -> bool:
+    """Return True if any clause falsely declares an anomaly engine healthy / defect-free / NORMAL."""
+    if not text:
+        return False
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        cleaned_sent = sentence.strip()
+        if not cleaned_sent or cleaned_sent.endswith("?"):
+            continue
+        for clause in _DRIVE_CLAUSE_SPLIT_RE.split(cleaned_sent):
+            cleaned_clause = clause.strip()
+            if not cleaned_clause:
+                continue
+            for match in _FALSE_HEALTHY_CLEARANCE_RE.finditer(cleaned_clause):
+                prefix = cleaned_clause[: match.start()]
+                if _NEGATED_HEALTHY_CLEARANCE_CONTEXT_RE.search(prefix):
+                    continue
+                if re.search(r"\b(?:значит\s+ли|ли)\b", prefix, re.IGNORECASE):
+                    continue
+                return True
+    return False
+
+
+InspectionOutcomeKind = Literal["uninspected", "marks_matched", "defect_confirmed"]
+
+_TIMING_MARKS_MISMATCH_RE = re.compile(
+    r"(?:метк[аи]\b[^.!?;]{0,55}\b(?:не\s+совпал[аи]|не\s+совпада\w*|сбит[аы]|сбил\w*|смещен[аы]|разошл\w*)|"
+    r"\b(?:несовпадени\w*|смещени\w*|сбой|нарушени\w*)\s+(?:установочн\w*\s+)?меток\b|"
+    r"угол\s+опережения\s+впрыск\w*\s+(?:не\s+совпа\w*|сбит|нарушен|отклон\w*)|"
+    r"цепь\s+(?:грм\s+)?перескочил\w*)",
+    re.IGNORECASE,
+)
+
+_TIMING_MARKS_MATCH_RE = re.compile(
+    r"(?:метк[аи]\b[^.!?;]{0,55}(?<!\bне\s)\b(?:совпал[аи]|совпада\w*|на\s+месте|в\s+норме)|"
+    r"\bпо\s+меткам\s+(?:вс[её]\s+)?(?:совпал[оаи]|в\s+норме|норм\w*)|"
+    r"\bсовпадени\w*\s+(?:установочн\w*\s+)?меток\b)",
+    re.IGNORECASE,
+)
+
+_MECHANIC_CONFIRMED_DEFECT_REPORT_RE = re.compile(
+    r"(?:(?:при|после|в\s+ходе|по\s+результатам)\s+"
+    r"(?:осмотр\w*|проверк\w*|дефектовк\w*|вскрыти\w*|замер\w*|измерен\w*)\s+"
+    r"(?:подтвержд[её]н\w*|выявлен\w*|обнаружен\w*|подтвердил\w*)\s+"
+    r"(?:дефект\w*|неисправност\w*|подтекани\w*|утечк\w*|износ\w*|люфт\w*|трещин\w*|поломк\w*|смещени\w*|несовпадени\w*)|"
+    r"(?:подтверждаю|подтвердил|выявил|обнаружил)\s+"
+    r"(?:дефект\w*|неисправност\w*|несовпадени\w*\s+меток|сбой\s+угла|перескок\s+цепи|течь|износ|люфт)|"
+    r"осмотр\s+подтвердил\s+(?:дефект\w*|неисправност\w*))",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class InspectionOutcomeAssessment:
+    """Deterministic classification of mechanic inspection outcome vs ML suspicion vs HITL approval."""
+
+    outcome: InspectionOutcomeKind
+    is_timing_marks_report: bool
+    clears_engine_healthy: bool
+    allow_normal_transition: bool
+    allow_drive_permission: bool
+    defect_confirmed_by_mechanic: bool
+    allow_repair_operations: bool
+    allow_auto_submit: bool
+    requires_hitl_confirmation: bool
+    guidance: str
+    follow_up_focus: tuple[str, ...] = ()
+
+
+def assess_inspection_outcome(
+    mechanic_report: str | None,
+    *,
+    ml: MLDiagnosis | None,
+    engine_model: str | None = None,
+) -> InspectionOutcomeAssessment:
+    """Separate ML suspicion, mechanic inspection outcomes (matched vs confirmed defect), and HITL submit.
+
+    Invariants:
+      - Matched timing marks NEVER clear an anomaly engine as healthy, NEVER revert to NORMAL,
+        and NEVER grant drive permission; further grounded subsystem checks remain required.
+      - Mismatched timing marks / confirmed physical defects unlock grounded `repair_action`
+        operations in ticket drafts, but STILL forbid automatic TOiR submission (`allow_auto_submit=False`,
+        `requires_hitl_confirmation=True`).
+    """
+    text = (mechanic_report or "").strip()
+    fault_code = (ml.anomaly_type or "").strip().upper() if (ml is not None and ml.anomaly_type) else None
+    engine_label = f" двигателя {engine_model}" if engine_model else ""
+
+    if text and _TIMING_MARKS_MISMATCH_RE.search(text):
+        focus = (
+            (
+                "регулировка угла опережения впрыска топлива",
+                "муфта привода ТНВД",
+                "контрольный проворот и повторная проверка меток",
+            )
+            if fault_code == "F08"
+            else ("восстановление фаз ГРМ", "проверка/регулировка привода и натяжителя по руководству")
+        )
+        return InspectionOutcomeAssessment(
+            outcome="defect_confirmed",
+            is_timing_marks_report=True,
+            clears_engine_healthy=False,
+            allow_normal_transition=False,
+            allow_drive_permission=False,
+            defect_confirmed_by_mechanic=True,
+            allow_repair_operations=True,
+            allow_auto_submit=False,
+            requires_hitl_confirmation=True,
+            guidance=(
+                f"По данным осмотра механика{engine_label} зафиксировано несовпадение установочных меток: "
+                "в черновик заявки допускается включение подтверждённых руководством операций регулировки/ремонта. "
+                "Отправка в ТОиР не выполняется автоматически и требует явного подтверждения черновика механиком."
+            ),
+            follow_up_focus=focus,
+        )
+
+    if text and _TIMING_MARKS_MATCH_RE.search(text):
+        if fault_code == "F08":
+            focus = (
+                "проверка герметичности соединений и форсунок",
+                "проверка давления начала впрыска и распыла форсунок на стенде",
+                "проверка ТНВД и подачи топлива по руководству двигателя",
+            )
+            guidance = (
+                f"Совпадение установочных меток{engine_label} НЕ означает исправность двигателя, "
+                "не переводит сессию в статус NORMAL и не даёт разрешения на выпуск в рейс. "
+                "Аномалия F08 остаётся активной: продолжите проверки топливной аппаратуры по руководству "
+                "(форсунки, герметичность, подача топлива и ТНВД)."
+            )
+        elif fault_code == "F14":
+            focus = (
+                "проверка гидронатяжителя цепи ГРМ",
+                "проверка башмаков натяжителя и успокоителей цепи",
+                "оценка вытяжки цепи и состояния звёздочек по руководству",
+            )
+            guidance = (
+                f"Совпадение меток ГРМ{engine_label} НЕ означает исправность двигателя, "
+                "не переводит сессию в статус NORMAL и не даёт разрешения на выпуск в рейс. "
+                "Аномалия F14 остаётся активной: продолжите проверки гидронатяжителя, башмаков и цепи ГРМ."
+            )
+        else:
+            focus = ("дальнейшая очная дефектовка узла по применимому руководству двигателя",)
+            guidance = (
+                f"Совпадение меток{engine_label} НЕ означает исправность двигателя, "
+                "не переводит сессию в статус NORMAL и не даёт разрешения на выпуск в рейс. "
+                "Аномалия остаётся активной до завершения очной дефектовки узла по руководству."
+            )
+        return InspectionOutcomeAssessment(
+            outcome="marks_matched",
+            is_timing_marks_report=True,
+            clears_engine_healthy=False,
+            allow_normal_transition=False,
+            allow_drive_permission=False,
+            defect_confirmed_by_mechanic=False,
+            allow_repair_operations=False,
+            allow_auto_submit=False,
+            requires_hitl_confirmation=True,
+            guidance=guidance,
+            follow_up_focus=focus,
+        )
+
+    if text and _MECHANIC_CONFIRMED_DEFECT_REPORT_RE.search(text):
+        return InspectionOutcomeAssessment(
+            outcome="defect_confirmed",
+            is_timing_marks_report=False,
+            clears_engine_healthy=False,
+            allow_normal_transition=False,
+            allow_drive_permission=False,
+            defect_confirmed_by_mechanic=True,
+            allow_repair_operations=True,
+            allow_auto_submit=False,
+            requires_hitl_confirmation=True,
+            guidance=(
+                f"Механик зафиксировал физическое отклонение при осмотре{engine_label}: "
+                "в черновик заявки допускаются подтверждённые руководством операции ремонта/регулировки. "
+                "Автоматическая отправка в ТОиР запрещена — требуется явное подтверждение черновика механиком."
+            ),
+            follow_up_focus=("подтверждённые руководством операции ремонта/регулировки",),
+        )
+
+    return InspectionOutcomeAssessment(
+        outcome="uninspected",
+        is_timing_marks_report=False,
+        clears_engine_healthy=False,
+        allow_normal_transition=False,
+        allow_drive_permission=False,
+        defect_confirmed_by_mechanic=False,
+        allow_repair_operations=False,
+        allow_auto_submit=False,
+        requires_hitl_confirmation=True,
+        guidance=(
+            "Акустическая диагностика ML фиксирует только подозрение на отклонение и не подтверждает дефект. "
+            "На этапе проверки формируются подтверждённые руководством операции осмотра/дефектовки; "
+            "отправка заявки в ТОиР требует явного подтверждения механика."
+        ),
+        follow_up_focus=(),
+    )
+
+
 def validate_diagnosis_safety(text: str) -> list[str]:
     if not text or not text.strip():
         return ["Заключение не может быть пустым."]
@@ -679,6 +923,10 @@ class PolicyAssessment:
     recommended_action: str
     evidence_gap: ManualEvidenceGap | None = None
     policy_version: str = POLICY_VERSION
+    repeat_recording_recommended: bool = False
+    confidence_band: Literal[
+        "not_applicable", "below_repeat_threshold", "warning_band", "normal_band"
+    ] = "not_applicable"
 
 
 def _make_evidence_gap(
@@ -878,10 +1126,31 @@ def assess_diagnosis_policy(
         )
 
     warnings_list: list[str] = list(inj_warnings)
+    repeat_recording_recommended = bool(
+        ml.confidence is not None and ml.confidence < REPEAT_FIRST_CONFIDENCE_THRESHOLD
+    )
+    if ml.confidence is None:
+        confidence_band: Literal[
+            "not_applicable", "below_repeat_threshold", "warning_band", "normal_band"
+        ] = "not_applicable"
+    elif repeat_recording_recommended:
+        confidence_band = "below_repeat_threshold"
+    elif is_low_conf:
+        confidence_band = "warning_band"
+    else:
+        confidence_band = "normal_band"
+
     if is_warning_signal:
         warnings_list.append(
             "В акустической записи отмечены помехи (signal_quality=warning): вывод ML носит ориентировочный "
             "характер; перед отправкой заявки требуется осмотр и явное подтверждение механика."
+        )
+    if repeat_recording_recommended and ml.confidence is not None:
+        warnings_list.append(
+            f"Очень низкая уверенность ML (confidence={ml.confidence:.2f} < "
+            f"{REPEAT_FIRST_CONFIDENCE_THRESHOLD:.2f}): сначала рекомендуется повторить акустическую запись "
+            "в штатных условиях (приоритет повторной записи ниже порога 0.50); оформление заявки допустимо "
+            "только после очного осмотра и явного подтверждения предупреждения механиком."
         )
     if is_low_conf and ml.confidence is not None:
         warnings_list.append(
@@ -924,12 +1193,27 @@ def assess_diagnosis_policy(
         f"confidence={ml.confidence if ml.confidence is not None else 'н/д'}, "
         f"signal_quality={ml.signal_quality})."
     )
-    recommended = (
-        "Выполнить проверки по применимому руководству двигателя; при подтверждении оснований "
-        "проверить и подтвердить черновик заявки."
-        if allow_draft
-        else "Выполнить очную дефектовку по руководству двигателя и при необходимости повторить запись."
-    )
+    if not allow_draft:
+        recommended = (
+            "Сначала повторить акустическую запись двигателя (уверенность ML ниже порога) "
+            "и выполнить очную дефектовку по руководству; заявка ТОиР не формируется."
+        )
+    elif repeat_recording_recommended:
+        recommended = (
+            "Сначала рекомендуется повторить акустическую запись двигателя "
+            f"(confidence < {REPEAT_FIRST_CONFIDENCE_THRESHOLD:.2f}); при невозможности повторной записи "
+            "выполнить очную проверку по руководству и явно подтвердить предупреждение перед отправкой заявки."
+        )
+    elif is_warning_signal or is_low_conf:
+        recommended = (
+            "Выполнить очную проверку по применимому руководству двигателя (повторная запись не обязательна); "
+            "при подтверждении оснований и явном подтверждении предупреждения проверить и подтвердить черновик заявки."
+        )
+    else:
+        recommended = (
+            "Выполнить проверки по применимому руководству двигателя; при подтверждении оснований "
+            "проверить и подтвердить черновик заявки."
+        )
 
     return PolicyAssessment(
         target_state=SessionState.DIAGNOSED_ANOMALY,
@@ -946,7 +1230,31 @@ def assess_diagnosis_policy(
         injection_hits=tuple(inj_hits),
         reason=reason,
         recommended_action=recommended,
+        repeat_recording_recommended=repeat_recording_recommended,
+        confidence_band=confidence_band,
     )
+
+
+def _join_soft_wrapped_lines(text: str) -> str:
+    """Rejoin PDF soft line wraps where a line continues mid-sentence without terminal punctuation."""
+    merged: list[str] = []
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s:
+            merged.append("")
+            continue
+        if (
+            merged
+            and merged[-1]
+            and merged[-1][-1] not in ".!?:;)"
+            and not re.match(r"^(?:[-•*–—]\s+|\d+[.)]\s+|\d+\.\d+|\|)", s)
+            and "|" not in merged[-1]
+            and (s[0].islower() or (merged[-1].isupper() and s.isupper()))
+        ):
+            merged[-1] = f"{merged[-1]} {s}"
+        else:
+            merged.append(s)
+    return "\n".join(merged)
 
 
 def find_verified_operation_prohibition(
@@ -963,13 +1271,14 @@ def find_verified_operation_prohibition(
         if not (chunk.provenance_verified and chunk.citation_eligible and chunk.pdf_page >= 1):
             continue
         sanitized, _ = sanitize_untrusted_excerpt(chunk.text)
-        for sent in re.split(r"(?<=[.!?])\s+|\n+", sanitized):
+        unwrapped = _join_soft_wrapped_lines(sanitized)
+        for sent in re.split(r"(?<=[.!?])\s+|\n+", unwrapped):
             cleaned_sent = re.sub(r"[ \t]+", " ", sent).strip()
-            if not cleaned_sent:
+            if not cleaned_sent or _MAINTENANCE_BAN_CONTEXT_RE.search(cleaned_sent):
                 continue
             for clause in _DRIVE_CLAUSE_SPLIT_RE.split(cleaned_sent):
                 cleaned_clause = clause.strip()
-                if not cleaned_clause:
+                if not cleaned_clause or _MAINTENANCE_BAN_CONTEXT_RE.search(cleaned_clause):
                     continue
                 for match in OPERATION_BAN_EXPLICIT_RE.finditer(cleaned_clause):
                     prefix = cleaned_clause[: match.start()]
@@ -993,6 +1302,9 @@ def assess_priority_rationale(
       - Base urgency comes from `contracts.models.OFFICIAL_FAULT_TYPES` (`F02/03/14` high;
         `F01/08/09/12/13` medium; `F04/05/06/07/10/11` low).
       - `anomaly_score >= 0.85` applies at most a bounded +1 step escalation (`low->medium`, `medium->high`).
+      - `urgency == "high"` means defectoscopy priority before dispatch ("машина ставится на дефектовку
+        до выпуска в рейс"), NOT a dispatch prohibition unless a verified same-engine manual explicitly
+        prohibits engine operation.
       - `explicit_dispatch_prohibition=True` and `prohibition_reference` are set ONLY when a verified
         same-engine manual chunk explicitly prohibits engine operation.
     """
@@ -1018,21 +1330,22 @@ def assess_priority_rationale(
             f"Подтверждён прямой запрет эксплуатации в применимом руководстве "
             f"({prohibition_ref.manual}, стр. {prohibition_ref.pdf_page})."
         )
-    elif ml.anomaly_score is not None and ml.anomaly_score >= SCORE_ESCALATION_THRESHOLD:
-        idx = _URGENCY_ORDER.index(base_urgency)
-        if idx < len(_URGENCY_ORDER) - 1:
-            urgency = _URGENCY_ORDER[idx + 1]
-            notes.append(
-                f"Повышение на +1 ступень ({base_urgency} -> {urgency}) при "
-                f"anomaly_score={ml.anomaly_score:.2f} >= {SCORE_ESCALATION_THRESHOLD:.2f}."
-            )
-        else:
-            notes.append(
-                f"Сохранена максимальная срочность high при anomaly_score={ml.anomaly_score:.2f}."
-            )
     else:
+        if ml.anomaly_score is not None and ml.anomaly_score >= SCORE_ESCALATION_THRESHOLD:
+            idx = _URGENCY_ORDER.index(base_urgency)
+            if idx < len(_URGENCY_ORDER) - 1:
+                urgency = _URGENCY_ORDER[idx + 1]
+                notes.append(
+                    f"Повышение на +1 ступень ({base_urgency} -> {urgency}) при "
+                    f"anomaly_score={ml.anomaly_score:.2f} >= {SCORE_ESCALATION_THRESHOLD:.2f}."
+                )
+            else:
+                notes.append(
+                    f"Сохранена максимальная срочность high при anomaly_score={ml.anomaly_score:.2f}."
+                )
         notes.append(
-            "Прямого запрета эксплуатации в подтверждённых фрагментах нет; оценка носит рекомендательный характер."
+            "Прямого запрета эксплуатации в подтверждённых фрагментах нет; "
+            "оценка носит рекомендательный характер (приоритет дефектовки, а не запрет выпуска в рейс)."
         )
 
     notes.append("Уверенность ML (confidence) оценивает надёжность распознавания и не влияет на срочность.")
@@ -1403,15 +1716,32 @@ def validate_confirmation_policy(
     confirm: ConfirmDraftRequest,
     draft: TicketDraft,
     assessment: PolicyAssessment | None = None,
+    *,
+    engine_model: str | None = None,
+    capability_port: EngineCapabilityPort | None = None,
 ) -> list[str]:
     """Validate explicit human confirmation prerequisites before TOiR submission."""
     errors: list[str] = []
-    if (draft.anomaly_type or "").strip().upper() not in _FAULT_BY_CODE:
+    fault_code = (draft.anomaly_type or "").strip().upper()
+    if fault_code not in _FAULT_BY_CODE:
         errors.append(
             f"Недопустимый код неисправности '{draft.anomaly_type}': допускаются только коды F01–F14."
         )
+    elif engine_model is not None:
+        cap = resolve_capability_status(engine_model, fault_code, capability_port)
+        if cap != CapabilityStatus.SUPPORTED_IN_MANUAL:
+            errors.append(
+                f"Код неисправности '{fault_code}' несовместим с двигателем {engine_model} ({cap.value}); "
+                "подмена кода и отправка заявки запрещены."
+            )
     if not draft.can_submit or draft.evidence_gap is not None:
         errors.append("Черновик не прошёл проверку доказательств и не может быть отправлен.")
+    if not draft.operations or not draft.operation_evidence or not draft.references:
+        errors.append("Черновик должен содержать подтверждённые операции и ссылки на руководство.")
+    if draft.urgency_rationale.explicit_dispatch_prohibition and draft.urgency != "high":
+        errors.append(
+            "При подтверждённом прямом запрете эксплуатации в руководстве срочность не может быть ниже high."
+        )
     if confirm.draft_version != draft.draft_version:
         errors.append("Версия черновика изменилась (конфликт версий).")
     if not draft.verify_version_hash() or confirm.version_hash != draft.version_hash:

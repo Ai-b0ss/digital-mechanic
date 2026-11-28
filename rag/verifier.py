@@ -247,17 +247,30 @@ _KNOWN_ALLOWED_LATIN_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-# Explicit engine operation / dispatch prohibition (never triggered by part-reuse bans like washers/bolts).
+# Explicit engine operation / dispatch prohibition (never triggered by part-reuse bans,
+# maintenance/washing/seal-removal bans during operation, or external power-source jump-start warnings).
 _OPERATION_BAN_EXPLICIT_RE = re.compile(
-    r"(?:эксплуатац\w*\s+(?:данн\w+\s+)?(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*)?\s*"
+    r"(?:(?<!\bпри\s)(?<!\bпосле\s)(?<!\bпериод\s)(?<!\bпериода\s)(?<!\bпроцессе\s)(?<!\bходе\s)(?<!\bтечение\s)"
+    r"\bэксплуатация\s+(?:данн\w+\s+)?(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*)?\s*"
     r"(?:строго\s+|категорически\s+)?запрещ\w*|"
-    r"(?:строго\s+|категорически\s+)?запрещ\w*\s+(?:дальнейш\w*\s+)?эксплуатац\w*(?:\s+двигател\w*)?|"
-    r"(?:дальнейш\w*\s+)?(?:работа|пуск|запуск)\s+двигател\w*\s*(?:строго\s+|категорически\s+)?запрещ\w*|"
-    r"(?:строго\s+|категорически\s+)?запрещ\w*\s+(?:дальнейш\w*\s+)?(?:работ\w*|пуск|запуск)\s+двигател\w*|"
+    r"(?:строго\s+|категорически\s+)?запрещ\w*\s+(?:дальнейш\w*\s+)?(?:эксплуатаци(?:я|ю)|эксплуатировать)\b"
+    r"(?:\s+(?:двигател\w*|автомобил\w*|машин\w*|транспорт\w*))?|"
+    r"(?:дальнейш\w*\s+)?(?:работа|пуск|запуск)\s+двигател\w*"
+    r"(?!\s+от\s+посторонн\w*\s+источник\w*)\s*(?:строго\s+|категорически\s+)?запрещ\w*|"
+    r"(?:строго\s+|категорически\s+)?запрещ\w*\s+(?:дальнейш\w*\s+)?(?:работ\w*|пуск|запуск)\s+двигател\w*"
+    r"(?!\s+от\s+посторонн\w*\s+источник\w*)|"
     r"немедленн\w*\s+останов\w*\s+двигател\w*|"
     r"выпуск\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс\s+(?:строго\s+|категорически\s+)?запрещ\w*|"
     r"запрет\w*\s+выпуск\w*\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс|"
     r"запрещ\w*\s+выпуск\w*\s+(?:машин\w*|автомобил\w*|тс)?\s*в\s+рейс)",
+    re.IGNORECASE,
+)
+
+_MAINTENANCE_BAN_CONTEXT_RE = re.compile(
+    r"(?:\b(?:в\s+(?:зимн\w*\s+|гарантийн\w*\s+)?период|в\s+течение\s+(?:всего\s+)?периода|"
+    r"в\s+процессе|в\s+ходе|во\s+время)\s+эксплуатации\b|"
+    r"\b(?:облива\w*|мойк[ауие]|мыть\w*|сняти\w*\s+пломб\w*|срыв\w*\s+пломб\w*|"
+    r"от\s+посторонн\w*\s+источник\w*|заводск\w*\s+регулировк\w*)\b)",
     re.IGNORECASE,
 )
 
@@ -1376,13 +1389,37 @@ def _extract_uncovered_bare_numbers(
 _SPLIT_ABBREV_RE = re.compile(r"\b(рис|стр|табл|п|т\.е|т\.д|т\.п|см)\.", re.IGNORECASE)
 _SPLIT_SENT_RE = re.compile(r"(?<!\d)[.!?](?!\d)\s+|\n+")
 _SPLIT_WS_RE = re.compile(r"\s+")
+_SOFT_WRAP_LIST_PREFIX_RE = re.compile(r"^(?:[-•*–—]\s+|\d+[.)]\s+|\d+\.\d+|\|)")
+
+
+def _join_soft_wrapped_lines(text: str) -> str:
+    """Rejoin PDF soft line wraps where a line ends mid-sentence and the next line continues in lowercase."""
+    merged: list[str] = []
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s:
+            merged.append("")
+            continue
+        if (
+            merged
+            and merged[-1]
+            and merged[-1][-1] not in ".!?:;)"
+            and "|" not in merged[-1]
+            and not _SOFT_WRAP_LIST_PREFIX_RE.match(s)
+            and (s[0].islower() or (merged[-1].isupper() and s.isupper()))
+        ):
+            merged[-1] = f"{merged[-1]} {s}"
+        else:
+            merged.append(s)
+    return "\n".join(merged)
 
 
 @lru_cache(maxsize=2048)
 def _split_source_sentences_cached(text: str) -> tuple[str, ...]:
     if not text.strip():
         return ()
-    protected = _SPLIT_ABBREV_RE.sub(r"\1<DOT>", text)
+    unwrapped = _join_soft_wrapped_lines(text)
+    protected = _SPLIT_ABBREV_RE.sub(r"\1<DOT>", unwrapped)
     parts = _SPLIT_SENT_RE.split(protected)
     return tuple(_SPLIT_WS_RE.sub(" ", p.replace("<DOT>", ".")).strip() for p in parts if len(p.strip()) >= 8)
 
@@ -1392,7 +1429,8 @@ def _split_source_sentences(text: str) -> list[str]:
         return []
     if len(text) <= 8192:
         return list(_split_source_sentences_cached(text))
-    protected = _SPLIT_ABBREV_RE.sub(r"\1<DOT>", text)
+    unwrapped = _join_soft_wrapped_lines(text)
+    protected = _SPLIT_ABBREV_RE.sub(r"\1<DOT>", unwrapped)
     parts = _SPLIT_SENT_RE.split(protected)
     return [_SPLIT_WS_RE.sub(" ", p.replace("<DOT>", ".")).strip() for p in parts if len(p.strip()) >= 8]
 
@@ -1563,7 +1601,7 @@ _FAULT_SUBSYSTEM_KEYWORDS: dict[str, tuple[str, ...]] = {
     "F05": ("генератор", "подшипник", "шкив", "ремен", "зарядк", "напряжен"),
     "F06": ("сцеплен", "маховик", "выжимн", "корзин", "диск"),
     "F07": ("коробк", "передач", "кпп", "синхронизатор", "шестерн"),
-    "F08": ("дизел", "топливоподач", "топливн", "тнвд", "форсунк", "распылител", "плунжер"),
+    "F08": ("дизел", "топливоподач", "топливн", "тнвд", "форсунк", "распылител", "плунжер", "впрыск", "опережен"),
     "F09": ("турбокомпрес", "турбин", "наддув", "интеркулер", "охладител", "крыльчатк"),
     "F10": ("компрессор", "пневмотормоз", "тормоз", "гур", "гидроусилител", "рулев"),
     "F11": ("рециркуляц", "egr", "егр", "срог", "отработавш", "клапан", "охладител"),
@@ -1749,6 +1787,8 @@ def _assess_operation_prohibition(
             continue
         allowed_txt, _ = _partition_source_clauses_for_submodel(ch.text, engine_model, group)
         for sent in _split_source_sentences(allowed_txt):
+            if _MAINTENANCE_BAN_CONTEXT_RE.search(sent):
+                continue
             if _OPERATION_BAN_EXPLICIT_RE.search(sent):
                 return True, ch.to_ticket_reference(verbatim_quote=sent)
     return False, None
@@ -3286,6 +3326,13 @@ class GroundingVerifier(VerifierPort):
 
         # 8. Verify spare_parts (empty list allowed; listed parts/SKUs must be grounded in cited chunks).
         cited_text_joined = "\n".join(ch.text for ch in cited_chunks)
+        non_part_tokens = {
+            "или", "для", "при", "под", "над", "без", "через", "после", "перед", "между",
+            "если", "чтобы", "также", "только", "более", "менее", "выше", "ниже", "ранее",
+            "двигатель", "двигателя", "двигателе", "двигателю", "холодном", "горячем",
+            "необходимости", "проверка", "регулировка", "затяжка", "осмотр", "замена",
+            "ремонт", "температура", "давление", "момент", "зазор", "зазоры",
+        }
         for part in draft.spare_parts:
             part_ml_codes, part_ml_warns = _validate_ml_text_claims(part, ml, strict_none_keywords=False)
             error_codes.extend(part_ml_codes)
@@ -3302,12 +3349,27 @@ class GroundingVerifier(VerifierPort):
                 for ent in p_foreign:
                     if ent not in ungrounded_entities:
                         ungrounded_entities.append(ent)
-            for sku_m in PART_SKU_RE.finditer(part):
+            part_norm = re.sub(r"\s+", " ", part.strip().lower().replace("ё", "е"))
+            sku_matches = list(PART_SKU_RE.finditer(part))
+            for sku_m in sku_matches:
                 if sku_m.group(0) not in cited_text_joined:
                     error_codes.append("UNSUPPORTED_SPARE_PART")
                     warnings.append(f"Артикул запчасти {sku_m.group(0)!r} отсутствует в цитируемых фрагментах.")
-            p_stems = [s for s in dict.fromkeys(tokenize_and_stem(part)) if len(s) >= 3]
-            if p_stems:
+            p_stems = [
+                s for s in dict.fromkeys(tokenize_and_stem(part)) if len(s) >= 3 and any(ch.isalpha() for ch in s)
+            ]
+            if (
+                not sku_matches
+                and (
+                    len(part_norm) < 4
+                    or not p_stems
+                    or part_norm in non_part_tokens
+                    or (" " not in part_norm and bool(_EXECUTABLE_ACTION_VERB_RE.fullmatch(part_norm)))
+                )
+            ):
+                error_codes.append("UNSUPPORTED_SPARE_PART")
+                warnings.append(f"Запись {part!r} не является подтверждённым наименованием запчасти или артикулом.")
+            elif p_stems:
                 part_supported = False
                 for ch in cited_chunks:
                     ch_stems = set(tokenize_and_stem(ch.text))
@@ -3601,6 +3663,186 @@ class GroundingVerifier(VerifierPort):
                     enforce_ticket_gates=True,
                 )
                 if check_codes:
+                    continue
+
+                dedup_key = normalize_for_matching(candidate_item.text)
+                if dedup_key in seen_texts:
+                    continue
+                seen_texts.add(dedup_key)
+                candidates.append((-rel_overlap, ch_idx, candidate_item))
+
+        candidates.sort(key=lambda entry: (entry[0], entry[1]))
+        return [item for _, _, item in candidates]
+
+    def extract_verified_repairs(
+        self,
+        engine_model: str,
+        ml: MLDiagnosis,
+        retrieved_chunks: list[EvidenceChunk],
+        conflicts: list[SourceConflict],
+    ) -> list[GroundedItem]:
+        """Extract relevant, independently attested repair/adjustment GroundedItems with intact preconditions."""
+        canonical = normalize_engine_model(engine_model)
+        group = resolve_engine_group(canonical)
+
+        if ml.status != "anomaly" or not ml.anomaly_type:
+            return []
+        if self._registry.get_capability_status(canonical, ml.anomaly_type) != CapabilityStatus.SUPPORTED_IN_MANUAL:
+            return []
+
+        all_conflicts = self._merge_conflicts(canonical, retrieved_chunks, conflicts)
+        conflicted_chunk_ids: set[str] = set()
+        conflicted_topic_stem_sets: list[set[str]] = []
+        for conflict in all_conflicts:
+            conflicted_chunk_ids.add(conflict.source_a.chunk_id)
+            conflicted_chunk_ids.add(conflict.source_b.chunk_id)
+            topic_stems = _conflict_topic_stems(
+                conflict.source_a.verbatim_quote,
+                engine_model=canonical,
+                engine_group=group,
+            ) | _conflict_topic_stems(
+                conflict.source_b.verbatim_quote,
+                engine_model=canonical,
+                engine_group=group,
+            )
+            if topic_stems:
+                conflicted_topic_stem_sets.append(topic_stems)
+
+        unit_stems = _target_unit_stems(ml)
+        candidates: list[tuple[int, int, GroundedItem]] = []
+        seen_texts: set[str] = set()
+
+        for ch_idx, chunk in enumerate(retrieved_chunks):
+            if chunk.engine_group != group or not (chunk.provenance_verified and chunk.citation_eligible):
+                continue
+            if chunk.manual not in OFFICIAL_MANUAL_CITATIONS:
+                continue
+            if chunk.chunk_id in conflicted_chunk_ids:
+                continue
+            if _is_toc_chunk(chunk) or _is_generic_maintenance_without_unit(chunk, ml):
+                continue
+            if re.search(
+                r"\b1\s*(?:[-–]\s*й\s+)?при[её]м\b.*\b2\s*(?:[-–]\s*й\s+)?при[её]м\b",
+                chunk.text,
+                re.IGNORECASE | re.DOTALL,
+            ):
+                continue
+
+            allowed_text, _ = _partition_source_clauses_for_submodel(chunk.text, canonical, group)
+            allowed_no_hdr = _strip_chunk_printed_page_headers(allowed_text, _extract_chunk_printed_pages(chunk))
+            prose_no_tables = "\n".join(ln for ln in allowed_no_hdr.splitlines() if "|" not in ln).strip()
+            if not prose_no_tables:
+                continue
+
+            sentences = _split_source_sentences(prose_no_tables)
+            if not sentences:
+                continue
+
+            for s_idx, sent in enumerate(sentences):
+                clean_sent = normalize_oem_text(sent).strip()
+                if len(clean_sent) < 16 or len(clean_sent) > 420 or clean_sent.endswith(":"):
+                    continue
+                if _PDF_CHROME_LINE_RE.match(clean_sent):
+                    continue
+                if _OPERATION_BAN_EXPLICIT_RE.search(clean_sent) and not _MAINTENANCE_BAN_CONTEXT_RE.search(clean_sent):
+                    continue
+                if _CAUSE_NOUN_START_RE.match(normalize_for_matching(clean_sent)):
+                    continue
+                if classify_grounded_item_kind(clean_sent) != "repair_action":
+                    continue
+
+                work_sent = clean_sent
+                quote_sent = clean_sent
+
+                sent_stems = set(tokenize_and_stem(work_sent))
+                sent_topic_stems = _conflict_topic_stems(
+                    work_sent,
+                    engine_model=canonical,
+                    engine_group=group,
+                )
+                if any(len(sent_topic_stems & c_stems) >= 2 for c_stems in conflicted_topic_stem_sets):
+                    continue
+
+                rel_overlap = len(sent_stems & unit_stems) if unit_stems else 1
+                if unit_stems and rel_overlap == 0:
+                    continue
+
+                item_conds: list[str] = []
+                for m in _MANDATORY_CONDITION_RE.finditer(work_sent):
+                    cv = m.group(0).strip()
+                    if cv.lower() not in {c.lower() for c in item_conds}:
+                        item_conds.append(cv)
+
+                parent_sents: list[str] = []
+                if s_idx > 0:
+                    head_sent = sentences[0]
+                    if not _CHECK_VERB_RE.search(head_sent) and not _REPAIR_CLASSIFICATION_RE.search(head_sent):
+                        parent_sents.append(head_sent)
+                    prev_sent = sentences[s_idx - 1]
+                    if prev_sent not in parent_sents:
+                        prev_is_setup = not _CHECK_VERB_RE.search(prev_sent) and not _REPAIR_CLASSIFICATION_RE.search(
+                            prev_sent
+                        )
+                        prev_topic = set(tokenize_and_stem(prev_sent)) - _GENERIC_UNIT_STOP_STEMS
+                        work_topic = sent_stems - _GENERIC_UNIT_STOP_STEMS
+                        if prev_is_setup or len(prev_topic & work_topic) >= 2:
+                            parent_sents.append(prev_sent)
+
+                inherited_conditions: list[str] = []
+                for p_sent in parent_sents:
+                    for m in _MANDATORY_CONDITION_RE.finditer(p_sent):
+                        cond_val = m.group(0).strip()
+                        if cond_val and cond_val.lower() not in {c.lower() for c in inherited_conditions}:
+                            inherited_conditions.append(cond_val)
+
+                for cond in inherited_conditions:
+                    cond_low = cond.lower()
+                    if cond_low in {c.lower() for c in item_conds}:
+                        continue
+                    work_low = work_sent.lower()
+                    if cond_low in work_low:
+                        item_conds.append(cond)
+                        continue
+                    if not re.search(
+                        r"холодн\w*\s+двигател|прогрет\w*\s+двигател|остановлен\w*\s+двигател|"
+                        r"неработающ\w*\s+двигател|не\s+разбирая",
+                        cond_low,
+                    ):
+                        continue
+                    is_thermal = bool(re.search(r"холодн\w*|горяч\w*|прогрет\w*", cond_low))
+                    if is_thermal and re.search(r"холодн\w*|горяч\w*|прогрет\w*", work_low):
+                        continue
+                    is_stopped = bool(re.search(r"остановлен\w*|неработающ\w*", cond_low))
+                    if is_stopped and re.search(r"остановлен\w*|неработающ\w*|работающ\w*|заглушен\w*", work_low):
+                        continue
+                    work_sent = f"{work_sent.rstrip('.')} ({cond})."
+                    item_conds.append(cond)
+
+                if (
+                    extract_quantities(work_sent, allow_table_header_inheritance=False)
+                    and not chunk.numeric_norms_eligible
+                ):
+                    continue
+
+                ref = chunk.to_ticket_reference(verbatim_quote=quote_sent)
+                candidate_item = GroundedItem(
+                    text=work_sent.rstrip(".") + ".",
+                    references=[ref],
+                    item_kind="repair_action",
+                    required_conditions=item_conds,
+                )
+
+                _, rep_codes, _ = self._verify_grounded_item(
+                    candidate_item,
+                    expected_kinds={"repair_action"},
+                    engine_model=canonical,
+                    engine_group=group,
+                    chunk_map={chunk.chunk_id: chunk},
+                    all_retrieved=retrieved_chunks,
+                    ml=ml,
+                    enforce_ticket_gates=True,
+                )
+                if rep_codes:
                     continue
 
                 dedup_key = normalize_for_matching(candidate_item.text)

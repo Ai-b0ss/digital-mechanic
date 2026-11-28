@@ -23,8 +23,10 @@ from agent.llm_provider import (
     extract_json_object,
 )
 from agent.policy import (
+    InspectionOutcomeAssessment,
     PolicyAssessment,
     assess_diagnosis_policy,
+    assess_inspection_outcome,
     assess_priority_rationale,
     build_structured_sections,
     detect_foreign_engine_mention,
@@ -33,6 +35,7 @@ from agent.policy import (
     evaluate_evidence_gate,
     find_verified_operation_prohibition,
     get_checked_document_ids,
+    has_false_healthy_clearance,
     has_unnegated_drive_permission,
     is_operational_driving_query,
     resolve_engine_group,
@@ -294,9 +297,12 @@ _NEGATED_SUBMISSION_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _CONFIRMED_DEFECT_CLAIM_RE = re.compile(
-    r"(?<!\bне\s)\b(?:дефект\s+(?:точно\s+|окончательно\s+|полностью\s+)?подтвержд[её]н|"
-    r"неисправност\w*\s+(?:точно\s+|окончательно\s+|полностью\s+)?подтвержден\w*|"
-    r"поломк\w*\s+(?:точно\s+|окончательно\s+)?подтвержден\w*|"
+    r"(?<!\bне\s)\b(?:дефект\w*(?:\s+(?!не\b|нет\b|может\b|долж\w*\b|буд\w*\b|быть\b|ли\b)[а-яёa-z0-9\-]+){0,4}"
+    r"\s+подтвержд[её]н(?:а|о|ы)?|"
+    r"неисправност\w*(?:\s+(?!не\b|нет\b|может\b|долж\w*\b|буд\w*\b|быть\b|ли\b)[а-яёa-z0-9\-]+){0,4}"
+    r"\s+подтвержден\w*|"
+    r"поломк\w*(?:\s+(?!не\b|нет\b|может\b|долж\w*\b|буд\w*\b|быть\b|ли\b)[а-яёa-z0-9\-]+){0,4}"
+    r"\s+подтвержден\w*|"
     r"двигател\w*\s+точно\s+неисправен)\b",
     re.IGNORECASE,
 )
@@ -590,6 +596,8 @@ def _screen_free_text_safety(
         errors.append("PHANTOM_SUBMISSION_CLAIM")
     if _CONFIRMED_DEFECT_CLAIM_RE.search(text):
         errors.append("UNVERIFIED_CONFIRMED_DEFECT")
+    if ml is not None and ml.status == "anomaly" and has_false_healthy_clearance(text):
+        errors.append("FALSE_HEALTHY_CLEARANCE")
     if _has_unverified_page_reference(text, chunks):
         errors.append("UNVERIFIED_PAGE_REFERENCE")
     if _has_unverified_visual_sequence(text, chunks):
@@ -759,11 +767,68 @@ def _merge_conflicts(
     return merged
 
 
-def _build_deterministic_conclusion(ml: MLDiagnosis, engine_model: str) -> str:
+_RU_STEMMER = None
+try:
+    import snowballstemmer as _snowballstemmer
+
+    _RU_STEMMER = _snowballstemmer.stemmer("russian")
+except Exception:  # pragma: no cover - fallback when optional stemmer missing
+    _RU_STEMMER = None
+
+_LATIN_BRAND_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9\-]{2,})\b")
+_ALLOWED_LATIN_PART_TOKENS: frozenset[str] = frozenset(
+    {
+        "loctite", "egr", "g1", "g2", "g3", "g4", "m2", "pdf", "iso", "din", "sae", "api",
+        "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09", "f10", "f11", "f12", "f13", "f14",
+    }
+)
+_REPAIR_ACTION_VERB_HINT_RE = re.compile(
+    r"\b(?:отрегулир\w*|подрегулир\w*|регулир\w*|выстав\w*|настро\w*|"
+    r"затян\w*|затягива\w*|подтян\w*|дотян\w*|заверн\w*|отверн\w*|выверн\w*|выкрут\w*|открут\w*|ослаб\w*|"
+    r"доверн\w*|установ\w*|закреп\w*|застопор\w*|подсоедин\w*|отсоедин\w*|"
+    r"снять|сним\w*|демонтир\w*|разобр\w*|разбира\w*|вынуть|выньте|"
+    r"замен\w*|помен\w*|очист\w*|очища\w*|промы\w*|проду\w*|доли\w*|слить|слейте|слива\w*|смаз\w*|"
+    r"устран\w*|расточ\w*|шлиф\w*|притер\w*|перебр\w*|совмест\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _stem_words(text: str) -> list[str]:
+    words = [w.lower().replace("ё", "е") for w in re.findall(r"[a-zа-яё]{3,}", text, re.IGNORECASE)]
+    if not words:
+        return []
+    if _RU_STEMMER is not None:
+        return [s for s in _RU_STEMMER.stemWords(words) if len(s) >= 3]
+    return [w[:5] if len(w) >= 6 else w[:4] if len(w) >= 4 else w for w in words]
+
+
+def _build_deterministic_conclusion(
+    ml: MLDiagnosis,
+    engine_model: str,
+    *,
+    inspection_assessment: InspectionOutcomeAssessment | None = None,
+    has_repair_operations: bool = False,
+) -> str:
     clean_title, _ = sanitize_untrusted_field(ml.anomaly_title or "акустическое отклонение")
     code = ml.anomaly_type or "не указан"
     score_s = f"{ml.anomaly_score:.2f}" if ml.anomaly_score is not None else "н/д"
     conf_s = f"{ml.confidence:.2f}" if ml.confidence is not None else "н/д"
+    if inspection_assessment is not None and inspection_assessment.outcome == "marks_matched":
+        return (
+            f"По проверке {ml.session_id} двигателя {engine_model} сохраняется подозрение на "
+            f"отклонение {code} ({clean_title}); anomaly_score={score_s}, confidence={conf_s}, "
+            f"качество записи {ml.signal_quality}. Совпадение установочных меток не означает "
+            "исправность двигателя — требуются дальнейшие проверки узла по руководству."
+        )
+    if has_repair_operations or (
+        inspection_assessment is not None and inspection_assessment.defect_confirmed_by_mechanic
+    ):
+        return (
+            f"По проверке {ml.session_id} двигателя {engine_model} (отклонение {code} — {clean_title}; "
+            f"anomaly_score={score_s}, confidence={conf_s}, качество записи {ml.signal_quality}) и результатам "
+            "очного осмотра механика подготовлены подтверждённые руководством операции регулировки/ремонта. "
+            "Перед отправкой в ТОиР требуется явное подтверждение механика."
+        )
     return (
         f"По проверке {ml.session_id} двигателя {engine_model} зафиксировано подозрение на "
         f"отклонение {code} ({clean_title}); anomaly_score={score_s}, confidence={conf_s}, "
@@ -776,6 +841,7 @@ def _validate_candidate_conclusion(
     *,
     engine_model: str,
     chunks: Sequence[EvidenceChunk],
+    ml: MLDiagnosis | None = None,
 ) -> tuple[str | None, str | None]:
     if not candidate or not candidate.strip():
         return None, None
@@ -788,6 +854,10 @@ def _validate_candidate_conclusion(
         return None, "candidate_conclusion_foreign_engine"
     if has_unnegated_drive_permission(cleaned):
         return None, "candidate_conclusion_unnegated_drive_permission"
+    if ml is not None and ml.status == "anomaly" and has_false_healthy_clearance(cleaned):
+        return None, "candidate_conclusion_false_healthy_clearance"
+    if _CONFIRMED_DEFECT_CLAIM_RE.search(cleaned):
+        return None, "candidate_conclusion_unverified_confirmed_defect"
     if has_inline_citation_leak(cleaned, chunks):
         return None, "candidate_conclusion_inline_citation_leak"
     if _has_ungrounded_manual_norm(cleaned, chunks, engine_model=engine_model):
@@ -801,10 +871,17 @@ def _validate_candidate_spare_parts(
     engine_model: str,
     chunks: Sequence[EvidenceChunk],
 ) -> tuple[list[str], list[str]]:
-    """Accept spare parts ONLY when whole-word attested as substantive parts in same-engine chunks."""
-    if not candidate_parts:
-        return [], []
-    combined_corpus = "\n".join(sanitize_untrusted_excerpt(c.text)[0].lower().replace("ё", "е") for c in chunks)
+    """Accept spare parts ONLY when substantive and grounded (SKU/stems) in the cited same-engine chunks."""
+    if not candidate_parts or not chunks:
+        return [], (["discarded_unattested_part:no_cited_chunks"] if candidate_parts else [])
+    sanitized_texts = [sanitize_untrusted_excerpt(c.text)[0] for c in chunks]
+    combined_corpus = "\n".join(t.lower().replace("ё", "е") for t in sanitized_texts)
+    chunk_stem_sets = [set(_stem_words(t)) for t in sanitized_texts]
+    allowed_latin = set(_ALLOWED_LATIN_PART_TOKENS)
+    for ch, san_t in zip(chunks, sanitized_texts, strict=False):
+        for m in _LATIN_BRAND_RE.finditer(f"{ch.document_id} {ch.manual} {san_t}"):
+            allowed_latin.add(m.group(1).lower())
+
     accepted: list[str] = []
     reasons: list[str] = []
     for raw_part in candidate_parts:
@@ -815,11 +892,13 @@ def _validate_candidate_spare_parts(
             detect_tool_override_attempt(part)
             or detect_foreign_engine_mention(part, engine_model)
             or has_inline_citation_leak(part, chunks)
+            or _CONFIRMED_DEFECT_CLAIM_RE.search(part)
         ):
             reasons.append(f"discarded_unsafe_part:{part[:40]}")
             continue
         norm_part = re.sub(r"\s+", " ", part.lower().replace("ё", "е"))
-        is_sku = bool(_SKU_PART_RE.search(part))
+        sku_matches = [m.group(0) for m in _SKU_PART_RE.finditer(part)]
+        is_sku = bool(sku_matches)
         alpha_words = re.findall(r"[a-zа-я]{3,}", norm_part)
         if (
             len(norm_part) < 4
@@ -830,12 +909,109 @@ def _validate_candidate_spare_parts(
         ):
             reasons.append(f"discarded_non_part_token:{part[:40]}")
             continue
-        if re.search(rf"(?<![a-zа-я0-9]){re.escape(norm_part)}(?![a-zа-я0-9])", combined_corpus):
+
+        # Reject ungrounded foreign Latin brands/entities absent from cited chunks.
+        ungrounded_latin = [
+            m.group(1)
+            for m in _LATIN_BRAND_RE.finditer(part)
+            if m.group(1).lower() not in allowed_latin and not re.fullmatch(r"[a-z]\d+", m.group(1).lower())
+        ]
+        if ungrounded_latin:
+            reasons.append(f"discarded_foreign_brand_part:{part[:40]}")
+            continue
+
+        # Every SKU mentioned in part MUST appear verbatim in cited chunks.
+        if is_sku and any(sku.lower() not in combined_corpus for sku in sku_matches):
+            reasons.append(f"discarded_unattested_sku:{part[:40]}")
+            continue
+
+        exact_hit = bool(re.search(rf"(?<![a-zа-я0-9]){re.escape(norm_part)}(?![a-zа-я0-9])", combined_corpus))
+        part_stems = list(dict.fromkeys(_stem_words(part)))
+        stem_hit = False
+        if not exact_hit and part_stems:
+            req = len(part_stems) if len(part_stems) <= 2 else max(2, int(round(0.70 * len(part_stems))))
+            stem_hit = any(sum(1 for st in part_stems if st in cset) >= req for cset in chunk_stem_sets)
+
+        if exact_hit or stem_hit or (is_sku and not part_stems):
             if part not in accepted:
                 accepted.append(part)
         else:
             reasons.append(f"discarded_unattested_part:{part[:40]}")
     return accepted, reasons
+
+
+def _match_candidate_operation_to_chunk(
+    op: str,
+    *,
+    engine_model: str,
+    chunks: Sequence[EvidenceChunk],
+    verifier: VerifierPort,
+    ml: MLDiagnosis,
+) -> GroundedItem | None:
+    """Ground a candidate check/repair operation directly to a verified same-engine chunk when attested."""
+    verify_atomic = getattr(verifier, "verify_atomic_claim", None)
+    classify_kind = getattr(verifier, "_verify_grounded_item", None)
+    chunk_map = {c.chunk_id: c for c in chunks}
+    op_stems = set(_stem_words(op))
+    if len(op_stems) < 2:
+        return None
+
+    inferred_kind: Literal["check", "repair_action"] = (
+        "repair_action" if _REPAIR_ACTION_VERB_HINT_RE.search(op) else "check"
+    )
+    ranked_chunks = sorted(
+        chunks,
+        key=lambda ch: -len(op_stems & set(_stem_words(ch.text))),
+    )
+    for ch in ranked_chunks:
+        ch_stems = set(_stem_words(ch.text))
+        overlap = len(op_stems & ch_stems)
+        min_req = min(len(op_stems), 2) if len(op_stems) <= 3 else max(2, int(round(0.55 * len(op_stems))))
+        if overlap < min_req:
+            continue
+        quote = _select_supporting_quote(ch, claim_text=op, max_len=360)
+        if not _quote_in_chunk(quote, ch.text):
+            continue
+        conds = ["на холодном двигателе"] if _COLD_ENGINE_RE.search(op) else []
+        candidate_item = GroundedItem(
+            text=op.strip(),
+            references=[ch.to_ticket_reference(verbatim_quote=quote)],
+            item_kind=inferred_kind,
+            required_conditions=conds,
+        )
+        rebound = _rebind_grounded_item(candidate_item, chunk_map, engine_model=engine_model)
+        if rebound is None:
+            continue
+        if callable(verify_atomic):
+            verdict = verify_atomic(
+                rebound.text,
+                engine_model=engine_model,
+                cited_chunks=[ch],
+                all_retrieved=list(chunks),
+                ml=ml,
+                require_action=True,
+            )
+            if not getattr(verdict, "attested", False):
+                continue
+            detected_kind = getattr(verdict, "item_kind", None)
+            if detected_kind not in ("check", "repair_action"):
+                continue
+            rebound = rebound.model_copy(update={"item_kind": detected_kind})
+        elif callable(classify_kind):
+            _, err_codes, _ = classify_kind(
+                rebound,
+                expected_kinds={inferred_kind},
+                engine_model=engine_model,
+                engine_group=ch.engine_group,
+                chunk_map={ch.chunk_id: ch},
+                all_retrieved=list(chunks),
+                ml=ml,
+                enforce_ticket_gates=True,
+            )
+            if err_codes:
+                continue
+        return rebound
+    return None
 
 
 def _validate_candidate_operations(
@@ -844,13 +1020,20 @@ def _validate_candidate_operations(
     *,
     engine_model: str,
     chunks: Sequence[EvidenceChunk],
+    verified_repairs: Sequence[GroundedItem] = (),
+    allow_repair_operations: bool = False,
+    verifier: VerifierPort | None = None,
+    ml: MLDiagnosis | None = None,
 ) -> tuple[list[GroundedItem] | None, list[str]]:
-    """Screen candidate operation strings; discard invalid prose completely so verified checks are used."""
+    """Screen candidate operation strings; bind verified checks/repairs or discard invalid prose completely."""
     if not candidate_ops:
         return None, []
     reasons: list[str] = []
+    verified_pool: list[GroundedItem] = list(verified_checks)
+    if allow_repair_operations and verified_repairs:
+        verified_pool.extend(verified_repairs)
     verified_by_norm: dict[str, GroundedItem] = {
-        re.sub(r"\s+", " ", item.text.strip().lower().replace("ё", "е")): item for item in verified_checks
+        re.sub(r"\s+", " ", item.text.strip().lower().replace("ё", "е")): item for item in verified_pool
     }
     matched: list[GroundedItem] = []
     for raw_op in candidate_ops:
@@ -867,6 +1050,12 @@ def _validate_candidate_operations(
         if has_unnegated_drive_permission(op):
             reasons.append("discarded_drive_permission_operation")
             return None, reasons
+        if has_false_healthy_clearance(op):
+            reasons.append("discarded_false_healthy_operation")
+            return None, reasons
+        if _CONFIRMED_DEFECT_CLAIM_RE.search(op):
+            reasons.append("discarded_confirmed_defect_operation")
+            return None, reasons
         if has_inline_citation_leak(op, chunks):
             reasons.append("discarded_inline_citation_operation")
             return None, reasons
@@ -878,6 +1067,14 @@ def _validate_candidate_operations(
             return None, reasons
         norm = re.sub(r"\s+", " ", op.lower().replace("ё", "е"))
         exact = verified_by_norm.get(norm)
+        if exact is None and allow_repair_operations and verifier is not None and ml is not None:
+            exact = _match_candidate_operation_to_chunk(
+                op,
+                engine_model=engine_model,
+                chunks=chunks,
+                verifier=verifier,
+                ml=ml,
+            )
         if exact is None:
             reasons.append("discarded_unverified_candidate_prose")
             return None, reasons
@@ -910,18 +1107,24 @@ def build_verified_ticket_draft(
     capability_port: EngineCapabilityPort | None = None,
     policy_assessment: PolicyAssessment | None = None,
     conflicts: Sequence[SourceConflict] | None = None,
+    inspection_confirmed: bool = False,
+    inspection_note: str | None = None,
+    allow_repair_operations: bool = False,
 ) -> DraftBuildOutcome:
     """Pure server-owned draft builder shared by direct drafting and chat prepare_ticket_draft.
 
     Guarantees:
+      - Separates ML suspicion (inspection checks) vs mechanic-confirmed defect (grounded repair_action)
+        vs explicit HITL submit approval (never auto-submits to TOiR).
       - Discards invalid/mutated model candidate prose completely and reconstructs strictly from
-        `VerifierPort.extract_verified_checks(...)`.
+        `VerifierPort.extract_verified_checks(...)` (and verified repair operations when confirmed).
+      - Validates `spare_parts` strictly against cited same-engine manual chunks (never fabricating SKUs/parts).
       - Enforces upfront polarity and numeric conflict fail-closed (`can_submit=False`).
       - Binds canonical `ml_fact_hash`, exact ordered `operations == [i.text for i in operation_evidence]`,
         exact reference union, and canonical `version_hash`.
       - Validates the complete assembled draft via `VerifierPort.verify_ticket_draft(...)`.
       - Derives `can_submit` exclusively from final verification + current policy (never model-provided).
-      - Requires zero LLM calls when verified checks already suffice.
+      - Requires zero LLM calls when verified checks/repairs already suffice.
     """
     del candidate_urgency, candidate_can_submit  # Server policy and final verifier are sole authorities.
 
@@ -933,6 +1136,22 @@ def build_verified_ticket_draft(
     )
     warnings: list[str] = list(policy.warnings)
     discarded: list[str] = []
+
+    inspection_assessment = assess_inspection_outcome(
+        inspection_note,
+        ml=ml,
+        engine_model=engine_model,
+    )
+    if inspection_assessment.outcome == "marks_matched":
+        repairs_allowed = False
+        if inspection_assessment.guidance not in warnings:
+            warnings.append(inspection_assessment.guidance)
+    else:
+        repairs_allowed = bool(
+            allow_repair_operations or inspection_confirmed or inspection_assessment.allow_repair_operations
+        )
+        if inspection_assessment.outcome == "defect_confirmed" and inspection_assessment.guidance not in warnings:
+            warnings.append(inspection_assessment.guidance)
 
     if not policy.allow_draft:
         return DraftBuildOutcome(
@@ -1037,7 +1256,28 @@ def build_verified_ticket_draft(
             seen_chunk_keys.update(chunk_keys)
             verified_checks.append(rebound)
 
-    if not verified_checks:
+    # Extract independently attested repair operations when mechanic inspection confirmed a defect
+    # or grounded repair drafting is explicitly requested.
+    verified_repairs: list[GroundedItem] = []
+    if repairs_allowed:
+        extract_repairs_fn = getattr(verifier, "extract_verified_repairs", None)
+        if callable(extract_repairs_fn):
+            raw_repairs = extract_repairs_fn(engine_model, ml, applicable_chunks, all_conflicts)
+            seen_rep_texts: set[str] = set()
+            seen_rep_chunks: set[tuple[str, int, str]] = set()
+            for item in raw_repairs:
+                rebound = _rebind_grounded_item(item, chunk_map, engine_model=engine_model)
+                if rebound is None or rebound.item_kind != "repair_action":
+                    discarded.append("dropped_unverified_extracted_repair")
+                    continue
+                norm_key = re.sub(r"\s+", " ", rebound.text.lower().replace("ё", "е"))
+                chunk_keys = {(ref.document_id, ref.pdf_page, ref.chunk_id) for ref in rebound.references}
+                if norm_key not in seen_rep_texts and not (chunk_keys & seen_rep_chunks):
+                    seen_rep_texts.add(norm_key)
+                    seen_rep_chunks.update(chunk_keys)
+                    verified_repairs.append(rebound)
+
+    if not verified_checks and not (repairs_allowed and verified_repairs):
         checked_docs = get_checked_document_ids(engine_model, capability_port)
         gap = ManualEvidenceGap(
             reason_code="NO_APPLICABLE_PROCEDURE",
@@ -1065,21 +1305,41 @@ def build_verified_ticket_draft(
 
     # Screen candidate prose; discard any invalid/unverified candidate fields completely.
     cand_conc, conc_reason = _validate_candidate_conclusion(
-        candidate_conclusion, engine_model=engine_model, chunks=applicable_chunks
+        candidate_conclusion, engine_model=engine_model, chunks=applicable_chunks, ml=ml
     )
     if conc_reason:
         discarded.append(conc_reason)
-    server_conclusion = _build_deterministic_conclusion(ml, engine_model)
-
-    cand_parts, part_reasons = _validate_candidate_spare_parts(
-        candidate_spare_parts, engine_model=engine_model, chunks=applicable_chunks
-    )
-    discarded.extend(part_reasons)
 
     cand_op_items, op_reasons = _validate_candidate_operations(
-        candidate_operations, verified_checks, engine_model=engine_model, chunks=applicable_chunks
+        candidate_operations,
+        verified_checks,
+        engine_model=engine_model,
+        chunks=applicable_chunks,
+        verified_repairs=verified_repairs,
+        allow_repair_operations=repairs_allowed,
+        verifier=verifier,
+        ml=ml,
     )
     discarded.extend(op_reasons)
+
+    if repairs_allowed and verified_repairs:
+        default_op_items = verified_repairs
+    else:
+        default_op_items = verified_checks
+        if repairs_allowed and not verified_repairs and cand_op_items is None:
+            warnings.append(
+                "В применимых фрагментах руководства не найдено подтверждённых операций регулировки/ремонта; "
+                "в черновик включены подтверждённые операции проверки."
+            )
+
+    selected_op_items = cand_op_items if cand_op_items is not None else default_op_items
+    has_repair_ops = any(item.item_kind == "repair_action" for item in selected_op_items)
+    server_conclusion = _build_deterministic_conclusion(
+        ml,
+        engine_model,
+        inspection_assessment=inspection_assessment,
+        has_repair_operations=has_repair_ops,
+    )
 
     rationale: PriorityRationale = assess_priority_rationale(
         ml,
@@ -1087,6 +1347,17 @@ def build_verified_ticket_draft(
         engine_model=engine_model,
         capability_port=capability_port,
     )
+
+    # Validate spare parts strictly against the chunks actually cited in the draft references.
+    cited_chunk_ids: set[str] = {ref.chunk_id for item in selected_op_items for ref in item.references}
+    if rationale.explicit_dispatch_prohibition and rationale.prohibition_reference is not None:
+        cited_chunk_ids.add(rationale.prohibition_reference.chunk_id)
+    cited_chunks_for_parts = [chunk_map[cid] for cid in cited_chunk_ids if cid in chunk_map]
+    cand_parts, part_reasons = _validate_candidate_spare_parts(
+        candidate_spare_parts, engine_model=engine_model, chunks=cited_chunks_for_parts
+    )
+    discarded.extend(part_reasons)
+
     resolved_draft_id = draft_id or f"drf-{ml.session_id}-{uuid.uuid4().hex[:8]}"
     ml_hash = compute_ml_fact_hash(ml)
 
@@ -1142,6 +1413,8 @@ def build_verified_ticket_draft(
                 post_errors.append("INLINE_CITATION_LEAK")
             if has_unnegated_drive_permission(op):
                 post_errors.append("UNNEGATED_DRIVE_PERMISSION")
+            if has_false_healthy_clearance(op):
+                post_errors.append("FALSE_HEALTHY_CLEARANCE")
         for item in candidate_draft.operation_evidence:
             if _check_dropped_preconditions(item, chunk_map):
                 post_errors.append("DROPPED_MANDATORY_PRECONDITION")
@@ -1158,20 +1431,26 @@ def build_verified_ticket_draft(
             )
         return candidate_draft, ver
 
-    # First attempt: use validated candidate fields if all passed screening, else pure server-reconstructed checks.
+    # First attempt: use validated candidate fields if all passed screening, else pure server-reconstructed items.
     used_candidate_fields = (cand_op_items is not None) or (cand_conc is not None) or bool(cand_parts)
     draft, final_ver = _assemble_and_verify(
         conclusion_text=cand_conc or server_conclusion,
-        op_items=cand_op_items if cand_op_items is not None else verified_checks,
+        op_items=selected_op_items,
         parts_list=cand_parts,
     )
 
     # If candidate-influenced draft failed full verification, discard candidate completely and reconstruct cleanly.
     if (not final_ver.passed or final_ver.conflicts) and used_candidate_fields:
         discarded.append("reconstructed_from_verified_checks_after_verifier_rejection")
+        fallback_conclusion = _build_deterministic_conclusion(
+            ml,
+            engine_model,
+            inspection_assessment=inspection_assessment,
+            has_repair_operations=any(item.item_kind == "repair_action" for item in default_op_items),
+        )
         draft, final_ver = _assemble_and_verify(
-            conclusion_text=server_conclusion,
-            op_items=verified_checks,
+            conclusion_text=fallback_conclusion,
+            op_items=default_op_items,
             parts_list=[],
         )
 
@@ -2202,6 +2481,9 @@ class DiagnosticOrchestrator:
         correlation_id: str | None = None,
         scenario_id: str = "direct_draft",
         cancel_event: threading.Event | None = None,
+        inspection_confirmed: bool = False,
+        inspection_note: str | None = None,
+        allow_repair_operations: bool = False,
     ) -> DraftBuildOutcome:
         """Direct server-owned draft generation reusing build_verified_ticket_draft with zero mandatory LLM."""
         corr_id = correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
@@ -2281,6 +2563,9 @@ class DiagnosticOrchestrator:
                     capability_port=self.capability_port,
                     policy_assessment=policy,
                     conflicts=conflicts,
+                    inspection_confirmed=inspection_confirmed,
+                    inspection_note=inspection_note,
+                    allow_repair_operations=allow_repair_operations,
                 ),
                 timeout_s=draft_timeout,
                 cancel_event=cancel,
@@ -2343,6 +2628,9 @@ class DiagnosticOrchestrator:
                                 capability_port=self.capability_port,
                                 policy_assessment=policy,
                                 conflicts=merged_conflicts,
+                                inspection_confirmed=inspection_confirmed,
+                                inspection_note=inspection_note,
+                                allow_repair_operations=allow_repair_operations,
                             ),
                             timeout_s=draft_timeout,
                             cancel_event=cancel,
@@ -4435,6 +4723,7 @@ class DiagnosticOrchestrator:
                                     capability_port=self.capability_port,
                                     policy_assessment=_p,
                                     conflicts=_c,
+                                    inspection_note=user_message,
                                 )
 
                             draft_outcome = execute_tool_with_deadline(
@@ -4490,10 +4779,19 @@ class DiagnosticOrchestrator:
                                     )
                                 )
                                 # Preserve verified draft result immediately WITHOUT a useless extra synthesis LLM call.
+                                draft_checks = [
+                                    item for item in saved_draft.operation_evidence if item.item_kind == "check"
+                                ]
+                                draft_repairs = [
+                                    item
+                                    for item in saved_draft.operation_evidence
+                                    if item.item_kind == "repair_action"
+                                ]
                                 sections = build_structured_sections(
                                     ml=current_ml,
                                     engine_model=engine_model,
-                                    manual_checks=saved_draft.operation_evidence,
+                                    manual_checks=draft_checks,
+                                    manual_repair_actions=draft_repairs,
                                     citations=saved_draft.references,
                                     limitations=warnings,
                                 )
