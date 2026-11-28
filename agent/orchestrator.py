@@ -4264,16 +4264,27 @@ class DiagnosticOrchestrator:
             rendered = rendered[: max(80, max_chars - 1)].rstrip() + "…"
         return rendered
 
+    _OLDER_REPAIR_OBSERVATION_RE = re.compile(
+        r"\b(?:"
+        r"осмотр\w*|дефектовк\w*|вскрыти\w*|разборк\w*|ремонт\w*|замен[ауеыи]\w*|заменил\w*|менял\w*|"
+        r"перебирал\w*|снимал\w*|снят\w*|отрегулировал\w*|подтянул\w*|устранил\w*|"
+        r"подтекани\w*|утечк\w*|течь\w*|люфт\w*|трещин\w*|задир\w*|стружк\w*|нагар\w*|"
+        r"подтвержд[её]н\w*|не\s+совпал\w*|выявил\w*|обнаруж\w*"
+        r")\b",
+        re.IGNORECASE,
+    )
+
     @staticmethod
     def _summarize_older_dialogue_turns(
         messages: Sequence[ChatMessage],
         *,
         max_chars: int,
     ) -> str:
-        """Deterministically summarize older turns preserving sanitized facts, citations, conflicts, and gaps."""
+        """Deterministically summarize older turns preserving inspection/repair observations, citations & gaps."""
         if not messages or max_chars < 60:
             return ""
         user_topics: list[str] = []
+        repair_observations: list[str] = []
         assistant_facts: list[str] = []
         cited_pages: list[str] = []
         seen_pages: set[str] = set()
@@ -4281,11 +4292,18 @@ class DiagnosticOrchestrator:
         has_gap = False
 
         for msg in messages:
-            clean_txt, _ = sanitize_untrusted_field(msg.content or "")
+            clean_txt, inj_hits = sanitize_untrusted_field(msg.content or "")
             compact = re.sub(r"\s+", " ", clean_txt).strip()
             if not compact:
                 continue
             if msg.role == "user":
+                if not inj_hits and (
+                    assess_inspection_outcome(compact, ml=None).outcome != "uninspected"
+                    or bool(DiagnosticOrchestrator._OLDER_REPAIR_OBSERVATION_RE.search(compact))
+                ):
+                    obs_snip = compact[:120]
+                    if obs_snip not in repair_observations:
+                        repair_observations.append(obs_snip)
                 user_topics.append(compact[:110])
             elif msg.role == "assistant":
                 first_sent = re.split(r"(?<=[.!?])\s+|\n+", compact, maxsplit=1)[0]
@@ -4304,8 +4322,19 @@ class DiagnosticOrchestrator:
         parts: list[str] = [
             f"[Сжатое резюме ранних реплик ({len(messages)} сообщ.) — Кратко о более ранних репликах]"
         ]
+        kept_obs: list[str] = []
+        if repair_observations:
+            kept_obs = (
+                list(repair_observations)
+                if len(repair_observations) <= 3
+                else [repair_observations[0], *repair_observations[-2:]]
+            )
+            parts.append("Наблюдения осмотра/ремонта: " + "; ".join(kept_obs))
         if user_topics:
-            parts.append("Вопросы механика: " + "; ".join(user_topics[-4:]))
+            kept_obs_prefixes = {obs[:110] for obs in kept_obs}
+            recent_topics = [t for t in user_topics[-4:] if t not in kept_obs_prefixes]
+            if recent_topics:
+                parts.append("Вопросы механика: " + "; ".join(recent_topics))
         if assistant_facts:
             parts.append("Ключевые выводы: " + "; ".join(assistant_facts[-4:]))
         if cited_pages:
