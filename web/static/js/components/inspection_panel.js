@@ -572,10 +572,14 @@ export function renderTicketHeaderBanners(body, st, onRequestDraft) {
     body.appendChild(el("div", { className: "banner banner-warn", role: "alert", dataset: { submissionStatus: "SUBMIT_FAILED" } }, "ТОиР отклонил отправку. Проверьте поля и повторите."));
   }
   if (!d) {
-    if (gap || ss === S.INSUFFICIENT_EVIDENCE) body.appendChild(renderRefusalGapCard(gap, "Заявка не сформирована"));
-    else if (ss === S.RECORDING_FAILURE) body.appendChild(el("div", "banner banner-warn", "Запись отбракована. Повторите запись."));
-    else if (ss === S.NORMAL) body.appendChild(el("p", "muted", "Отклонений нет — заявка не требуется."));
-    else {
+    if (ss === S.INSUFFICIENT_EVIDENCE || (gap && ss !== S.DIAGNOSED_ANOMALY)) {
+      body.appendChild(renderRefusalGapCard(gap, "Заявка не сформирована"));
+    } else if (ss === S.RECORDING_FAILURE) {
+      body.appendChild(el("div", "banner banner-warn", "Запись отбракована. Повторите запись."));
+    } else if (ss === S.NORMAL) {
+      body.appendChild(el("p", "muted", "Отклонений нет — заявка не требуется."));
+    } else {
+      if (gap) body.appendChild(renderRefusalGapCard(gap, "Ограничение последнего ответа"));
       if (draftStale) body.appendChild(el("div", "banner banner-warn", "Черновик устарел после обновления базы."));
       body.appendChild(el("p", "muted", "Черновик не подготовлен."));
       if (ss === S.DIAGNOSED_ANOMALY) body.appendChild(btn("btn-primary", "Подготовить черновик", onRequestDraft, { disabled: busy }));
