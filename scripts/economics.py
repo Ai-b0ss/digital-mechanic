@@ -61,6 +61,7 @@ if not _delegate_if_shadowing_package():
     from economics.redaction import TelemetrySanitizer
     from economics.reporting import (
         render_human_report_markdown,
+        write_economics_xlsx,
         write_fleet_csv,
         write_json_artifact,
     )
@@ -106,6 +107,10 @@ if not _delegate_if_shadowing_package():
         finally:
             store.close_all()
 
+    def _is_llm_billed_attempt(attempt: AttemptRecord) -> bool:
+        """Return True for LLM-backed steps, excluding deterministic zero-LLM lexical_zero steps."""
+        return attempt.step_kind in _LLM_STEP_KINDS and attempt.usage_source != "lexical_zero"
+
     def _resolve_attempt_llm_cost(
         attempt: AttemptRecord,
         registry: PricingRegistry,
@@ -114,7 +119,9 @@ if not _delegate_if_shadowing_package():
         if attempt.usage_source in _UNKNOWN_USAGE_SOURCES:
             return None, False
 
-        if attempt.step_kind not in _LLM_STEP_KINDS:
+        if not _is_llm_billed_attempt(attempt):
+            if not attempt.accounting_complete:
+                return (float(attempt.llm_cost_usd), False) if attempt.llm_cost_usd is not None else (None, False)
             if attempt.llm_cost_usd is not None:
                 return float(attempt.llm_cost_usd), True
             return 0.0, True
@@ -186,7 +193,7 @@ if not _delegate_if_shadowing_package():
         scenarios_out: list[dict[str, Any]] = []
         for scenario_id in sorted(by_scenario):
             rows = by_scenario[scenario_id]
-            llm_rows = [r for r in rows if r.step_kind in _LLM_STEP_KINDS]
+            llm_rows = [r for r in rows if _is_llm_billed_attempt(r)]
             retry_rows = [r for r in rows if r.step_kind == "retry_correction"]
             fallback_rows = [r for r in rows if r.step_kind == "fallback_execution"]
 
@@ -195,7 +202,10 @@ if not _delegate_if_shadowing_package():
             known_embedding_tokens = 0
             known_llm_cost_usd = 0.0
             known_embedding_cost_usd = 0.0
+            known_succeeded_cost_usd = 0.0
+            known_failed_cost_usd = 0.0
             unknown_attempts = 0
+            failed_unknown_attempts = 0
             tokens_complete = True
             embedding_complete = True
             cost_complete = True
@@ -209,8 +219,10 @@ if not _delegate_if_shadowing_package():
                 is_unknown_source = row.usage_source in _UNKNOWN_USAGE_SOURCES
                 if is_unknown_source or not row.accounting_complete:
                     unknown_attempts += 1
+                    if not row.succeeded:
+                        failed_unknown_attempts += 1
 
-                if row.step_kind in _LLM_STEP_KINDS:
+                if _is_llm_billed_attempt(row):
                     if (
                         is_unknown_source
                         or not row.accounting_complete
@@ -240,9 +252,26 @@ if not _delegate_if_shadowing_package():
                     embedding_complete = False
                     cost_complete = False
 
+                row_known_cost = (llm_cost or 0.0) + (emb_cost or 0.0)
+                if row.succeeded:
+                    known_succeeded_cost_usd += row_known_cost
+                else:
+                    known_failed_cost_usd += row_known_cost
+
             accounting_complete = (
                 unknown_attempts == 0 and tokens_complete and embedding_complete and cost_complete
             )
+            succeeded_steps_count = sum(1 for r in rows if r.succeeded)
+            failed_steps_count = sum(1 for r in rows if not r.succeeded)
+            succeeded_llm_calls_count = sum(1 for r in llm_rows if r.succeeded)
+            failed_llm_calls_count = sum(1 for r in llm_rows if not r.succeeded)
+            if failed_steps_count == 0:
+                scenario_path_status = "succeeded"
+            elif succeeded_steps_count == 0:
+                scenario_path_status = "failed"
+            else:
+                scenario_path_status = "succeeded_with_retries_or_failures"
+
             known_total_cost_usd = round(known_llm_cost_usd + known_embedding_cost_usd, 8)
             total_actual_cost_usd: float | None = known_total_cost_usd if accounting_complete else None
             total_actual_cost_rub: float | None = (
@@ -262,12 +291,17 @@ if not _delegate_if_shadowing_package():
                     ),
                     "providers": sorted(providers),
                     "models": sorted(models),
+                    "scenario_path_status": scenario_path_status,
                     "total_steps": len(rows),
+                    "succeeded_steps_count": succeeded_steps_count,
+                    "failed_steps_count": failed_steps_count,
                     "llm_calls_count": len(llm_rows),
+                    "succeeded_llm_calls_count": succeeded_llm_calls_count,
+                    "failed_llm_calls_count": failed_llm_calls_count,
                     "retry_calls_count": len(retry_rows),
                     "fallback_calls_count": len(fallback_rows),
-                    "failed_steps_count": sum(1 for r in rows if not r.succeeded),
                     "unknown_accounting_attempts": unknown_attempts,
+                    "failed_unknown_accounting_attempts": failed_unknown_attempts,
                     "prompt_tokens_total": known_prompt_tokens if tokens_complete else None,
                     "completion_tokens_total": known_completion_tokens if tokens_complete else None,
                     "known_prompt_tokens": known_prompt_tokens,
@@ -280,6 +314,8 @@ if not _delegate_if_shadowing_package():
                     "query_embedding_tokens": known_embedding_tokens if embedding_complete else None,
                     "query_embedding_cost_usd": round(known_embedding_cost_usd, 8) if embedding_complete else None,
                     "llm_cost_usd": round(known_llm_cost_usd, 8) if (accounting_complete or cost_complete) else None,
+                    "known_succeeded_cost_usd": round(known_succeeded_cost_usd, 8),
+                    "known_failed_cost_usd": round(known_failed_cost_usd, 8),
                     "known_lower_bound_cost_usd": known_total_cost_usd,
                     "known_lower_bound_cost_rub": known_lb_rub,
                     "total_actual_cost_usd": total_actual_cost_usd,
@@ -304,7 +340,7 @@ if not _delegate_if_shadowing_package():
                 is_unknown = row.usage_source in _UNKNOWN_USAGE_SOURCES
                 if is_unknown or not row.accounting_complete:
                     unknown_cnt += 1
-                if step_kind in _LLM_STEP_KINDS:
+                if _is_llm_billed_attempt(row):
                     if (
                         is_unknown
                         or not row.accounting_complete
@@ -361,6 +397,8 @@ if not _delegate_if_shadowing_package():
 
         overall_complete = all(s["accounting_complete"] for s in scenarios_out)
         overall_lb_usd = round(sum(s["known_lower_bound_cost_usd"] for s in scenarios_out), 8)
+        overall_succeeded_usd = round(sum(s["known_succeeded_cost_usd"] for s in scenarios_out), 8)
+        overall_failed_usd = round(sum(s["known_failed_cost_usd"] for s in scenarios_out), 8)
         overall_actual_usd: float | None = overall_lb_usd if (scenarios_out and overall_complete) else None
 
         return {
@@ -370,6 +408,12 @@ if not _delegate_if_shadowing_package():
             "per_step_breakdown": per_step_out,
             "totals": {
                 "accounting_complete": overall_complete if scenarios_out else True,
+                "succeeded_attempts_count": sum(1 for r in attempts if r.succeeded),
+                "failed_attempts_count": sum(1 for r in attempts if not r.succeeded),
+                "succeeded_llm_attempts_count": sum(1 for r in attempts if _is_llm_billed_attempt(r) and r.succeeded),
+                "failed_llm_attempts_count": sum(1 for r in attempts if _is_llm_billed_attempt(r) and not r.succeeded),
+                "known_succeeded_cost_usd": overall_succeeded_usd,
+                "known_failed_cost_usd": overall_failed_usd,
                 "known_lower_bound_cost_usd": overall_lb_usd,
                 "known_lower_bound_cost_rub": round(registry.config.from_usd(overall_lb_usd, "RUB"), 4),
                 "total_actual_cost_usd": overall_actual_usd,
@@ -379,6 +423,9 @@ if not _delegate_if_shadowing_package():
                     else None
                 ),
                 "unknown_accounting_attempts": sum(s["unknown_accounting_attempts"] for s in scenarios_out),
+                "failed_unknown_accounting_attempts": sum(
+                    s["failed_unknown_accounting_attempts"] for s in scenarios_out
+                ),
             },
         }
 
@@ -511,10 +558,11 @@ if not _delegate_if_shadowing_package():
             lines.extend(
                 [
                     (
-                        "| Scenario ID | Steps | LLM Calls | Retries | Prompt / Completion Tok | "
-                        "Query Emb Tok / Cost | Latency (ms) | Actual Cost (USD) | Accounting Complete |"
+                        "| Scenario ID | Path | Steps (OK/Fail) | LLM Calls (OK/Fail) | Retries | "
+                        "Prompt / Completion Tok | Query Emb Tok / Cost | Latency (ms) | "
+                        "Actual Cost (USD) | Accounting Complete |"
                     ),
-                    "| --- | ---: | ---: | ---: | --- | --- | ---: | --- | :---: |",
+                    "| --- | --- | :---: | :---: | ---: | --- | --- | ---: | --- | :---: |",
                 ]
             )
             for sc in recorded_scenarios:
@@ -529,7 +577,9 @@ if not _delegate_if_shadowing_package():
                 emb_cost = _fmt_opt_usd(sc["query_embedding_cost_usd"])
                 act_cost = _fmt_opt_usd(sc["total_actual_cost_usd"], sc["known_lower_bound_cost_usd"])
                 lines.append(
-                    f"| `{sc['scenario_id']}` | {sc['total_steps']} | {sc['llm_calls_count']} | "
+                    f"| `{sc['scenario_id']}` | `{sc['scenario_path_status']}` | "
+                    f"{sc['succeeded_steps_count']} / {sc['failed_steps_count']} | "
+                    f"{sc['succeeded_llm_calls_count']} / {sc['failed_llm_calls_count']} | "
                     f"{sc['retry_calls_count']} | {tok_str} | {emb_tok} / {emb_cost} | "
                     f"{sc['total_latency_ms']} | {act_cost} | {'YES' if sc['accounting_complete'] else 'NO'} |"
                 )
@@ -638,6 +688,12 @@ if not _delegate_if_shadowing_package():
             help="Optional output path for flat fleet CSV table.",
         )
         parser.add_argument(
+            "--output-xlsx",
+            type=Path,
+            default=None,
+            help="Optional output path for 4-sheet OpenXML XLSX economics workbook (pure stdlib).",
+        )
+        parser.add_argument(
             "--stdout-format",
             choices=("markdown", "json"),
             default="markdown",
@@ -667,6 +723,8 @@ if not _delegate_if_shadowing_package():
             args.output_md.write_text(markdown, encoding="utf-8")
         if args.output_csv is not None:
             write_fleet_csv(report["fleet_report"], args.output_csv)
+        if args.output_xlsx is not None:
+            write_economics_xlsx(report, args.output_xlsx)
 
         if args.stdout_format == "json":
             print(json.dumps(report, ensure_ascii=False, indent=2))

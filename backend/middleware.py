@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import logging
 import re
@@ -23,9 +25,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from contracts.models import ApiErrorEnvelope
 from contracts.ports import StateStorePort
+from economics.redaction import TelemetrySanitizer
 
 CORRELATION_HEADER = "X-Correlation-ID"
 CHAT_TOKEN_HEADER = "X-Chat-Token"
+ACCESS_TOKEN_HEADER = "X-Access-Token"
 
 STRICT_CSP_HEADER = (
     "default-src 'self'; "
@@ -48,10 +52,17 @@ _FORBIDDEN_LOG_KEYS: frozenset[str] = frozenset(
         "sections_json",
         "chat_token",
         "x-chat-token",
+        "x-access-token",
+        "access_token",
         "authorization",
         "api_key",
         "token_secret",
         "raw_token",
+        "password",
+        "basic_auth_password",
+        "claim_a",
+        "claim_b",
+        "recommendation_text",
     }
 )
 
@@ -152,10 +163,23 @@ def sanitize_log_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             continue
         if isinstance(value, Mapping):
             clean[key] = sanitize_log_payload(value)
-        elif isinstance(value, (str, int, float, bool)) or value is None:
+        elif isinstance(value, list):
+            clean[key] = [
+                sanitize_log_payload(item)
+                if isinstance(item, Mapping)
+                else (
+                    TelemetrySanitizer.redact_text(item)
+                    if isinstance(item, str)
+                    else item
+                )
+                for item in value[:32]
+            ]
+        elif isinstance(value, str):
+            clean[key] = TelemetrySanitizer.redact_text(value)
+        elif isinstance(value, (int, float, bool)) or value is None:
             clean[key] = value
         else:
-            clean[key] = str(value)[:120]
+            clean[key] = TelemetrySanitizer.redact_text(str(value))[:120]
     return clean
 
 
@@ -210,7 +234,7 @@ class SlidingWindowRateLimiter:
 
 
 class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
-    """Attach correlation IDs, enforce per-IP rate limiting, harden headers, and emit JSON logs."""
+    """Attach correlation IDs, enforce optional access auth & per-IP rate limiting, harden headers, emit JSON logs."""
 
     def __init__(
         self,
@@ -218,10 +242,51 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
         *,
         rate_limit_per_min: int = 60,
         rate_limit_exempt_paths: frozenset[str] = frozenset({"/api/v1/health"}),
+        access_basic_user: str = "",
+        access_basic_password: str = "",
+        access_token: str = "",
+        access_auth_exempt_paths: frozenset[str] = frozenset({"/api/v1/health", "/robots.txt"}),
     ) -> None:
         super().__init__(app)
         self._limiter = SlidingWindowRateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0)
         self._exempt_paths = rate_limit_exempt_paths
+        self._access_basic_user = (access_basic_user or "").strip()
+        self._access_basic_password = access_basic_password or ""
+        self._access_token = (access_token or "").strip()
+        self._access_auth_exempt_paths = access_auth_exempt_paths
+        self._basic_enabled = bool(self._access_basic_user and self._access_basic_password)
+        self._token_enabled = bool(self._access_token)
+
+    def _is_access_authorized(self, request: Request) -> bool:
+        if not self._basic_enabled and not self._token_enabled:
+            return True
+        if request.url.path in self._access_auth_exempt_paths:
+            return True
+
+        auth_header = request.headers.get("Authorization", "")
+        if self._token_enabled:
+            x_token = request.headers.get(ACCESS_TOKEN_HEADER, "").strip()
+            if x_token and hmac.compare_digest(x_token, self._access_token):
+                return True
+            if auth_header.lower().startswith("bearer "):
+                bearer = auth_header[7:].strip()
+                if bearer and hmac.compare_digest(bearer, self._access_token):
+                    return True
+
+        if self._basic_enabled and auth_header.lower().startswith("basic "):
+            encoded = auth_header[6:].strip()
+            try:
+                decoded = base64.b64decode(encoded.encode("ascii"), validate=True).decode("utf-8")
+            except Exception:
+                return False
+            if ":" in decoded:
+                user, pwd = decoded.split(":", 1)
+                if hmac.compare_digest(user, self._access_basic_user) and hmac.compare_digest(
+                    pwd, self._access_basic_password
+                ):
+                    return True
+
+        return False
 
     async def dispatch(
         self,
@@ -238,6 +303,23 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
         client_ip = request.client.host if request.client is not None else "unknown"
 
         response: Response
+        if not self._is_access_authorized(request):
+            request.state.error_code = "ACCESS_AUTH_REQUIRED"
+            auth_headers: dict[str, str] = {}
+            if self._basic_enabled:
+                auth_headers["WWW-Authenticate"] = 'Basic realm="Digital Mechanic", charset="UTF-8"'
+            response = build_error_response(
+                status_code=401,
+                code="ACCESS_AUTH_REQUIRED",
+                message_ru="Требуется аутентификация для доступа к стенду.",
+                correlation_id=correlation_id,
+                retryable=False,
+                request_path=path,
+                extra_headers=auth_headers,
+            )
+            self._log_request(request, response.status_code, started, client_ip)
+            return response
+
         if path not in self._exempt_paths:
             allowed, retry_after = self._limiter.allow(client_ip)
             if not allowed:

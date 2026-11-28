@@ -193,14 +193,41 @@ def run_smoke_suite(
         _assert(health_resp.status_code == 200, f"GET /api/v1/health returned {health_resp.status_code}")
         health_data = health_resp.json()
         _assert(bool(health_data.get("index_version")), "Health missing index_version")
+        _assert(
+            health_data.get("status") == "ok",
+            f"Expected health status='ok', got {health_data.get('status')!r} "
+            f"(degraded_reasons={health_data.get('degraded_reasons')})",
+        )
+        _assert(health_data.get("ml_ok") is True, f"Expected ml_ok=True, got {health_data.get('ml_ok')!r}")
+        _assert(health_data.get("toir_ok") is True, f"Expected toir_ok=True, got {health_data.get('toir_ok')!r}")
+        _assert(health_data.get("llm_ok") is True, f"Expected llm_ok=True, got {health_data.get('llm_ok')!r}")
+        _assert(isinstance(health_data.get("llm"), Mapping), "Health missing sanitized llm readiness metadata")
         _assert("capabilities" in health_data and "confidence_policy" in health_data, "Health missing policy metadata")
+
+        strict_health = client.get("/api/v1/health?strict=true")
+        _assert(
+            strict_health.status_code == 200 and strict_health.json().get("status") == "ok",
+            f"Expected GET /api/v1/health?strict=true -> 200 ok, got {strict_health.status_code}",
+        )
+
+        # Verify restricted OpenAPI/Swagger routes are not publicly exposed by default.
+        for restricted_path in ("/docs", "/redoc", "/openapi.json"):
+            doc_resp = client.get(restricted_path)
+            _assert(
+                doc_resp.status_code == 404,
+                f"Expected restricted route {restricted_path} -> 404, got {doc_resp.status_code}",
+            )
 
         faults_resp = client.get("/api/v1/fault-types")
         _assert(faults_resp.status_code == 200 and faults_resp.json().get("total") == 14, "Expected 14 fault types")
         results["checks"]["health_and_catalog"] = {
             "passed": True,
             "health_status": health_data.get("status"),
+            "ml_ok": health_data.get("ml_ok"),
+            "toir_ok": health_data.get("toir_ok"),
+            "llm_ok": health_data.get("llm_ok"),
             "index_version": health_data.get("index_version"),
+            "restricted_docs_blocked": True,
         }
 
         c1_pair, warning_pair, c3_pair, g1_pair = _select_smoke_candidates(client)
@@ -484,7 +511,7 @@ def run_smoke_suite(
 
 
 @contextmanager
-def _run_local_loopback_stack() -> Any:
+def _run_local_loopback_stack(llm_health_state: dict[str, bool] | None = None) -> Any:
     """Launch self-contained loopback mock ML, mock TOiR, mock LLM, and real uvicorn API servers."""
     fixture_vehicles = json.loads(
         (_REPO_ROOT / "fixtures" / "vehicles_fixture.json").read_text(encoding="utf-8")
@@ -604,9 +631,38 @@ def _run_local_loopback_stack() -> Any:
             self.end_headers()
             self.wfile.write(body)
 
+    health_state = llm_health_state if llm_health_state is not None else {"healthy": True}
+
     class _MockLLMHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def do_GET(self) -> None:
+            if self.path in ("/v1/models", "/models"):
+                if not health_state["healthy"]:
+                    body = json.dumps({"error": {"message": "LLM backend unavailable"}}).encode("utf-8")
+                    self.send_response(503)
+                else:
+                    body = json.dumps(
+                        {"object": "list", "data": [{"id": "smoke-local-model", "object": "model"}]}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/health":
+                status_code = 200 if health_state["healthy"] else 503
+                body = json.dumps({"status": "ok" if status_code == 200 else "error"}).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
@@ -747,6 +803,43 @@ def _run_local_loopback_stack() -> Any:
                 srv.server_close()
 
 
+def _verify_degraded_llm_readiness(
+    base_url: str,
+    llm_health_state: dict[str, bool],
+    *,
+    timeout: float,
+) -> dict[str, Any]:
+    """Verify /api/v1/health reports degraded and ?strict=true returns 503 when LLM becomes unavailable."""
+    llm_health_state["healthy"] = False
+    try:
+        with httpx.Client(
+            base_url=base_url.rstrip("/"),
+            timeout=timeout,
+            trust_env=False,
+            follow_redirects=False,
+        ) as client:
+            deg_resp = client.get("/api/v1/health")
+            _assert(deg_resp.status_code == 200, f"Expected 200 on degraded /api/v1/health, got {deg_resp.status_code}")
+            deg_data = deg_resp.json()
+            _assert(
+                deg_data.get("status") == "degraded" and deg_data.get("llm_ok") is False,
+                f"Expected status='degraded' & llm_ok=False when LLM is 503, got {deg_data}",
+            )
+            strict_deg = client.get("/api/v1/health?strict=true")
+            _assert(
+                strict_deg.status_code == 503 and strict_deg.json().get("llm_ok") is False,
+                f"Expected 503 on degraded /api/v1/health?strict=true, got {strict_deg.status_code}",
+            )
+            return {
+                "passed": True,
+                "degraded_status": deg_data.get("status"),
+                "degraded_reasons": deg_data.get("degraded_reasons"),
+                "strict_http_status": strict_deg.status_code,
+            }
+    finally:
+        llm_health_state["healthy"] = True
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint running end-to-end HTTP smoke checks."""
     parser = argparse.ArgumentParser(description="Run Digital Mechanic HTTP API smoke checks.")
@@ -770,8 +863,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.local_loopback:
-            with _run_local_loopback_stack() as loopback_url:
+            llm_health_state = {"healthy": True}
+            with _run_local_loopback_stack(llm_health_state=llm_health_state) as loopback_url:
                 result = run_smoke_suite(loopback_url, timeout=args.timeout)
+                result["checks"]["degraded_llm_readiness"] = _verify_degraded_llm_readiness(
+                    loopback_url,
+                    llm_health_state,
+                    timeout=args.timeout,
+                )
         else:
             result = run_smoke_suite(args.base_url, timeout=args.timeout)
     except Exception as exc:

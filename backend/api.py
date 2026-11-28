@@ -6,11 +6,14 @@ import hmac
 import importlib
 import importlib.util
 import logging
+import os
 import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -18,8 +21,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import anyio
-from fastapi import Body, Depends, FastAPI, Header, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import Body, Depends, FastAPI, Header, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -76,6 +79,7 @@ from backend.state_store import (
     StaleDraftError,
     SubmissionConflictError,
 )
+from backend.support_events import emit_support_escalation_event
 from backend.toir_client import (
     TOiRClient,
     TOiRPayloadValidationError,
@@ -558,8 +562,104 @@ class _AppContainer:
         self._chat_locks_guard = threading.Lock()
         self._evidence_cache: dict[tuple[str, int], dict[str, EvidenceChunk]] = {}
         self._evidence_lock = threading.Lock()
+        self.support_events: deque[dict[str, Any]] = deque(maxlen=256)
         self.history_enabled = False
         self.b3_fleet_enabled = False
+
+    def probe_llm_readiness(self, *, timeout_s: float = 0.6) -> tuple[bool, dict[str, Any]]:
+        """Probe configured LLM readiness without spending generation tokens or leaking secrets."""
+        readiness_fn = getattr(self.llm_provider, "readiness_status", None)
+        if callable(readiness_fn):
+            try:
+                try:
+                    status = readiness_fn(timeout_s=timeout_s)
+                except TypeError:
+                    status = readiness_fn()
+                if isinstance(status, Mapping):
+                    ready = bool(status.get("ready", False))
+                    return ready, dict(status)
+            except Exception:
+                return False, {
+                    "ready": False,
+                    "status": "degraded",
+                    "reason": "probe_error",
+                    "provider": self.settings.dm_llm_provider,
+                    "model": self.settings.dm_llm_model,
+                }
+
+        meta: dict[str, Any] = {}
+        try:
+            raw_meta = self.llm_provider.provider_metadata()
+            if isinstance(raw_meta, Mapping):
+                meta = dict(raw_meta)
+        except Exception:
+            meta = {}
+
+        health_fn = getattr(self.llm_provider, "health_check", None)
+        if callable(health_fn):
+            try:
+                ready = bool(health_fn())
+            except Exception:
+                ready = False
+            reason = "ok" if ready else "health_check_failed"
+        else:
+            circuit_state = str(meta.get("circuit_state", "closed"))
+            ready = circuit_state != "open" and meta.get("healthy", True) is not False
+            reason = "ok" if ready else ("circuit_breaker_open" if circuit_state == "open" else "unhealthy")
+
+        return ready, {
+            "ready": ready,
+            "status": "ok" if ready else "degraded",
+            "reason": reason,
+            "provider": str(meta.get("provider", self.settings.dm_llm_provider)),
+            "model": str(meta.get("model", self.settings.dm_llm_model)),
+            "circuit_state": str(meta.get("circuit_state", "closed")),
+            "egress_allowed": True,
+            "budget_ok": True,
+        }
+
+    def emit_support_escalation(
+        self,
+        *,
+        correlation_id: str,
+        route: str,
+        chat_id: str,
+        context_version: int,
+        vehicle_id: str | None = None,
+        session_id: str | None = None,
+        engine_model: str | None = None,
+        session_state: str | None = None,
+        anomaly_type: str | None = None,
+        evidence_gap: Any = None,
+        source_conflicts: Sequence[SourceConflict] = (),
+        cited_pages: Sequence[tuple[str, int]] = (),
+        question_text: str | None = None,
+        error_codes: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        engine_group: str | None = None
+        if engine_model:
+            try:
+                engine_group = resolve_engine_group(engine_model, self.capability_port)
+            except ValueError:
+                engine_group = None
+        return emit_support_escalation_event(
+            correlation_id=correlation_id,
+            route=route,
+            chat_id=chat_id,
+            context_version=context_version,
+            vehicle_id=vehicle_id,
+            session_id=session_id,
+            engine_model=engine_model,
+            engine_group=engine_group,
+            session_state=session_state,
+            anomaly_type=anomaly_type,
+            evidence_gap=evidence_gap,
+            source_conflicts=source_conflicts,
+            cited_pages=cited_pages,
+            question_text=question_text,
+            error_codes=error_codes,
+            sink=self.support_events,
+        )
 
     def get_chat_lock(self, chat_id: str) -> threading.Lock:
         with self._chat_locks_guard:
@@ -1214,6 +1314,10 @@ def create_app(
     history_reader: HistoryReaderPort | None = None,
     orchestrator: DiagnosticOrchestrator | None = None,
     index_store: IndexStore | None = None,
+    enable_api_docs: bool | None = None,
+    access_basic_user: str | None = None,
+    access_basic_password: str | None = None,
+    access_token: str | None = None,
 ) -> FastAPI:
     """Create and wire the FastAPI HTTP application with all routes and lifespan hooks."""
     cfg = settings or get_settings()
@@ -1301,6 +1405,14 @@ def create_app(
                 "recovered_orphaned_submissions": recovered,
             }
         )
+        if cfg.dm_token_secret == "dev-only-change-me":
+            emit_http_log(
+                {
+                    "event": "insecure_default_token_secret",
+                    "remediation": "Set DM_TOKEN_SECRET to a >=32-byte random hex secret before deployment.",
+                },
+                level=logging.WARNING,
+            )
         try:
             yield
         finally:
@@ -1312,18 +1424,40 @@ def create_app(
                 evt.set()
             await anyio.to_thread.run_sync(container.close_owned_resources)
 
+    docs_enabled = (
+        enable_api_docs
+        if enable_api_docs is not None
+        else os.getenv("DM_ENABLE_API_DOCS", "").strip().lower() in {"1", "true", "yes"}
+    )
+    resolved_access_user = (
+        access_basic_user if access_basic_user is not None else os.getenv("DM_APP_BASIC_AUTH_USER", "")
+    )
+    resolved_access_password = (
+        access_basic_password if access_basic_password is not None else os.getenv("DM_APP_BASIC_AUTH_PASSWORD", "")
+    )
+    resolved_access_token = (
+        access_token if access_token is not None else os.getenv("DM_APP_ACCESS_TOKEN", "")
+    )
+
     app = FastAPI(
         title="Digital Mechanic API",
         version="1.0.0",
         lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.container = container
     app.state.active_cancel_events = container.active_cancel_events
+    app.state.support_events = container.support_events
     app.state.settings = cfg
 
     app.add_middleware(
         SecurityAndObservabilityMiddleware,
         rate_limit_per_min=cfg.dm_rate_limit_per_min,
+        access_basic_user=resolved_access_user,
+        access_basic_password=resolved_access_password,
+        access_token=resolved_access_token,
     )
     register_exception_handlers(app)
 
@@ -1351,29 +1485,57 @@ def create_app(
         return PlainTextResponse(content="User-agent: *\nDisallow: /\n", status_code=200)
 
     @app.get("/api/v1/health")
-    async def get_health() -> dict[str, Any]:
-        def _probe() -> tuple[str, bool, bool]:
+    async def get_health(
+        strict: bool = Query(default=False),
+    ) -> JSONResponse:
+        def _probe() -> tuple[str, bool, bool, bool, dict[str, Any]]:
             try:
                 idx_ver = container.current_index_version()
             except Exception:
                 idx_ver = ""
-            try:
-                ml_ok = bool(container.ml_client.health_check())
-            except Exception:
-                ml_ok = False
-            try:
-                toir_ok = bool(container.toir_client.health_check())
-            except Exception:
-                toir_ok = False
-            return idx_ver, ml_ok, toir_ok
 
-        index_version, ml_ok, toir_ok = await anyio.to_thread.run_sync(_probe)
-        overall_status = "ok" if (index_version and ml_ok and toir_ok) else "degraded"
-        return {
+            def _check_ml() -> bool:
+                try:
+                    return bool(container.ml_client.health_check())
+                except Exception:
+                    return False
+
+            def _check_toir() -> bool:
+                try:
+                    return bool(container.toir_client.health_check())
+                except Exception:
+                    return False
+
+            llm_timeout = 2.0 if strict else 0.6
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_ml = pool.submit(_check_ml)
+                fut_toir = pool.submit(_check_toir)
+                fut_llm = pool.submit(container.probe_llm_readiness, timeout_s=llm_timeout)
+                ml_ok = fut_ml.result()
+                toir_ok = fut_toir.result()
+                llm_ok, llm_status = fut_llm.result()
+            return idx_ver, ml_ok, toir_ok, llm_ok, llm_status
+
+        index_version, ml_ok, toir_ok, llm_ok, llm_status = await anyio.to_thread.run_sync(_probe)
+        degraded_reasons: list[str] = []
+        if not index_version:
+            degraded_reasons.append("index_unavailable")
+        if not ml_ok:
+            degraded_reasons.append("ml_unavailable")
+        if not toir_ok:
+            degraded_reasons.append("toir_unavailable")
+        if not llm_ok:
+            degraded_reasons.append(f"llm_{llm_status.get('reason', 'unavailable')}")
+
+        overall_status = "ok" if not degraded_reasons else "degraded"
+        body: dict[str, Any] = {
             "status": overall_status,
             "index_version": index_version,
             "ml_ok": ml_ok,
             "toir_ok": toir_ok,
+            "llm_ok": llm_ok,
+            "llm": llm_status,
+            "degraded_reasons": degraded_reasons,
             "capabilities": {
                 "history_enabled": container.history_enabled,
                 "b3_fleet_enabled": container.b3_fleet_enabled,
@@ -1381,6 +1543,8 @@ def create_app(
             },
             "confidence_policy": get_confidence_policy_metadata(cfg),
         }
+        status_code = 503 if (strict and overall_status != "ok") else 200
+        return JSONResponse(content=body, status_code=status_code)
 
     @app.get("/api/v1/vehicles")
     async def list_vehicles() -> dict[str, Any]:
@@ -1747,6 +1911,25 @@ def create_app(
                 details={"state": final_state.value, "errors": outcome.errors},
             )
 
+        diag_gap = outcome.sections.evidence_gap if outcome.sections is not None else None
+        diag_conflicts = outcome.sections.source_conflicts if outcome.sections is not None else []
+        if diag_gap is not None or diag_conflicts or final_state == SessionState.INSUFFICIENT_EVIDENCE:
+            container.emit_support_escalation(
+                correlation_id=correlation_id,
+                route="/api/v1/chats/{chat_id}/diagnose",
+                chat_id=chat_id,
+                context_version=fresh.context_version if fresh is not None else outcome.context_version,
+                vehicle_id=fresh.vehicle_id if fresh is not None else session.vehicle_id,
+                session_id=fresh.session_id if fresh is not None else session.session_id,
+                engine_model=fresh.engine_model if fresh is not None else session.engine_model,
+                session_state=final_state.value,
+                anomaly_type=outcome.ml.anomaly_type if outcome.ml is not None else None,
+                evidence_gap=diag_gap,
+                source_conflicts=diag_conflicts,
+                cited_pages=[(ev.document_id, ev.pdf_page) for ev in outcome.evidence],
+                error_codes=outcome.errors,
+            )
+
         return {
             "status": outcome.status,
             "chat_id": chat_id,
@@ -2093,6 +2276,31 @@ def create_app(
                 details={"state": final_state.value, "errors": eff_errors},
             )
 
+        msg_gap = outcome.sections.evidence_gap if outcome.sections is not None else None
+        msg_conflicts = outcome.sections.source_conflicts if outcome.sections is not None else []
+        if (
+            eff_status == "insufficient_evidence"
+            or msg_gap is not None
+            or bool(msg_conflicts)
+            or final_state == SessionState.INSUFFICIENT_EVIDENCE
+        ):
+            container.emit_support_escalation(
+                correlation_id=correlation_id,
+                route="/api/v1/chats/{chat_id}/messages",
+                chat_id=chat_id,
+                context_version=fresh.context_version if fresh is not None else outcome.context_version,
+                vehicle_id=fresh.vehicle_id if fresh is not None else session.vehicle_id,
+                session_id=fresh.session_id if fresh is not None else session.session_id,
+                engine_model=fresh.engine_model if fresh is not None else session.engine_model,
+                session_state=final_state.value,
+                anomaly_type=outcome.ml.anomaly_type if outcome.ml is not None else None,
+                evidence_gap=msg_gap,
+                source_conflicts=msg_conflicts,
+                cited_pages=[(ev.document_id, ev.pdf_page) for ev in outcome.evidence],
+                question_text=payload.content,
+                error_codes=eff_errors,
+            )
+
         return {
             "status": eff_status,
             "chat_id": chat_id,
@@ -2366,6 +2574,20 @@ def create_app(
                 "conflicts": [],
                 "correlation_id": correlation_id,
             }
+
+        container.emit_support_escalation(
+            correlation_id=correlation_id,
+            route="/api/v1/chats/{chat_id}/ticket-drafts",
+            chat_id=chat_id,
+            context_version=fresh.context_version if fresh is not None else pinned_cv,
+            vehicle_id=fresh.vehicle_id if fresh is not None else session.vehicle_id,
+            session_id=fresh.session_id if fresh is not None else session.session_id,
+            engine_model=fresh.engine_model if fresh is not None else session.engine_model,
+            session_state=final_state.value,
+            anomaly_type=pinned_ml.anomaly_type,
+            evidence_gap=draft_outcome.evidence_gap,
+            source_conflicts=draft_outcome.conflicts,
+        )
 
         return {
             "status": "insufficient_evidence",
@@ -2670,6 +2892,20 @@ def create_app(
                             expected_context_version=session.context_version,
                             active_draft_id="",
                         )
+                        container.emit_support_escalation(
+                            correlation_id=correlation_id,
+                            route="/api/v1/chats/{chat_id}/ticket-drafts/{draft_id}",
+                            chat_id=chat_id,
+                            context_version=session.context_version,
+                            vehicle_id=session.vehicle_id,
+                            session_id=session.session_id,
+                            engine_model=session.engine_model,
+                            session_state=SessionState.INSUFFICIENT_EVIDENCE.value,
+                            anomaly_type=pinned_ml.anomaly_type,
+                            evidence_gap=ver.evidence_gap or existing_gate.evidence_gap,
+                            source_conflicts=[*ver.conflicts, *pol_conflicts],
+                            error_codes=ver.error_codes,
+                        )
                         raise APIError(
                             status_code=422,
                             code="INSUFFICIENT_EVIDENCE",
@@ -2685,6 +2921,20 @@ def create_app(
                             },
                         )
                     if ver.evidence_gap is not None or ver.conflicts or pol_conflicts:
+                        container.emit_support_escalation(
+                            correlation_id=correlation_id,
+                            route="/api/v1/chats/{chat_id}/ticket-drafts/{draft_id}",
+                            chat_id=chat_id,
+                            context_version=session.context_version,
+                            vehicle_id=session.vehicle_id,
+                            session_id=session.session_id,
+                            engine_model=session.engine_model,
+                            session_state=session.state.value,
+                            anomaly_type=pinned_ml.anomaly_type,
+                            evidence_gap=ver.evidence_gap,
+                            source_conflicts=[*ver.conflicts, *pol_conflicts],
+                            error_codes=ver.error_codes,
+                        )
                         raise APIError(
                             status_code=422,
                             code="INSUFFICIENT_EVIDENCE",
@@ -3091,6 +3341,21 @@ def create_app(
                             message_ru="Доказательства черновика устарели или не подтверждены текущим индексом.",
                             retryable=False,
                             details={"error_codes": list(ver.error_codes)},
+                        )
+                    if ver.evidence_gap is not None or ver.conflicts or pol_conflicts:
+                        container.emit_support_escalation(
+                            correlation_id=correlation_id,
+                            route="/api/v1/chats/{chat_id}/ticket-drafts/{draft_id}/confirm",
+                            chat_id=chat_id,
+                            context_version=session.context_version,
+                            vehicle_id=session.vehicle_id,
+                            session_id=session.session_id,
+                            engine_model=session.engine_model,
+                            session_state=session.state.value,
+                            anomaly_type=pinned_ml.anomaly_type,
+                            evidence_gap=ver.evidence_gap,
+                            source_conflicts=[*ver.conflicts, *pol_conflicts],
+                            error_codes=ver.error_codes,
                         )
                     raise APIError(
                         status_code=422,

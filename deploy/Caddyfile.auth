@@ -1,0 +1,35 @@
+{$DM_DOMAIN} {
+    encode zstd gzip
+
+    header {
+        X-Robots-Tag "noindex, nofollow"
+        Cache-Control "no-store"
+        Referrer-Policy "no-referrer"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Permissions-Policy "geolocation=(), camera=(), payment=(), microphone=(self)"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        -Server
+    }
+
+    @blocked {
+        path /docs /docs/* /redoc /redoc/* /openapi.json /health /readyz /livez /metrics /api/v1/integrations/status /api/v1/internal/*
+    }
+
+    route {
+        respond @blocked 404
+
+        basic_auth {
+            {$DM_BASIC_AUTH_USER} {$DM_BASIC_AUTH_HASH}
+        }
+
+        reverse_proxy digital-mechanic:8000 {
+            header_up -Authorization
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 130s
+            }
+        }
+    }
+}

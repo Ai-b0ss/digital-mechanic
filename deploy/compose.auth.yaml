@@ -1,0 +1,7 @@
+services:
+  caddy:
+    environment:
+      DM_BASIC_AUTH_USER: "${DM_BASIC_AUTH_USER:?Set DM_BASIC_AUTH_USER in .env when enabling deploy/compose.auth.yaml}"
+      DM_BASIC_AUTH_HASH: "${DM_BASIC_AUTH_HASH:?Set DM_BASIC_AUTH_HASH in .env when enabling deploy/compose.auth.yaml}"
+    volumes:
+      - ./Caddyfile.auth:/etc/caddy/Caddyfile:ro
