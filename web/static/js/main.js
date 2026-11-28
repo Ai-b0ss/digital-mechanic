@@ -1,20 +1,23 @@
 import { ApiError, createApiClient } from "./api.js";
 import { renderChatTimeline, renderVerdictCard } from "./components/chat_panel.js";
+import * as I from "./components/inspection_panel.js";
 import { renderManualDrawer } from "./components/manual_drawer.js";
 import { renderTicketDrawer } from "./components/ticket_drawer.js";
 import { createVoiceController } from "./components/voice_input.js";
+import { renderEngineVisual } from "./components/engine_visual.js";
+import * as T from "./components/tgk_workspace.js";
 import * as U from "./state.js";
 
-const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{$(i).textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
+const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{const n=$(i);if(n)n.textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
 const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
 function initApp(){
-  const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack();
-  let ac=null,voice=null,fc=null;
+  const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack(),vCtx=new Map();
+  let ac=null,voice=null,fc=null,optCtrl=null,polKey="";
 
   const setAlert=(messageRu,tone="danger")=>set({alert:messageRu?{messageRu,tone}:null});
   const setOpt=(s,m)=>{U.clearNode(s);s.appendChild(el("option",{value:""},m));};
-  const syncBg=(o)=>[".skip-link","header","main"].forEach((q)=>{const n=document.querySelector(q);if(n){n.inert=o;if(o)n.setAttribute("aria-hidden","true");else n.removeAttribute("aria-hidden");}});
+  const syncBg=(o)=>[".skip-link","header","main","footer"].forEach((q)=>{const n=document.querySelector(q);if(n){n.inert=o;if(o)n.setAttribute("aria-hidden","true");else n.removeAttribute("aria-hidden");}});
   const openDrawer=(n,ref=null)=>{const ch=ds.open(n,document.activeElement instanceof HTMLElement?document.activeElement:null,ref);set({drawer:ds.current()});if(ch)$(`${n}-drawer`)?.focus();};
   const closeDrawers=()=>{
     const p=ds.close();if(!p)return;
@@ -24,12 +27,13 @@ function initApp(){
     else if(nx)$(`${nx}-drawer`)?.focus();
   };
   const openTicket=async()=>{if(!U.canOpenDraft(get()))return;openDrawer("ticket");if(!get().draft&&[S.DRAFT_READY,S.NEEDS_ACK,S.SUBMIT_FAILED].includes(get().state))await refresh();};
+  const nav=T.bindTgkNavigation({onSelectFleet:()=>optCtrl?.refresh?.(),onSwitchView:()=>voice?.cancel?.()});
 
   function render(st){
-    const sb=$("service-status");U.clearNode(sb);
-    if(!st.health)sb.appendChild(el("span","pill","Проверка..."));
-    else sb.append(el("span",`pill ${st.health.ml_ok?"ok":"danger"}`,st.health.ml_ok?"ML: готов":"ML: сбой"),el("span",`pill ${st.health.toir_ok?"ok":"danger"}`,st.health.toir_ok?"ТОиР: готов":"ТОиР: сбой"),...(st.health.index_version?[el("span","pill",`Индекс: ${st.health.index_version}`)]:[]));
-    tx("policy-chip",`Политика команды: подтверждение при уверенности < ${st.policy?.warning_threshold??0.65} или предупреждении записи`);
+    I.renderServiceStatusPills($("service-status"),st.health,st.healthErr);
+    tx("policy-chip",I.formatPolicyChipText(st.policy));
+    const pk=JSON.stringify(st.policy||{}),ps=$("policy-details-slot");
+    if(ps&&pk!==polKey){polKey=pk;U.clearNode(ps);ps.appendChild(I.renderConfidencePolicyDetails(st.policy));}
     const v=st.vehicles.find((x)=>x.vehicle_id===st.vehicleId);
     tx("meta-model",v?U.formatVehicleModel(v.model):"—");tx("meta-engine",v?v.engine_model:"—");tx("meta-group",v?v.engine_group:"—");tx("meta-sessions",v?String(v.session_count??st.sessions.length):"0");
     tx("fsm-state-badge",U.STATE_LABELS[st.state]||st.state);
@@ -41,9 +45,17 @@ function initApp(){
     $("turn-progress").hidden=!st.busy;tx("turn-progress-text",st.progress||"Запрос...");
     $("btn-cancel-turn").disabled=!kOk;$("btn-cancel-rail").hidden=!kOk;
     const a=$("global-alert");a.hidden=!st.alert;
-    if(st.alert){a.className=`alert-bar ${st.alert.tone==="warn"?"alert-warn":st.alert.tone==="info"?"alert-info":""}`.trim();tx("global-alert-text",st.alert.messageRu);}
+    if(st.alert){a.className=`alert-bar alert-strip ${st.alert.tone==="warn"?"alert-warn":st.alert.tone==="info"?"alert-info":""}`.trim();tx("global-alert-text",st.alert.messageRu);}
     renderVerdictCard($("verdict-card"),st,{onOpenDraft:openTicket,onOpenManual});
-    renderChatTimeline($("chat-timeline"),st,{onOpenManual,onOpenDraft:openTicket,onRequestDraft:createDraft});
+    T.syncHeroDiagState(st);
+    renderEngineVisual($("engine-slot"),st);
+    T.renderNextStepSlot($("next-step-slot"),st,{onOpenDraft:openTicket,onCreateDraft:createDraft,onOpenChat:()=>{$("chat-input")?.scrollIntoView?.({behavior:"smooth",block:"center"});$("chat-input")?.focus?.();},onFocusSession:()=>{$("session-select")?.focus?.();}});
+    T.renderChatVerdictBanner($("chat-verdict-banner"),st);
+    I.renderOptionalMemorySlot($("optional-memory-slot"),st.vehicleMemory);
+    T.renderLedgerSlot($("tgk-ledger-slot"),st);
+    const tl=$("chat-timeline"),ae0=document.activeElement,kid0=ae0&&tl.contains(ae0)?ae0.id:"";
+    renderChatTimeline(tl,st,{onOpenManual,onOpenDraft:openTicket,onRequestDraft:createDraft,onToggleStep:(i,c)=>I.saveScopedObservation(ss,set((p)=>({...p,checkedSteps:{...p.checkedSteps,[i]:c}}))),onOutcomeChange:(o)=>I.saveScopedObservation(ss,set((p)=>({...p,obs:{...p.obs,outcome:o}}))),onNoteChange:(n)=>I.saveScopedObservation(ss,set((p)=>({...p,obs:{...p.obs,note:n}}))),onSendObservation:sendMsg,onApplyToDraft:applyObsToDraft});
+    if(kid0){const k=$(kid0);if(k&&tl.contains(k)&&!k.disabled)k.focus();}
     syncBg(Boolean(st.drawer));
     $("drawer-backdrop").hidden=!st.drawer;$("ticket-drawer").hidden=st.drawer!=="ticket";$("manual-drawer").hidden=st.drawer!=="manual";
     if(st.drawer==="ticket"){
@@ -64,30 +76,37 @@ function initApp(){
     if(!same)fc=null;
     const sc={vehicleId:vid,sessionId:sid,draftId:nd?.draft_id??d.active_draft_id??null,state:nSt};
     const nSub=(Array.isArray(d.submissions)||d.submission!==undefined)?U.selectActiveSubmission(d.submissions,d.submission,sc):U.selectActiveSubmission(null,p.sub,sc);
-    set({vehicleId:vid,sessionId:sid,state:nSt,cv:nCv,diagnosis:d.diagnosis!=null?d.diagnosis:(hasM||nCv!==p.cv?null:p.diagnosis),messages:msgs,draft:nd,ack:nd?(same?p.ack:Boolean(nd.inspection_acknowledged)):false,warnings:Array.isArray(d.warnings)?d.warnings:p.warnings,gap:U.extractGap(d,nd),sub:nSub,subs:Array.isArray(d.submissions)?d.submissions:p.subs,ticketErr:null});
+    const ctxCh=vid!==p.vehicleId||sid!==p.sessionId||nCv!==p.cv,ob=ctxCh?I.loadScopedObservation(ss,d.chat_id||p.chatId,vid,sid,nCv):{checkedSteps:p.checkedSteps,obs:p.obs};
+    const mem=d.vehicle_memory!==undefined?d.vehicle_memory:(d.memory_summary!==undefined?d.memory_summary:(ctxCh?null:p.vehicleMemory));
+    set({vehicleId:vid,sessionId:sid,state:nSt,cv:nCv,diagnosis:d.diagnosis!=null?d.diagnosis:(hasM||nCv!==p.cv?null:p.diagnosis),messages:msgs,draft:nd,draftStale:Boolean(d.draft_stale),ack:nd?(same?p.ack:Boolean(nd.inspection_acknowledged)):false,warnings:Array.isArray(d.warnings)?d.warnings:p.warnings,gap:U.extractGap(d,nd),sub:nSub,subs:Array.isArray(d.submissions)?d.submissions:p.subs,checkedSteps:ob.checkedSteps,obs:ob.obs,vehicleMemory:mem,ticketErr:null});
     const tl=$("chat-timeline"),lm=[...tl.querySelectorAll(".msg-assistant")].at(-1);
     tl.scrollTop=lm?Math.max(0,lm.offsetTop-tl.offsetTop):tl.scrollHeight;
   }
   const refresh=async()=>{if(get().chatId)try{applyTurn(await api.getChat(get().chatId));}catch(e){if(e instanceof ApiError)setAlert(e.messageRu);}};
-
-  async function ensureChat(){
-    const sid=ss.getItem("dm_chat_id"),tok=ss.getItem("dm_chat_token");
-    if(sid&&tok){api.setToken(tok);try{const sn=await api.getChat(sid);set({chatId:sid,chatToken:tok});applyTurn(sn);return sn;}catch{ss.clear();api.setToken(null);}}
-    const c=await api.createChat();ss.setItem("dm_chat_id",c.chat_id);ss.setItem("dm_chat_token",c.chat_token);
-    set({chatId:c.chat_id,chatToken:c.chat_token,state:c.state||S.IDLE,cv:c.context_version??1});return c;
+  async function applyObsToDraft(obsText){
+    if(!obsText||!U.canOpenDraft(get()))return;
+    if(!get().draft&&get().state===S.DIAGNOSED_ANOMALY)await createDraft();else await openTicket();
+    const d=get().draft;if(d){fc=I.mergeObservationDraftForm(d,fc,obsText);render(get());}
   }
+
   async function bindSelection(v,s){
     const {chatId:c,cv}=get();if(!c||!v||!s)return;
-    setAlert(null);fc=null;ds.clear();
-    try{const d=await api.selectContext(c,v,s);set({vehicleId:v,sessionId:s,state:d?.state||S.SELECTED,cv:d?.context_version??cv+1,diagnosis:null,draft:null,ack:false,gap:null,warnings:[],sub:null,drawer:null,ticketErr:null});}catch(e){setAlert(em(e,"Ошибка выбора."));}
+    setAlert(null);fc=null;ds.clear();vCtx.set(v,s);
+    try{
+      const d=await api.selectContext(c,v,s);T.syncVehicleContexts(d?.vehicle_contexts,vCtx);
+      const hasSnap=Array.isArray(d?.messages)||d?.diagnosis!=null||d?.active_draft!==undefined;
+      if(hasSnap){set({drawer:null,ticketErr:null,warnings:[],draftStale:false,checkedSteps:{},obs:{outcome:"",note:""}});applyTurn({...d,vehicle_id:d?.vehicle_id??v,session_id:d?.session_id??s,context_version:d?.context_version??cv+1,messages:Array.isArray(d?.messages)?d.messages:[],active_draft:d?.active_draft??null,submissions:Array.isArray(d?.submissions)?d.submissions:[]});}
+      else set({vehicleId:v,sessionId:s,state:d?.state||S.SELECTED,cv:d?.context_version??cv+1,diagnosis:null,draft:null,draftStale:false,ack:false,gap:null,warnings:[],sub:null,drawer:null,checkedSteps:{},obs:{outcome:"",note:""},vehicleMemory:d?.vehicle_memory||null,ticketErr:null});
+      optCtrl?.setActiveVehicle?.(v,s);
+    }catch(e){setAlert(em(e,"Ошибка выбора."));}
   }
   async function loadSessions(v,pref=null,skip=false){
-    const sel=$("session-select");setOpt(sel,"Загрузка...");set({vehicleId:v,sessionId:null,sessions:[]});
+    const sel=$("session-select");setOpt(sel,"Загрузка...");set({vehicleId:v,sessionId:null,sessions:[],diagnosis:null});
     try{
       const ls=await api.listSessions(v);U.clearNode(sel);
       if(!ls.length){setOpt(sel,"Нет записей");return set({sessions:[],sessionId:null});}
       ls.forEach((s)=>sel.appendChild(el("option",{value:s.session_id},U.formatSessionOption(s))));
-      const ch=(pref&&ls.find((s)=>s.session_id===pref))||U.selectNewestSession(ls);
+      const want=pref||vCtx.get(v),ch=(want&&ls.find((s)=>s.session_id===want))||U.selectNewestSession(ls);
       sel.value=ch.session_id;set({sessions:ls,sessionId:ch.session_id});if(!skip)await bindSelection(v,ch.session_id);
     }catch(e){setOpt(sel,"Ошибка");setAlert(em(e,"Ошибка загрузки записей."));}
   }
@@ -118,14 +137,14 @@ function initApp(){
   async function patchDraft(b){
     const {chatId:c,draft:dr}=get();if(!c||!dr)return;
     set({ticketBusy:true,ticketErr:null});
-    try{const d=await api.patchTicketDraft(c,dr.draft_id,b),u=U.extractDraft(d)||(d?.draft_id?d:dr);fc=null;set({draft:u,state:d?.state||get().state,ack:Boolean(u.inspection_acknowledged),ticketBusy:false});}
+    try{const d=await api.patchTicketDraft(c,dr.draft_id,b),u=U.extractDraft(d)||(d?.draft_id?d:dr);fc=null;set({draft:u,state:d?.state||get().state,ack:Boolean(u.inspection_acknowledged),ticketBusy:false});T.showToast("Черновик сохранён");}
     catch(err){const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка сохранения."});set({ticketBusy:false,ticketErr:e});if(e.code==="DRAFT_VERSION_CONFLICT")await refresh();}
   }
   async function confirmDraft(b){
     const {chatId:c,draft:dr}=get();if(!c||!dr)return;
     const done=(p)=>set({ticketBusy:false,...p}),ctx={vehicle_id:dr.vehicle_id,session_id:dr.session_id,draft_id:dr.draft_id};
     set({ticketBusy:true,ticketErr:null,state:S.SUBMITTING});
-    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim();done({state:S.SUBMITTED,sub:{...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid}});}
+    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim(),sub={...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid};done({state:S.SUBMITTED,sub,subs:[...get().subs.filter((x)=>x.draft_id!==dr.draft_id),sub]});optCtrl?.refresh?.();T.showToast(`Заявка ${tid} отправлена в ТОиР`);}
     catch(err){
       const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка отправки."}),k=e.code;
       if(e.status===504||k==="TOIR_OUTCOME_UNKNOWN"||k==="SUBMISSION_OUTCOME_UNKNOWN")done({state:S.SUBMIT_UNKNOWN,sub:{...ctx,status:S.SUBMIT_UNKNOWN,error_code:k}});
@@ -142,16 +161,17 @@ function initApp(){
     try{m("loaded",{page:await api.getManualPage(doc,pg)});}catch(e){m("error",{error:e instanceof ApiError?e:new ApiError({messageRu:"Ошибка загрузки."})});}
   }
   async function loadOpt(caps){
-    if(!caps?.b3_fleet_enabled)return;
-    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,onSelectVehicle:(v)=>{$("vehicle-select").value=v;loadSessions(v);}});}catch{$("optional-fleet-slot").hidden=true;}
+    nav.syncCaps(caps);
+    if(!caps?.b3_fleet_enabled&&!caps?.history_enabled)return;
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;nav.switchView("work");return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
   }
 
-  const on=(i,ev,f)=>$(i).addEventListener(ev,f);
+  const on=(i,ev,f)=>$(i)?.addEventListener(ev,f);
   [["btn-diagnose",diagnose],["btn-open-draft",openTicket],["btn-cancel-turn",cancelTurn],["btn-cancel-rail",cancelTurn],["btn-dismiss-alert",()=>setAlert(null)],["btn-close-ticket",closeDrawers],["btn-close-manual",closeDrawers],["drawer-backdrop",closeDrawers]].forEach(([i,f])=>on(i,"click",f));
   on("vehicle-select","change",(e)=>e.target.value&&loadSessions(e.target.value));
   on("session-select","change",(e)=>e.target.value&&bindSelection(get().vehicleId,e.target.value));
   on("chat-form","submit",(e)=>{e.preventDefault();sendMsg($("chat-input").value);});
-  on("chat-input","keydown",(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendMsg($("chat-input").value);}});
+  on("chat-input","keydown",(e)=>{if(e.key==="Enter"&&!e.shiftKey){if(e.isComposing||e.keyCode===229)return;e.preventDefault();sendMsg($("chat-input").value);}});
   on("quick-prompts","click",(e)=>{const b=e.target instanceof Element?e.target.closest("[data-prompt]"):null;if(b&&!b.disabled)sendMsg(b.getAttribute("data-prompt"));});
   document.addEventListener("keydown",(e)=>{
     const cd=get().drawer;
@@ -170,14 +190,14 @@ function initApp(){
     render(get());
     try{
       const [health,vehicles]=await Promise.all([api.getHealth(),api.listVehicles()]);
-      const caps=health?.capabilities||{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy=health?.confidence_policy||{warning_threshold:0.65,min_ticket_confidence:0.0};
-      set({health,caps,policy,vehicles});
-      voice=createVoiceController({enabled:Boolean(caps.voice_enabled),buttonEl:$("btn-voice"),panelEl:$("voice-panel"),onTranscript:(t)=>{const i=$("chat-input");if(i.disabled)return;i.value=i.value?`${i.value.trim()} ${t}`:t;i.focus();},onCommand:(c)=>({diagnose:()=>{if(U.canDiagnose(get()))diagnose();},open_draft:()=>{if(U.canOpenDraft(get()))openTicket();},cancel:()=>{if(U.canCancelTurn(get(),ac!==null))cancelTurn();else voice?.cancel?.();},clear:()=>{const i=$("chat-input");if(!i.disabled){i.value="";i.focus();}}})[c]?.()});
-      const chat=await ensureChat(),vs=$("vehicle-select");U.clearNode(vs);
+      const caps=health?.capabilities||{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy=health?.confidence_policy||{warning_threshold:0.65,repeat_first_threshold:0.5,min_ticket_confidence:0};
+      set({health,healthErr:false,caps,policy,vehicles});api.listFaultTypes().then((faultTypes)=>set({faultTypes})).catch(()=>{});
+      voice=createVoiceController({enabled:Boolean(caps.voice_enabled),buttonEl:$("btn-voice"),panelEl:$("voice-panel"),...I.buildVoiceCallbacks({get,getAc:()=>ac,getVoice:()=>voice,inputEl:$("chat-input"),diagnose,openTicket,cancelTurn})});
+      const chat=await T.ensureChatWithFallback({api,ss,set,applyTurn,vCtx,caps,policy:health?.confidence_policy}),vs=$("vehicle-select");U.clearNode(vs);
       if(!vehicles.length)setOpt(vs,"Нет машин");
       else{vehicles.forEach((v)=>vs.appendChild(el("option",{value:v.vehicle_id},U.formatVehicleOption(v))));const rv=chat?.vehicle_id||chat?.session?.vehicle_id,rs=chat?.session_id||chat?.session?.session_id,iv=rv&&vehicles.some((v)=>v.vehicle_id===rv)?rv:vehicles[0].vehicle_id;vs.value=iv;await loadSessions(iv,rv?rs:null,Boolean(rv&&rs));}
       await loadOpt(caps);
-    }catch(e){setAlert(em(e,"Ошибка запуска."));}
+    }catch(e){set({healthErr:true});setAlert(em(e,"Ошибка запуска."));}
   })();
 }
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initApp);else initApp();

@@ -1,5 +1,5 @@
 const F=Object.freeze,A=Array.isArray;
-export const STATE_LABELS=F({IDLE:"Ожидание",SELECTED:"Выбрана запись",FETCHING_DIAGNOSIS:"Диагностика",NORMAL:"Норма",RECORDING_FAILURE:"Сбой записи",DIAGNOSED_ANOMALY:"Отклонение",DRAFT_READY:"Черновик готов",NEEDS_ACK:"Подтверждение",INSUFFICIENT_EVIDENCE:"Нет данных",SUBMITTING:"Отправка",SUBMITTED:"Отправлена",SUBMIT_FAILED:"Ошибка отправки",SUBMIT_UNKNOWN:"Статус неизвестен",SERVICE_ERROR:"Ошибка сервиса",CANCELLED:"Отменено",CLOSED:"Закрыто"});
+export const STATE_LABELS=F({IDLE:"Ожидание",SELECTED:"Выбрана запись",FETCHING_DIAGNOSIS:"Диагностика",NORMAL:"Норма",RECORDING_FAILURE:"Сбой записи",DIAGNOSED_ANOMALY:"Отклонение",DRAFT_READY:"Черновик готов",NEEDS_ACK:"Требуется осмотр",INSUFFICIENT_EVIDENCE:"Нет инструкции",SUBMITTING:"Отправка",SUBMITTED:"Отправлена",SUBMIT_FAILED:"Ошибка отправки",SUBMIT_UNKNOWN:"Статус неизвестен",SERVICE_ERROR:"Ошибка сервиса",CANCELLED:"Отменено",CLOSED:"Закрыто"});
 export const SESSION_STATES=F(Object.fromEntries(Object.keys(STATE_LABELS).map((s)=>[s,s])));
 const S=SESSION_STATES;
 export const CANCELLABLE_STATES=new Set([S.SELECTED,S.FETCHING_DIAGNOSIS,S.DIAGNOSED_ANOMALY,S.DRAFT_READY,S.NEEDS_ACK]);
@@ -78,7 +78,7 @@ export function createDrawerStack(){
   return{current:()=>q.at(-1)?.name||null,depth:()=>q.length,clear(){q.length=0;},open(name,opener=null,ref=null){if(q.at(-1)?.name===name)return false;const i=q.findIndex((x)=>x.name===name);if(i>=0)q.splice(i+1);else q.push({name,opener,ref});return true;},close:()=>(q.length?{closed:q.pop(),next:q.at(-1)||null}:null)};
 }
 export function createStore(init={}){
-  let cur={health:null,caps:{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy:{warning_threshold:0.65,min_ticket_confidence:0.0},vehicles:[],sessions:[],faultTypes:[],chatId:null,chatToken:null,state:S.IDLE,cv:1,vehicleId:null,sessionId:null,diagnosis:null,messages:[],draft:null,draftForm:null,warnings:[],gap:null,sub:null,subs:[],ack:false,ticketErr:null,ticketBusy:false,busy:false,progress:"",alert:null,drawer:null,manual:{status:"idle",documentId:null,pdfPage:null,quote:null,page:null,error:null},...init};
+  let cur={health:null,healthErr:false,caps:{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy:{warning_threshold:0.65,repeat_first_threshold:0.5,min_ticket_confidence:0,min_ticket_confidence_enabled:false,score_escalation_threshold:0.85},vehicles:[],sessions:[],faultTypes:[],chatId:null,chatToken:null,state:S.IDLE,cv:1,vehicleId:null,sessionId:null,diagnosis:null,messages:[],draft:null,draftStale:false,draftForm:null,warnings:[],gap:null,sub:null,subs:[],ack:false,ticketErr:null,ticketBusy:false,busy:false,progress:"",alert:null,drawer:null,checkedSteps:{},obs:{outcome:"",note:""},vehicleMemory:null,manual:{status:"idle",documentId:null,pdfPage:null,quote:null,page:null,error:null},...init};
   const s=new Set();
   return{getState:()=>cur,setState(p){cur=typeof p==="function"?p(cur):{...cur,...p};s.forEach((f)=>f(cur));return cur;},subscribe(f){s.add(f);return()=>s.delete(f);}};
 }

@@ -26,7 +26,7 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
   async function req(method,path,{body=null,auth=false,signal,confirm=false,allowArray=false}={}){
     const cid=generateCorrelationId(),headers={Accept:"application/json","X-Correlation-ID":cid};
     if(auth&&tok)headers["X-Chat-Token"]=tok;
-    const init={method,headers,signal};
+    const init={method,headers,signal,credentials:"same-origin"};
     if(body!=null){headers["Content-Type"]="application/json";init.body=JSON.stringify(body);}
     let res;
     try{res=await fetchImpl(`${baseUrl}${path}`,init);}catch(err){if(err?.name==="AbortError")throw err;throw new ApiError({status:0,code:"NETWORK_ERROR",messageRu:"Нет связи с сервером.",retryable:!confirm,correlationId:cid});}
@@ -48,10 +48,12 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
     listVehicles:()=>arr("/api/v1/vehicles","vehicles"),listSessions:(v)=>arr(`/api/v1/vehicles/${e(v)}/sessions`,"sessions"),listFaultTypes:()=>arr("/api/v1/fault-types","fault_types"),
     createChat:async()=>{const r=await req("POST","/api/v1/chats");if(typeof r.data?.chat_id!=="string"||!r.data.chat_id||typeof r.data?.chat_token!=="string"||!r.data.chat_token)throw bad(r.status,r.correlationId);tok=r.data.chat_token;return r.data;},
     getChat:(c)=>g(cp(c),true),selectContext:(c,vehicle_id,session_id)=>post(cp(c,"/select"),{vehicle_id,session_id}),
-    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content},o),
+    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content:String(content||"").normalize("NFC")},o),
     cancelTurn:(c)=>post(cp(c,"/cancel"),{}),createTicketDraft:(c,o)=>post(cp(c,"/ticket-drafts"),{},o),
     patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
     confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},
     getManualPage:async(doc,p)=>{const r=await req("GET",`/api/v1/manuals/${e(doc)}/pages/${e(String(p))}`,{auth:true});if(typeof r.data?.pdf_page!=="number"||(typeof r.data?.text!=="string"&&!Array.isArray(r.data?.tables)))throw bad(r.status,r.correlationId);return r.data;},
+    getVehicleHistory:(v,lim=5)=>{const q=new URLSearchParams({limit:String(lim)});return g(`/api/v1/vehicles/${e(v)}/history?${q}`,true);},
+    getFleetSummary:({status,engine_group,q:qry}={})=>{const sp=new URLSearchParams();if(status)sp.set("status",status);if(engine_group)sp.set("engine_group",engine_group);if(qry)sp.set("q",qry);const s=sp.toString();return g(`/api/v1/fleet/summary${s?`?${s}`:""}`,true);},
   };
 }

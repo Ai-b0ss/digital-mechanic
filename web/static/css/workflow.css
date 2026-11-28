@@ -1,0 +1,108 @@
+/* Additive UX/Voice workflow primitives (06-ux-voice contract) mapped onto TGK tokens. */
+input[type="text"],
+input[type="search"],
+input[type="url"] {
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border-radius: 3px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14.5px;
+}
+input[type="text"]:disabled,
+input[type="search"]:disabled,
+input[type="url"]:disabled {
+  background: var(--surface-alt);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+.verdict-action {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.48;
+  color: var(--text);
+}
+.step-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+  padding: 4px 0;
+}
+.step-check input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  margin-top: 2px;
+  accent-color: var(--primary);
+}
+.chip-active {
+  background: var(--primary);
+  color: var(--primary-ink);
+  border-color: var(--primary);
+}
+.chip-active:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+.tech-details {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 0;
+  background: transparent;
+  font-size: 13.5px;
+  max-width: 100%;
+}
+.tech-details summary {
+  cursor: pointer;
+  font-family: var(--font-display, 'Furore', 'Inter', sans-serif);
+  font-weight: 400;
+  font-size: 13px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  list-style: none;
+}
+.tech-details summary::-webkit-details-marker { display: none; }
+.tech-details summary::after {
+  content: '+';
+  font-family: var(--font-mono, 'IBM Plex Mono', monospace);
+  font-size: 16px;
+}
+.tech-details[open] summary::after { content: '−'; }
+.obs-box {
+  background: rgba(244, 244, 247, 0.92);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: 3px;
+  padding: 12px 14px;
+}
+.drawer-backdrop,
+.drawer-body {
+  overscroll-behavior: contain;
+}
+@media (max-width: 639px) {
+  input[type="text"],
+  input[type="search"],
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+@media (forced-colors: active) {
+  .card, .chat-panel, .pill, .verdict-badge, .banner, .btn, .btn-tgk-split, .chip-btn, .citation-pill, .drawer, .tech-details, .manual-callout-tgk, .engine-inset {
+    border: 1px solid CanvasText;
+  }
+  :focus-visible {
+    outline: 2px solid Highlight;
+  }
+}
