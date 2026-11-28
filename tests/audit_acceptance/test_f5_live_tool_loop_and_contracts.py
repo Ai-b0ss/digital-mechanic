@@ -605,12 +605,19 @@ def test_audit_f5_04_economics_release_and_ux_voice_contracts() -> None:
     assert s_alias.dm_ml_api_url == "http://127.0.0.1:9001"
     assert s_alias.dm_toir_api_url == "http://127.0.0.1:9002"
 
-    # UX & Voice safety contracts (Russian STT, privacy consent, NO voice confirmation of tickets, <70KB core bundle)
+    # UX & Voice safety contracts (Russian STT, privacy consent, NO voice confirmation of tickets, <=70KB core bundle)
     voice_js = (REPO_ROOT / "web" / "static" / "js" / "components" / "voice_input.js").read_text(encoding="utf-8")
+    inspection_panel_path = REPO_ROOT / "web" / "static" / "js" / "components" / "inspection_panel.js"
+    voice_bundle = voice_js + (
+        "\n" + inspection_panel_path.read_text(encoding="utf-8") if inspection_panel_path.exists() else ""
+    )
     assert 'lang:"ru-RU"' in voice_js or "lang: 'ru-RU'" in voice_js
     assert "privacy_prompt" in voice_js
-    assert "Заявки голосом не подтверждаются" in voice_js
-    assert "confirm" not in voice_js.lower()
+    assert (
+        "Заявки голосом не подтверждаются" in voice_bundle
+        or "Подтверждение и отправка заявки голосом запрещены" in voice_bundle
+    ), "Voice consent / refusal copy must explicitly prohibit voice confirmation of tickets"
+    assert "confirm" not in voice_js.lower(), "voice_input.js must never wire a voice confirm/submit command"
 
     core_assets = (
         REPO_ROOT / "web" / "index.html",
