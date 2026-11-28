@@ -1167,7 +1167,9 @@ def test_t_sec_05_xss_escaping_and_zero_unsafe_dom_sinks() -> None:
         r"\bnew\s+Function\b",
         r"javascript:",
     )
-    for js_path in JS_ASSET_PATHS:
+    all_js_paths = sorted((WEB_DIR / "static" / "js").rglob("*.js"))
+    assert len(all_js_paths) >= len(JS_ASSET_PATHS) + 1
+    for js_path in all_js_paths:
         content = js_path.read_text(encoding="utf-8")
         for pattern in unsafe_patterns:
             assert re.search(pattern, content) is None, f"Unsafe sink {pattern} found in {js_path.name}"
@@ -1336,3 +1338,414 @@ def test_submission_scoping_warning_scoping_and_action_state_guards() -> None:
     assert result["diagnoseWhileSubmitting"] is False
     assert result["openDraftInNormal"] is False
     assert result["openDraftInDiagnosed"] is True
+
+
+def test_voice_capability_https_permissions_and_blocked_submit_safety() -> None:
+    """Voice enforces HTTPS/policy capability checks, permission denial fallback, and blocks voice submit."""
+    result = _run_node_module(
+        """
+        const {
+          createVoiceController,
+          inspectVoiceCapability,
+          isBlockedVoiceSubmitCommand,
+          matchVoiceCommand,
+          probeMicrophonePermission,
+        } = await import(JS_ROOT + "components/voice_input.js");
+
+        // 1. Insecure HTTP context blocks dictation and shows Russian HTTPS fallback on click.
+        const btnHttp = document.createElement("button");
+        const panelHttp = document.createElement("div");
+        const httpEvents = [];
+        const ctrlHttp = createVoiceController({
+          enabled: true, buttonEl: btnHttp, panelEl: panelHttp,
+          win: { isSecureContext: false, SpeechRecognition: class {} },
+          onEvent: (e) => httpEvents.push(e),
+        });
+        ctrlHttp.trigger();
+
+        // 2. Permissions-Policy: microphone=() blocks dictation and explains policy fallback.
+        const btnPol = document.createElement("button");
+        const panelPol = document.createElement("div");
+        const ctrlPol = createVoiceController({
+          enabled: true, buttonEl: btnPol, panelEl: panelPol,
+          win: { isSecureContext: true, SpeechRecognition: class {} },
+          doc: { permissionsPolicy: { allowsFeature: (f) => f !== "microphone" } },
+        });
+        ctrlPol.trigger();
+
+        // 3. Denied microphone permission fails gracefully to Russian text fallback.
+        let startedWhenDenied = false;
+        class DeniedCheckRec { start() { startedWhenDenied = true; } abort() {} }
+        const deniedEvents = [];
+        const btnDenied = document.createElement("button");
+        const panelDenied = document.createElement("div");
+        const deniedWin = {
+          isSecureContext: true,
+          SpeechRecognition: DeniedCheckRec,
+          navigator: { permissions: { query: async () => ({ state: "denied" }) } },
+        };
+        const probedState = await probeMicrophonePermission(deniedWin);
+        const ctrlDenied = createVoiceController({
+          enabled: true, buttonEl: btnDenied, panelEl: panelDenied, win: deniedWin,
+          onEvent: (e) => deniedEvents.push(e),
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        ctrlDenied.acceptPrivacy();
+
+        // 4. Emulated SpeechRecognition blocks imperative submit/confirm phrases (and survives onend).
+        let lastRec = null;
+        class FakeRec {
+          constructor() { lastRec = this; }
+          start() { this.onstart?.(); }
+          abort() { this.onend?.(); }
+        }
+        const subEvents = [];
+        const transcripts = [];
+        const commands = [];
+        const panelSub = document.createElement("div");
+        const ctrlSub = createVoiceController({
+          enabled: true, buttonEl: document.createElement("button"), panelEl: panelSub,
+          win: { isSecureContext: true, SpeechRecognition: FakeRec },
+          onTranscript: (t) => transcripts.push(t),
+          onCommand: (c) => commands.push(c),
+          onEvent: (e) => subEvents.push(e),
+        });
+        ctrlSub.acceptPrivacy();
+        lastRec.onresult({
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "Подтверди и отправь заявку в ТОиР" } }],
+        });
+        lastRec.onend();
+
+        const blockedPhrases = [
+          "отправь заявку в тоир",
+          "подтверди заявку",
+          "подтвердить и отправить черновик",
+          "заявку в тоир отправь",
+        ];
+        const allowedQuestions = [
+          "Как отправить заявку в ТОиР?",
+          "Можно ли подтвердить заявку без осмотра?",
+        ];
+
+        console.log(JSON.stringify({
+          httpCap: ctrlHttp.capability,
+          httpBtnHidden: btnHttp.hidden,
+          httpPanelText: panelHttp.textContent,
+          httpEvents: httpEvents.map((e) => e.reason),
+          polCap: ctrlPol.capability,
+          polPanelText: panelPol.textContent,
+          probedState,
+          startedWhenDenied,
+          deniedErrCode: deniedEvents.find((e) => e.type === "error")?.errorCode || null,
+          deniedPanelText: panelDenied.textContent,
+          subEventTypes: subEvents.map((e) => e.type),
+          subPanelAfterEnd: panelSub.textContent,
+          subPanelHiddenAfterEnd: panelSub.hidden,
+          transcripts,
+          commands,
+          allBlocked: blockedPhrases.every((p) => isBlockedVoiceSubmitCommand(p) && matchVoiceCommand(p) === null),
+          questionsNotBlocked: allowedQuestions.every((q) => !isBlockedVoiceSubmitCommand(q)),
+          readyCap: inspectVoiceCapability({
+            enabled: true,
+            win: { isSecureContext: true, webkitSpeechRecognition: FakeRec },
+          }),
+        }));
+        """
+    )
+
+    assert result["httpCap"]["canDictate"] is False
+    assert result["httpCap"]["reason"] == "insecure_context"
+    assert result["httpBtnHidden"] is False
+    assert "HTTPS" in result["httpPanelText"]
+    assert result["polCap"]["reason"] == "policy_blocked"
+    assert "Permissions-Policy" in result["polPanelText"]
+    assert result["probedState"] == "denied"
+    assert result["startedWhenDenied"] is False
+    assert result["deniedErrCode"] == "not-allowed"
+    assert "текст" in result["deniedPanelText"].lower()
+    assert "submit_blocked" in result["subEventTypes"]
+    assert result["subPanelHiddenAfterEnd"] is False
+    assert "голосом запрещены" in result["subPanelAfterEnd"].lower()
+    assert result["transcripts"] == []
+    assert result["commands"] == []
+    assert result["allBlocked"] is True
+    assert result["questionsNotBlocked"] is True
+    assert result["readyCap"]["canDictate"] is True
+
+
+def test_full_confidence_policy_russian_verdict_tech_details_and_honest_statuses() -> None:
+    """Full confidence policy (<0.50/<0.65/bad/>=0.85), Russian signal labels, tech details, honest statuses."""
+    result = _run_node_module(
+        """
+        const { createStore, SESSION_STATES } = await import(JS_ROOT + "state.js");
+        const { renderVerdictCard } = await import(JS_ROOT + "components/chat_panel.js");
+        const {
+          formatPolicyChipText,
+          renderConfidencePolicyDetails,
+          renderServiceStatusPills,
+        } = await import(JS_ROOT + "components/inspection_panel.js");
+
+        const chipDefault = formatPolicyChipText({
+          warning_threshold: 0.65, repeat_first_threshold: 0.50, min_ticket_confidence: 0.0,
+        });
+        const chipStrict = formatPolicyChipText({
+          warning_threshold: 0.65, repeat_first_threshold: 0.50,
+          min_ticket_confidence: 0.50, min_ticket_confidence_enabled: true,
+        });
+        const detailsEl = renderConfidencePolicyDetails({
+          warning_threshold: 0.65, repeat_first_threshold: 0.50,
+          min_ticket_confidence: 0.0, score_escalation_threshold: 0.85,
+        });
+
+        const renderV = (patch) => {
+          const box = document.createElement("div");
+          renderVerdictCard(box, createStore(patch).getState(), {});
+          const pills = box.findAll((n) => n.className.includes("pill")).map((n) => n.textContent);
+          const tech = box.find((n) => n.dataset.technicalDetails === "verdict");
+          const warn = box.find((n) => n.dataset.roleWarning === "confidence");
+          return {
+            text: box.textContent, pills, hasTech: Boolean(tech),
+            techText: tech?.textContent || "", warnText: warn?.textContent || "",
+          };
+        };
+
+        const low048 = renderV({
+          state: SESSION_STATES.NEEDS_ACK,
+          vehicleId: "P227BB78",
+          sessionId: "S-0117",
+          vehicles: [{ vehicle_id: "P227BB78", engine_model: "ЯМЗ-536", engine_group: "G2" }],
+          diagnosis: {
+            status: "anomaly", signal_quality: "warning", anomaly_score: 0.68,
+            confidence: 0.48, anomaly_type: "F09", anomaly_title: "Турбокомпрессор, наддув",
+            description: "Свист на впуске", model_version: "mock-v1",
+          },
+        });
+        const goodAnom = renderV({
+          state: SESSION_STATES.DIAGNOSED_ANOMALY,
+          diagnosis: {
+            status: "anomaly", signal_quality: "good", anomaly_score: 0.76,
+            confidence: 0.73, anomaly_type: "F08",
+            anomaly_title: "Дизельная топливоподача", model_version: "mock-v1",
+          },
+        });
+        const svcErr = renderV({ state: SESSION_STATES.SERVICE_ERROR });
+        const cancelled = renderV({ state: SESSION_STATES.CANCELLED });
+        const stale = renderV({ state: SESSION_STATES.SELECTED, draftStale: true });
+
+        const sbMissingIdx = document.createElement("div");
+        renderServiceStatusPills(sbMissingIdx, { ml_ok: true, toir_ok: true, index_version: "" }, false);
+        const sbErr = document.createElement("div");
+        renderServiceStatusPills(sbErr, null, true);
+
+        console.log(JSON.stringify({
+          chipDefault,
+          chipStrict,
+          detailsText: detailsEl.textContent,
+          low048,
+          goodAnom,
+          svcErrText: svcErr.text,
+          cancelledText: cancelled.text,
+          staleText: stale.text,
+          missingIdxText: sbMissingIdx.textContent,
+          sbErrText: sbErr.textContent,
+        }));
+        """
+    )
+
+    assert "0.50" in result["chipDefault"] and "0.65" in result["chipDefault"]
+    assert "плохой сигнал" in result["chipDefault"]
+    assert "заявка блокируется" in result["chipStrict"]
+    for token in ("0.50", "0.65", "0.85", "не меняет срочность", "Плохая запись", "прямой цитате запрета"):
+        assert token in result["detailsText"], f"Missing policy detail {token!r}"
+    assert "Сигнал: предупреждение" in result["low048"]["pills"]
+    assert all("good" not in p and "warning" not in p and "bad" not in p for p in result["low048"]["pills"])
+    assert "Сигнал: хороший" in result["goodAnom"]["pills"]
+    assert result["low048"]["hasTech"] is True
+    assert "mock-v1" in result["low048"]["techText"] and "ЯМЗ-536" in result["low048"]["techText"]
+    assert "0.50" in result["low048"]["warnText"] and "повторите запись" in result["low048"]["warnText"].lower()
+    assert "Ошибка сервиса" in result["svcErrText"]
+    assert "Отменено" in result["cancelledText"]
+    assert "устарел" in result["staleText"].lower()
+    assert "Индекс: отсутствует" in result["missingIdxText"]
+    assert "Сервис: недоступен" in result["sbErrText"]
+
+
+def test_actionable_checks_observations_refusals_manual_a11y_and_contracts() -> None:
+    """Actionable step checks, mechanic observations, NFC ticket coordination, useful refusals, and IME/CSS a11y."""
+    main_js = (WEB_DIR / "static" / "js" / "main.js").read_text(encoding="utf-8")
+    assert "isComposing" in main_js and "229" in main_js
+    workflow_css = (WEB_DIR / "static" / "css" / "workflow.css").read_text(encoding="utf-8")
+    assert "forced-colors:active" in workflow_css
+    assert "overscroll-behavior:contain" in workflow_css
+    assert "font-size:16px" in workflow_css
+
+    result = _run_node_module(
+        """
+        const { createStore, SESSION_STATES } = await import(JS_ROOT + "state.js");
+        const { renderChatTimeline } = await import(JS_ROOT + "components/chat_panel.js");
+        const { renderTicketDrawer } = await import(JS_ROOT + "components/ticket_drawer.js");
+        const { renderManualDrawer } = await import(JS_ROOT + "components/manual_drawer.js");
+        const {
+          formatObservationForChat,
+          renderOptionalMemorySlot,
+          renderRefusalGapCard,
+        } = await import(JS_ROOT + "components/inspection_panel.js");
+
+        const ref = {
+          document_id: "G1-YAMZ236M2-OP", manual: "236-3902150-Б РЭ",
+          pdf_page: 37, verbatim_quote: "Проверить метки.",
+        };
+        const checks = [
+          {
+            text: "Проверить совпадение меток привода ТНВД", references: [ref],
+            item_kind: "check", required_conditions: ["двигатель остановлен"],
+          },
+          {
+            text: "Проверить давление начала впрыскивания форсунок", references: [ref],
+            item_kind: "check", required_conditions: [],
+          },
+        ];
+        const st = createStore({
+          chatId: "c-1", vehicleId: "M333YK47", sessionId: "S-0005", cv: 2,
+          state: SESSION_STATES.DIAGNOSED_ANOMALY,
+          diagnosis: {
+            status: "anomaly", signal_quality: "warning", anomaly_score: 0.76,
+            confidence: 0.48, anomaly_type: "F08", anomaly_title: "Дизельная топливоподача",
+          },
+          checkedSteps: { 0: true },
+          obs: { outcome: "marks_matched", note: "Метки совпали, но стук сохраняется" },
+          messages: [{
+            message_id: 1, role: "assistant", context_version: 2, content: "Анализ",
+            sections: {
+              observations: ["Отклонение F08."], engineering_hypotheses: ["Износ распылителей."],
+              manual_checks: checks, manual_repair_actions: [], citations: [ref],
+              limitations: ["Требуется очная дефектовка."], source_conflicts: [], evidence_gap: null,
+            },
+          }],
+        }).getState();
+
+        const tl = document.createElement("div");
+        let sentObs = "";
+        let toggled = null;
+        renderChatTimeline(tl, st, {
+          onToggleStep: (i, v) => { toggled = { i, v }; },
+          onSendObservation: (txt) => { sentObs = txt; },
+          onOutcomeChange: () => {},
+          onNoteChange: () => {},
+          onApplyToDraft: () => {},
+        });
+        const stepCbs = tl.findAll((n) => n.tagName === "INPUT" && n.attributes.type === "checkbox");
+        stepCbs[1].checked = true;
+        stepCbs[1].dispatch("change");
+        const nonClearance = tl.find((n) => n.dataset.nonClearanceNotice === "true");
+        const sendObsBtn = tl.find((n) => n.id === "btn-send-observation");
+        sendObsBtn.dispatch("click");
+        const sectionOrder = tl.findAll((n) => Boolean(n.dataset.section)).map((n) => n.dataset.section);
+
+        // Ticket drawer: repeat-first <0.50 notice + insert observation + NFC PATCH normalization
+        const draft = {
+          draft_id: "d-obs", draft_version: 1, version_hash: "e".repeat(64), context_version: 2,
+          chat_id: "c-1", vehicle_id: "M333YK47", session_id: "S-0005", anomaly_type: "F08",
+          conclusion: "Подозрение на F08.", urgency: "medium",
+          urgency_rationale: {
+            urgency: "medium", operational_meaning: "плановое ТО", base_fault_urgency: "medium",
+            score_adjustment_note: "", explicit_dispatch_prohibition: false, prohibition_reference: null,
+          },
+          operations: ["Проверить форсунки"], operation_evidence: checks, spare_parts: [], references: [ref],
+          can_submit: true, requires_ack: true, inspection_acknowledged: false, human_edited: false, evidence_gap: null,
+        };
+        const td = document.createElement("div");
+        let patched = null;
+        renderTicketDrawer(
+          td,
+          { ...st, state: SESSION_STATES.NEEDS_ACK, draft },
+          { onPatchDraft: (p) => { patched = p; } },
+        );
+        const repeatBanner = td.find((n) => n.dataset.repeatFirst === "true");
+        const insertObsBtn = td.find((n) => n.id === "btn-insert-obs-draft");
+        insertObsBtn.dispatch("click");
+        const concEl = td.find((n) => n.id === "draft-conclusion");
+        concEl.value = concEl.value + " " + "е\\u0308мкость"; // NFD Cyrillic ё
+        const confirmBtnAfterInsert = td.find((n) => n.id === "btn-confirm-ticket");
+        const saveBtn = td.find((n) => n.tagName === "BUTTON" && n.textContent === "Сохранить изменения");
+        saveBtn.dispatch("click");
+
+        // Refusal card & Manual drawer Russian extraction mode + table caption
+        const gapEl = renderRefusalGapCard({
+          reason_code: "PHYSICALLY_IMPOSSIBLE",
+          engine_model: "ЗМЗ-5234.10",
+          checked_documents: ["G3-ZMZ5234-REP"],
+          recommendation_text: "Проверьте соответствие записи карточке ТС.",
+          off_product_defectoscopy_suggested: true,
+        });
+        const md = document.createElement("div");
+        renderManualDrawer(md, {
+          status: "loaded", documentId: "G1-YAMZ236M2-OP", pdfPage: 37, quote: "Проверить метки.",
+          page: {
+            document_id: "G1-YAMZ236M2-OP", manual_citation: "236-3902150-Б РЭ", engine_group: "G1",
+            pdf_page: 37, text: "Текст страницы.", extraction_mode: "ocr",
+            tables: [{ headers: ["Параметр"], rows: [["Значение"]] }],
+          },
+        }, {});
+        const caption = md.find((n) => n.tagName === "CAPTION");
+
+        // Optional memory slot (XSS-safe + hidden when null)
+        const memSlot = document.createElement("section");
+        renderOptionalMemorySlot(memSlot, null);
+        const hiddenWhenNull = memSlot.hidden;
+        renderOptionalMemorySlot(
+          memSlot,
+          { summary_ru: "Ранее: S-0001 норма", recent_events: ["<script>xss</script>"] },
+        );
+        const memScripts = memSlot.findAll((n) => n.tagName === "SCRIPT").length;
+
+        console.log(JSON.stringify({
+          stepCbCount: stepCbs.length,
+          toggled,
+          hasNonClearance: Boolean(nonClearance),
+          sentObs,
+          sectionOrder,
+          hasRepeatBanner: Boolean(repeatBanner),
+          confirmDisabledAfterInsert: confirmBtnAfterInsert.disabled,
+          patchedConclusion: patched?.conclusion || "",
+          patchedIsNFC: patched?.conclusion === patched?.conclusion?.normalize("NFC"),
+          gapText: gapEl.textContent,
+          manualText: md.textContent,
+          captionText: caption?.textContent || "",
+          hiddenWhenNull,
+          memHiddenWhenSet: memSlot.hidden,
+          memScripts,
+          chatFmtSample: formatObservationForChat({
+            checks, checkedSteps: { 0: true }, outcome: "confirmed", note: "Течь",
+          }),
+        }));
+        """
+    )
+
+    assert result["stepCbCount"] == 2
+    assert result["toggled"] == {"i": 1, "v": True}
+    assert result["hasNonClearance"] is True
+    assert "Метки/нормы совпали" in result["sentObs"]
+    assert "без снятия сигнала" in result["sentObs"]
+    assert result["sectionOrder"] == [
+        "observations",
+        "warnings",
+        "engineering_hypotheses",
+        "manual_checks",
+        "citations",
+        "limitations",
+    ]
+    assert result["hasRepeatBanner"] is True
+    assert result["confirmDisabledAfterInsert"] is True
+    assert "ёмкость" in result["patchedConclusion"] and result["patchedIsNFC"] is True
+    assert "ЗМЗ-5234.10 РК (G3-ZMZ5234-REP)" in result["gapText"]
+    assert "вне продукта" in result["gapText"].lower()
+    assert "Распознавание (OCR)" in result["manualText"]
+    assert "ocr" not in result["manualText"].lower().replace("(ocr)", "")
+    assert "Таблица, стр. 37" in result["captionText"]
+    assert result["hiddenWhenNull"] is True
+    assert result["memHiddenWhenSet"] is False
+    assert result["memScripts"] == 0
+    assert "Дефект подтверждён осмотром" in result["chatFmtSample"]

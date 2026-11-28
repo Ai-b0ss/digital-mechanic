@@ -48,7 +48,7 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
     listVehicles:()=>arr("/api/v1/vehicles","vehicles"),listSessions:(v)=>arr(`/api/v1/vehicles/${e(v)}/sessions`,"sessions"),listFaultTypes:()=>arr("/api/v1/fault-types","fault_types"),
     createChat:async()=>{const r=await req("POST","/api/v1/chats");if(typeof r.data?.chat_id!=="string"||!r.data.chat_id||typeof r.data?.chat_token!=="string"||!r.data.chat_token)throw bad(r.status,r.correlationId);tok=r.data.chat_token;return r.data;},
     getChat:(c)=>g(cp(c),true),selectContext:(c,vehicle_id,session_id)=>post(cp(c,"/select"),{vehicle_id,session_id}),
-    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content},o),
+    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content:String(content||"").normalize("NFC")},o),
     cancelTurn:(c)=>post(cp(c,"/cancel"),{}),createTicketDraft:(c,o)=>post(cp(c,"/ticket-drafts"),{},o),
     patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
     confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},

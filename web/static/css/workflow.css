@@ -1,0 +1,13 @@
+input[type="text"]{width:100%;min-height:44px;padding:9px 11px;border-radius:6px;border:1px solid var(--control-border);background:var(--surface);color:var(--text);font:inherit;font-size:14px}
+input[type="text"]:disabled{background:var(--surface-alt);color:var(--muted);cursor:not-allowed}
+.verdict-action{margin:0;font-size:13.5px}
+.step-check{display:flex;align-items:flex-start;gap:8px;min-height:44px;cursor:pointer}
+.step-check input[type="checkbox"]{width:22px;height:22px;flex:0 0 22px;margin-top:2px;accent-color:var(--primary)}
+.chip-active{background:var(--primary);color:var(--primary-ink);border-color:var(--primary)}
+.chip-active:hover:not(:disabled){background:var(--primary-hover)}
+.tech-details{border:1px solid var(--border);border-radius:6px;padding:4px 10px;background:var(--surface);font-size:13px;max-width:100%}
+.tech-details summary{cursor:pointer;font-weight:600;color:var(--info-text);min-height:44px;display:flex;align-items:center}
+.obs-box{background:var(--surface-alt);border-color:var(--control-border)}
+.drawer-backdrop,.drawer-body{overscroll-behavior:contain}
+@media(max-width:639px){input[type="text"],select,textarea{font-size:16px}}
+@media(forced-colors:active){.card,.chat-panel,.pill,.verdict-badge,.banner,.btn,.chip-btn,.citation-pill,.drawer,.tech-details{border:1px solid CanvasText}:focus-visible{outline:2px solid Highlight}}

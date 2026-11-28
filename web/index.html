@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
 <title>Цифровой механик — диагностика двигателей</title>
-<link rel="stylesheet" href="/static/css/app.css">
+<link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/workflow.css">
 </head>
 <body>
 <a class="skip-link" href="#chat-timeline">К диалогу</a>
 <header class="app-header"><div class="header-main">
 <div class="brand"><span class="brand-mark" aria-hidden="true">ЦМ</span><div class="grow"><h1>Цифровой механик</h1><p class="muted">Диагностика двигателей и ТОиР</p></div></div>
-<div class="header-meta"><div id="service-status" class="row" aria-live="polite"><span class="pill">Подключение...</span></div><div id="policy-chip" class="policy-chip">Политика команды: подтверждение при уверенности &lt; 0.65 или предупреждении записи</div></div>
+<div class="header-meta"><div id="service-status" class="row" aria-live="polite"><span class="pill">Подключение...</span></div><div id="policy-chip" class="policy-chip">Политика: плохой сигнал — повтор записи; &lt; 0.50 — сначала повторить запись; подтверждение при уверенности &lt; 0.65 или предупреждении записи</div><div id="policy-details-slot"></div></div>
 </div></header>
 <main class="workspace">
 <aside class="stack" aria-label="Выбор машины и записи"><section class="card">
@@ -20,9 +20,11 @@
 <div class="row actions"><button id="btn-diagnose" type="button" class="btn btn-primary" disabled>Проверить запись</button><button id="btn-open-draft" type="button" class="btn btn-secondary" disabled>Черновик заявки</button><button id="btn-cancel-rail" type="button" class="btn btn-danger" hidden>Отменить</button></div>
 </section>
 <section id="verdict-card" class="card stack" aria-live="polite" aria-label="Вердикт"></section>
+<section id="optional-memory-slot" class="card" hidden aria-label="Память по машине"></section>
 <section id="optional-fleet-slot" class="card" hidden aria-label="Сводка парка"></section>
 </aside>
 <section class="chat-panel" aria-label="Диалог">
+<h2 class="sr-only">Рабочий диалог</h2>
 <div id="global-alert" class="alert-bar" role="alert" hidden><div id="global-alert-text" class="alert-text"></div><button id="btn-dismiss-alert" type="button" class="btn-icon" aria-label="Скрыть">×</button></div>
 <div id="turn-progress" class="turn-progress" role="status" aria-live="polite" hidden><div class="brand"><span class="spinner" aria-hidden="true"></span><span id="turn-progress-text">Диагностика...</span></div><button id="btn-cancel-turn" type="button" class="btn btn-danger">Отменить</button></div>
 <div id="chat-timeline" class="timeline" role="log" aria-live="polite" tabindex="-1"></div>
