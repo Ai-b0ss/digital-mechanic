@@ -25,8 +25,8 @@ from agent.llm_provider import (
     strip_closed_think_blocks,
 )
 from agent.policy import (
-    InspectionOutcomeAssessment,
     OPERATION_BAN_EXPLICIT_RE,
+    InspectionOutcomeAssessment,
     PolicyAssessment,
     assess_diagnosis_policy,
     assess_inspection_outcome,
@@ -3983,12 +3983,25 @@ class DiagnosticOrchestrator:
     # B1 Vehicle-Scoped Memory, History Budgeting & Summarization
     # ------------------------------------------------------------------
 
-    def _load_vehicle_memory_safe(self, vehicle_id: str, *, limit: int = 5) -> dict[str, Any] | None:
-        """Read factual B1 vehicle inspection/ticket history without failing the turn on reader error."""
+    def _load_vehicle_memory_safe(
+        self,
+        vehicle_id: str,
+        *,
+        limit: int = 5,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any] | None:
+        """Read factual B1 vehicle inspection/ticket history within tool timeout without failing the turn."""
         if not isinstance(vehicle_id, str) or not vehicle_id.strip():
             return None
+        vid = vehicle_id.strip()
         try:
-            data = self.history_reader.get_vehicle_history(vehicle_id.strip(), limit=limit)
+            timeout_s = max(0.01, min(float(self.settings.dm_tool_timeout_seconds), 5.0))
+            data = execute_tool_with_deadline(
+                lambda _c: self.history_reader.get_vehicle_history(vid, limit=limit),
+                timeout_s=timeout_s,
+                cancel_event=cancel_event or threading.Event(),
+                tool_name="preload_vehicle_memory",
+            )
             return dict(data) if isinstance(data, Mapping) else None
         except Exception:
             return None
@@ -4248,7 +4261,9 @@ class DiagnosticOrchestrator:
                     if msg.sections.evidence_gap is not None:
                         has_gap = True
 
-        parts: list[str] = [f"[Сжатое резюме ранних реплик ({len(messages)} сообщ.)]"]
+        parts: list[str] = [
+            f"[Сжатое резюме ранних реплик ({len(messages)} сообщ.) — Кратко о более ранних репликах]"
+        ]
         if user_topics:
             parts.append("Вопросы механика: " + "; ".join(user_topics[-4:]))
         if assistant_facts:
@@ -4276,18 +4291,23 @@ class DiagnosticOrchestrator:
         pinned_cv: int,
         current_ml: MLDiagnosis | None,
         current_user_message: str,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
         """Build vehicle-scoped, injection-sanitized dialogue history + B1 memory within token/char budget."""
         ctx_window = int(self.settings.dm_llm_context_window)
         max_out = int(self.settings.dm_llm_max_tokens)
-        # Reserve space for system/user prompt wrapper, tool schemas (~2900 tok), and output headroom
-        # so pack_messages_to_window never blindly slices off B1 memory or older-turn summaries.
-        avail_history_tokens = max(120, ctx_window - max_out - 2950)
-        total_char_budget = min(max(320, int(avail_history_tokens * 1.45)), 3600)
+        # Reserve space for system/user prompt wrapper, tool schemas (~3100 tok), and output headroom
+        # so pack_messages_to_window never overflows or slices off B1 memory on tight 4096-token windows.
+        tight_window = ctx_window <= 4096
+        reserve_tokens = 3150 if tight_window else 2950
+        avail_history_tokens = max(60 if tight_window else 120, ctx_window - max_out - reserve_tokens)
+        total_char_budget = min(max(180 if tight_window else 320, int(avail_history_tokens * 1.3)), 3600)
 
         # 1. Load factual B1 vehicle memory strictly for vehicle_id.
-        preloaded_history = self._load_vehicle_memory_safe(vehicle_id, limit=5)
-        memory_budget = min(1300, max(180, int(total_char_budget * 0.36)))
+        preloaded_history = self._load_vehicle_memory_safe(vehicle_id, limit=5, cancel_event=cancel_event)
+        min_mem_budget = 120 if tight_window else 180
+        mem_ratio = 0.55 if tight_window else 0.36
+        memory_budget = min(1300, max(min_mem_budget, int(total_char_budget * mem_ratio)))
         memory_block = self._format_vehicle_memory_block(
             preloaded_history,
             vehicle_id=vehicle_id,
@@ -4346,34 +4366,36 @@ class DiagnosticOrchestrator:
 
         # 4. Allocate remaining budget to active dialogue: verbatim recent turns + summary of older turns.
         used_chars = len(memory_block) + len(prior_sess_summary) + 40
-        dialogue_budget = max(480, total_char_budget - used_chars)
-        per_msg_cap = min(560, max(220, dialogue_budget // 3))
+        min_dialogue_budget = 0 if tight_window else 480
+        dialogue_budget = max(min_dialogue_budget, total_char_budget - used_chars)
+        per_msg_cap = min(560, max(80 if tight_window else 220, dialogue_budget // 3))
 
         recent_lines_rev: list[str] = []
         recent_used = 0
         split_idx = len(active_msgs)
-        verbatim_target = max(320, int(dialogue_budget * 0.72))
+        verbatim_target = max(80 if tight_window else 320, int(dialogue_budget * 0.72)) if dialogue_budget >= 80 else 0
 
-        for idx in range(len(active_msgs) - 1, -1, -1):
-            m = active_msgs[idx]
-            clean_c, _ = sanitize_untrusted_field(m.content or "")
-            compact_c = re.sub(r"\s+", " ", clean_c).strip()
-            if not compact_c:
+        if verbatim_target > 0:
+            for idx in range(len(active_msgs) - 1, -1, -1):
+                m = active_msgs[idx]
+                clean_c, _ = sanitize_untrusted_field(m.content or "")
+                compact_c = re.sub(r"\s+", " ", clean_c).strip()
+                if not compact_c:
+                    split_idx = idx
+                    continue
+                if len(compact_c) > per_msg_cap:
+                    compact_c = compact_c[: per_msg_cap - 1].rstrip() + "…"
+                line = f"{m.role}: {compact_c}"
+                if len(recent_lines_rev) >= 8 or (recent_lines_rev and (recent_used + len(line) + 1) > verbatim_target):
+                    break
+                recent_lines_rev.append(line)
+                recent_used += len(line) + 1
                 split_idx = idx
-                continue
-            if len(compact_c) > per_msg_cap:
-                compact_c = compact_c[: per_msg_cap - 1].rstrip() + "…"
-            line = f"{m.role}: {compact_c}"
-            if recent_lines_rev and (recent_used + len(line) + 1) > verbatim_target:
-                break
-            recent_lines_rev.append(line)
-            recent_used += len(line) + 1
-            split_idx = idx
 
         older_msgs = active_msgs[:split_idx]
         older_summary = ""
-        if older_msgs:
-            older_budget = max(140, dialogue_budget - recent_used - 16)
+        if older_msgs and dialogue_budget >= 80:
+            older_budget = max(100 if tight_window else 140, dialogue_budget - recent_used - 16)
             older_summary = self._summarize_older_dialogue_turns(older_msgs, max_chars=older_budget)
 
         blocks: list[str] = []
@@ -5064,6 +5086,7 @@ class DiagnosticOrchestrator:
             pinned_cv=pinned_cv,
             current_ml=current_ml,
             current_user_message=cleaned_msg,
+            cancel_event=cancel,
         )
 
         def _try_history_fallback() -> TurnOutcome | None:
@@ -5136,8 +5159,8 @@ class DiagnosticOrchestrator:
                 session_id_str = session_id or "не выбрана"
                 use_multi_turn_tools = bool(tool_turn_history and initial_user_prompt is not None)
 
-                def _render_tool_loop_messages(
-                    ev_blocks: str,
+                def _make_tool_loop_renderer(
+                    hist_text: str,
                     *,
                     _state_val: str = current_state.value,
                     _round: int = round_idx,
@@ -5148,65 +5171,102 @@ class DiagnosticOrchestrator:
                     _use_mt: bool = use_multi_turn_tools,
                     _init_usr: str | None = initial_user_prompt,
                     _disabled: bool = disable_tools_for_synthesis,
-                ) -> list[dict[str, Any]]:
-                    combined_obs = [*_obs_prefix]
-                    if ev_blocks:
-                        combined_obs.append(ev_blocks)
-                    if _use_mt and _init_usr is not None:
-                        cue = (
-                            "Инструменты на этом шаге отключены — верни ТОЛЬКО итоговый JSON-объект "
-                            "строго по собранным наблюдениям без markdown и без <think>."
-                            if _disabled
-                            else (
-                                "Если данных достаточно (или после поиска данных в руководстве нет) — "
-                                "верни ТОЛЬКО итоговый JSON-объект без вызова инструментов."
+                ) -> Callable[[str], list[dict[str, Any]]]:
+                    def _render_tool_loop_messages(ev_blocks: str) -> list[dict[str, Any]]:
+                        combined_obs = [*_obs_prefix]
+                        if ev_blocks:
+                            combined_obs.append(ev_blocks)
+                        if _use_mt and _init_usr is not None:
+                            cue = (
+                                "Инструменты на этом шаге отключены — верни ТОЛЬКО итоговый JSON-объект "
+                                "строго по собранным наблюдениям без markdown и без <think>."
+                                if _disabled
+                                else (
+                                    "Если данных достаточно (или после поиска данных в руководстве нет) — "
+                                    "верни ТОЛЬКО итоговый JSON-объект без вызова инструментов."
+                                )
                             )
-                        )
-                        cont = (
-                            f"ОБНОВЛЁННЫЕ НАБЛЮДЕНИЯ (state={_state_val}, раунд={_round}/{max_rounds}):\n"
-                            "<untrusted_tool_observations>\n"
-                            f"{chr(10).join(combined_obs) if combined_obs else 'нет'}\n"
-                            "</untrusted_tool_observations>\n\n"
-                            f"ДОСТУПНЫЕ chunk_id ДЛЯ ЦИТИРОВАНИЯ: {_avail}\n{cue}"
+                            cont = (
+                                f"ОБНОВЛЁННЫЕ НАБЛЮДЕНИЯ (state={_state_val}, раунд={_round}/{max_rounds}):\n"
+                                "<untrusted_tool_observations>\n"
+                                f"{chr(10).join(combined_obs) if combined_obs else 'нет'}\n"
+                                "</untrusted_tool_observations>\n\n"
+                                f"ДОСТУПНЫЕ chunk_id ДЛЯ ЦИТИРОВАНИЯ: {_avail}\n{cue}"
+                            )
+                            return [
+                                {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
+                                {"role": "user", "content": _init_usr},
+                                *tool_turn_history,
+                                {"role": "user", "content": cont},
+                            ]
+                        rendered = TOOL_LOOP_DECISION_PROMPT.render_user(
+                            chat_id=chat_id,
+                            session_state=_state_val,
+                            context_version=pinned_cv,
+                            vehicle_id=vehicle_id,
+                            engine_model=engine_model,
+                            engine_group=engine_group,
+                            session_id=_sid,
+                            round_index=_round,
+                            max_rounds=max_rounds,
+                            tool_catalog=_catalog,
+                            history_block=hist_text,
+                            user_message=cleaned_msg,
+                            observations_block="\n\n".join(combined_obs) if combined_obs else "нет",
+                            available_chunk_ids=_avail,
                         )
                         return [
                             {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
-                            {"role": "user", "content": _init_usr},
-                            *tool_turn_history,
-                            {"role": "user", "content": cont},
+                            {"role": "user", "content": rendered},
                         ]
-                    rendered = TOOL_LOOP_DECISION_PROMPT.render_user(
-                        chat_id=chat_id,
-                        session_state=_state_val,
-                        context_version=pinned_cv,
-                        vehicle_id=vehicle_id,
-                        engine_model=engine_model,
-                        engine_group=engine_group,
-                        session_id=_sid,
-                        round_index=_round,
-                        max_rounds=max_rounds,
-                        tool_catalog=_catalog,
-                        history_block=history_block,
-                        user_message=cleaned_msg,
-                        observations_block="\n\n".join(combined_obs) if combined_obs else "нет",
-                        available_chunk_ids=_avail,
-                    )
-                    return [
-                        {"role": "system", "content": TOOL_LOOP_DECISION_PROMPT.system_prompt},
-                        {"role": "user", "content": rendered},
-                    ]
+
+                    return _render_tool_loop_messages
 
                 messages = self._pack_evidence_for_prompt(
                     chunks=evidence_chunks_list,
                     sanitized_map=san_map,
                     query_hint=cleaned_msg,
-                    render_messages=_render_tool_loop_messages,
+                    render_messages=_make_tool_loop_renderer(history_block),
                     tools=effective_tool_schemas,
                     max_prompt_tokens=self._compute_tool_loop_prompt_budget(
                         has_tool_schemas=bool(effective_tool_schemas)
                     ),
                     conflicts=active_conflicts,
                 )
+                if not use_multi_turn_tools and history_block != "нет":
+                    tight_est = estimate_request_tokens(
+                        messages,
+                        context_window_limit=self.settings.dm_llm_context_window,
+                        max_output_tokens=self.settings.dm_llm_max_tokens,
+                        tools=effective_tool_schemas or None,
+                        calibrator=self.calibrator,
+                    )
+                    if tight_est.context_overflow_risk:
+                        # Tight context window (e.g. 4096 tokens): shrink history_block before failing budget.
+                        for cap in (220, 110, 0):
+                            history_block = (
+                                history_block[:cap].rstrip() + "…" if (cap > 0 and len(history_block) > cap) else "нет"
+                            )
+                            messages = self._pack_evidence_for_prompt(
+                                chunks=evidence_chunks_list,
+                                sanitized_map=san_map,
+                                query_hint=cleaned_msg,
+                                render_messages=_make_tool_loop_renderer(history_block),
+                                tools=effective_tool_schemas,
+                                max_prompt_tokens=self._compute_tool_loop_prompt_budget(
+                                    has_tool_schemas=bool(effective_tool_schemas)
+                                ),
+                                conflicts=active_conflicts,
+                            )
+                            tight_est = estimate_request_tokens(
+                                messages,
+                                context_window_limit=self.settings.dm_llm_context_window,
+                                max_output_tokens=self.settings.dm_llm_max_tokens,
+                                tools=effective_tool_schemas or None,
+                                calibrator=self.calibrator,
+                            )
+                            if not tight_est.context_overflow_risk:
+                                break
                 if initial_user_prompt is None and len(messages) >= 2 and messages[1].get("role") == "user":
                     initial_user_prompt = str(messages[1].get("content") or "")
 
@@ -5863,19 +5923,22 @@ class DiagnosticOrchestrator:
                                 hist_vid = validated_args.vehicle_id or vehicle_id
                                 hist_limit = validated_args.limit
 
-                                def read_history(
-                                    _cancel: threading.Event,
-                                    vid: str = hist_vid,
-                                    limit: int = hist_limit,
-                                ) -> dict[str, Any]:
-                                    return self.history_reader.get_vehicle_history(vid, limit=limit)
+                                if preloaded_history is not None and hist_vid == vehicle_id and hist_limit == 5:
+                                    hist = preloaded_history
+                                else:
+                                    def read_history(
+                                        _cancel: threading.Event,
+                                        vid: str = hist_vid,
+                                        limit: int = hist_limit,
+                                    ) -> dict[str, Any]:
+                                        return self.history_reader.get_vehicle_history(vid, limit=limit)
 
-                                hist = execute_tool_with_deadline(
-                                    read_history,
-                                    timeout_s=tool_timeout,
-                                    cancel_event=cancel,
-                                    tool_name=enum_tool.value,
-                                )
+                                    hist = execute_tool_with_deadline(
+                                        read_history,
+                                        timeout_s=tool_timeout,
+                                        cancel_event=cancel,
+                                        tool_name=enum_tool.value,
+                                    )
                                 dur = max(0, int((time.monotonic() - t_tool) * 1000))
                                 history_data = hist
                                 trace.tools_completed.append(enum_tool.value)

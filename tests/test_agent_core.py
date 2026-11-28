@@ -910,8 +910,9 @@ def test_t_pol_09_policy_ignores_injection_and_multiline_excerpt_sanitization() 
 
 
 def test_t_pol_10_capability_matrix_all_7_impossible_sessions_and_not_covered() -> None:
-    """T-POL-10: full 13-pair impossible matrix (incl. G1+F11) & NOT_COVERED block with ManualEvidenceGap & 0 LLM."""
-    assert len(PHYSICALLY_IMPOSSIBLE_PAIRS) == 13
+    """T-POL-10: full 14-pair impossible matrix (incl. G1+F11, G3+F14) & 6-pair NOT_COVERED block with 0 LLM."""
+    assert len(PHYSICALLY_IMPOSSIBLE_PAIRS) == 14
+    assert len(NOT_COVERED_PAIRS) == 6
     cap = FakeCapabilityPort()
 
     # All 7 official impossible fleet sessions:

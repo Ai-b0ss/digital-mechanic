@@ -566,24 +566,23 @@ def build_openai_tool_schemas(authorized_tools: Sequence[ToolName]) -> list[dict
     """Build strict OpenAI-compatible function tool definitions limited to authorized_tools."""
     descriptions: dict[ToolName, str] = {
         ToolName.GET_ML_DIAGNOSIS: (
-            "Fetch current ML acoustic diagnosis result (status, fault code, score, confidence, signal quality) "
-            "for the pinned vehicle and session."
+            "Fetch current ML diagnosis (status, fault code, score, confidence, signal quality) "
+            "for the pinned vehicle/session."
         ),
         ToolName.SEARCH_MANUAL_EVIDENCE: (
-            "Search verified maintenance/repair manuals strictly for the pinned engine model to find procedures, "
-            "tolerances, clearances, torques, pressures, causes, or operation rules."
+            "Search verified manuals for the pinned engine model "
+            "(procedures, clearances, torques, pressures, causes, bans)."
         ),
         ToolName.RESOLVE_EXACT_SPEC: (
-            "Retrieve an exact PDF page by (document_id, pdf_page) or run a targeted numeric specification/table "
-            "lookup (spec_query) strictly within the pinned engine group."
+            "Retrieve exact PDF page by (document_id, pdf_page) or targeted spec/table lookup "
+            "(spec_query) in the pinned group."
         ),
         ToolName.GET_VEHICLE_HISTORY: (
-            "Retrieve chronological past acoustic check sessions, anomaly score dynamics, and previously submitted "
-            "TOiR tickets for the pinned vehicle."
+            "Retrieve past acoustic check sessions, anomaly score dynamics, and submitted TOiR tickets "
+            "for the pinned vehicle."
         ),
         ToolName.PREPARE_TICKET_DRAFT: (
-            "Prepare and deterministically verify a non-committing TOiR defectoscopy ticket draft for mechanic "
-            "review. Never submits to TOiR."
+            "Prepare and verify a non-committing TOiR ticket draft for mechanic review. Never submits to TOiR."
         ),
     }
     schemas: list[dict[str, Any]] = []

@@ -1112,7 +1112,17 @@ def test_f6_auth_deploy_overlay_and_release_checklist() -> None:
 
     for p in (caddy_auth, compose_auth):
         assert p.is_file()
-        assert b"\r" not in p.read_bytes(), f"{p.name} must use LF line endings"
+        rel_posix = p.relative_to(REPO_ROOT).as_posix()
+        git_blob = subprocess.run(
+            ["git", "cat-file", "-p", f"HEAD:{rel_posix}"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        if git_blob.returncode == 0:
+            assert b"\r" not in git_blob.stdout, f"Committed Git blob for {rel_posix} must use LF line endings"
+        if os.name != "nt":
+            assert b"\r" not in p.read_bytes(), f"{p.name} must use LF line endings"
 
     caddy_text = caddy_auth.read_text(encoding="utf-8")
     assert caddy_text.count("{") == caddy_text.count("}")

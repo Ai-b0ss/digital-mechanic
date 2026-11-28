@@ -450,8 +450,16 @@ export function renderOptionalMemorySlot(slot, memory) {
     return;
   }
   const summary = String(memory.summary_ru || memory.summary || "").trim();
-  const items = Array.isArray(memory.recent_events) ? memory.recent_events : [];
-  if (!summary && !items.length) {
+  const rawEvents = Array.isArray(memory.recent_events) ? memory.recent_events : [];
+  const compNotes = Array.isArray(memory.comparison_notes) ? memory.comparison_notes : [];
+  const items = rawEvents.length ? rawEvents : compNotes;
+  const tickets = Array.isArray(memory.submitted_tickets) ? memory.submitted_tickets : [];
+  const ticketSummary =
+    !summary && !items.length && tickets.length
+      ? `Ранее отправленные заявки ТОиР: ${tickets.map((t) => t?.external_ticket_id || t?.submission_id || "").filter(Boolean).slice(-3).join(", ")}`
+      : "";
+  const finalSummary = summary || ticketSummary;
+  if (!finalSummary && !items.length) {
     slot.hidden = true;
     return;
   }
@@ -459,7 +467,7 @@ export function renderOptionalMemorySlot(slot, memory) {
   slot.append(
     ...[
       el("h2", null, "Память по ТС"),
-      summary ? el("p", "op-text", summary) : null,
+      finalSummary ? el("p", "op-text", finalSummary) : null,
       items.length ? el("ul", "plain-list", items.slice(0, 5).map((x) => el("li", null, String(x)))) : null,
     ].filter(Boolean),
   );

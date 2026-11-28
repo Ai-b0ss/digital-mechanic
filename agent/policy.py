@@ -56,11 +56,12 @@ _FAULT_UNIT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "F14": ("цеп", "грм", "гидронатяжител", "натяжител", "башмак", "успокоител", "звездочк"),
 }
 
-# 13 architectural engine-group / fault-code pairs that are physically impossible:
+# 14 architectural engine-group / fault-code pairs that are physically impossible:
 #   - Diesel G1/G2 + petrol/chain faults (F12, F13, F14): 6 pairs
 #   - Petrol G3/G4 + diesel/turbo faults (F08, F09): 4 pairs
 #   - Naturally aspirated G1 + turbo (F09): 1 pair
 #   - Non-EGR G1/G4 + EGR (F11): 2 pairs (G3 ZMZ-5234.10 supports EGR in its manual)
+#   - Gear-driven OHV G3 (ZMZ-5234.10) + timing chain/hydraulic tensioner (F14): 1 pair
 PHYSICALLY_IMPOSSIBLE_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
     {
         ("G1", "F12"),
@@ -71,6 +72,7 @@ PHYSICALLY_IMPOSSIBLE_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
         ("G2", "F14"),
         ("G3", "F08"),
         ("G3", "F09"),
+        ("G3", "F14"),
         ("G4", "F08"),
         ("G4", "F09"),
         ("G1", "F09"),
@@ -81,6 +83,7 @@ PHYSICALLY_IMPOSSIBLE_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
 
 NOT_COVERED_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
     {
+        ("G2", "F06"),
         ("G3", "F10"),
         ("G4", "F10"),
         ("G2", "F07"),
@@ -736,6 +739,7 @@ def assess_inspection_outcome(
     text = (mechanic_report or "").strip()
     fault_code = (ml.anomaly_type or "").strip().upper() if (ml is not None and ml.anomaly_type) else None
     engine_label = f" двигателя {engine_model}" if engine_model else ""
+    focus: tuple[str, ...]
 
     if text and _TIMING_MARKS_MISMATCH_RE.search(text):
         focus = (

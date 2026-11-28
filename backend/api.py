@@ -249,6 +249,8 @@ class CreateDraftRequest(BaseModel):
     conclusion: str | None = Field(default=None, max_length=1000)
     operations: list[str] | None = Field(default=None, max_length=12)
     spare_parts: list[str] | None = Field(default=None, max_length=16)
+    inspection_confirmed: bool = False
+    inspection_note: str | None = Field(default=None, max_length=1000)
 
 
 class PatchDraftRequest(BaseModel):
@@ -3533,6 +3535,8 @@ def create_app(
                             candidate_conclusion=req.conclusion,
                             candidate_operations=req.operations,
                             candidate_spare_parts=req.spare_parts,
+                            inspection_confirmed=req.inspection_confirmed,
+                            inspection_note=req.inspection_note,
                             correlation_id=correlation_id,
                             cancel_event=local_cancel,
                         ),
