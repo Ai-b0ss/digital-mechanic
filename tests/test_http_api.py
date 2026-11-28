@@ -14,7 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agent.llm_provider import LLMTimeoutError
@@ -427,13 +429,18 @@ def test_t_api_01_health_capabilities_voice_toggle_csp_and_robots(tmp_path: Path
 
         audit = ScriptAudit()
         audit.feed(root.text)
-        assert audit.scripts == [{"type": "module", "src": "/static/js/main.js"}]
+        assert len(audit.scripts) == 1 and audit.scripts[0]["type"] == "module"
+        script_src = audit.scripts[0]["src"]
+        assert script_src is not None
+        script_url = urlsplit(script_src)
+        assert not script_url.scheme and not script_url.netloc
+        assert script_url.path == "/static/js/main.js"
         assert not audit.inline_code
         directives = {
             directive.strip() for directive in root.headers["Content-Security-Policy"].split(";")
         }
         assert "script-src 'self'" in directives
-        module = client.get("/static/js/main.js")
+        module = client.get(script_src)
         assert module.status_code == 200
         assert "javascript" in module.headers["content-type"]
 
@@ -537,6 +544,76 @@ def test_t_api_02_catalog_sessions_chat_auth_and_context_switch(tmp_path: Path) 
 # ---------------------------------------------------------------------------
 # T-API-03: Diagnose, Messages, Correlation ID, Canonical Doc ID & Rate Limit
 # ---------------------------------------------------------------------------
+
+
+def test_workspace_rejects_stale_context_before_running_actions(tmp_path: Path) -> None:
+    app, ml, toir, llm, _ = _build_test_app(tmp_path)
+    with TestClient(app) as client:
+        chat_id, headers = _create_and_select(client)
+        chat_url = f"/api/v1/chats/{chat_id}"
+        stale_version = client.get(chat_url, headers=headers).json()["context_version"]
+        selected = client.post(
+            f"{chat_url}/select",
+            json={"vehicle_id": "SYN-002", "session_id": "SYN-S-0005"},
+            headers=headers,
+        )
+        assert selected.status_code == 200, selected.text
+        current_version = selected.json()["context_version"]
+        assert current_version > stale_version
+        for route, payload in [
+            ("diagnose", {}),
+            ("messages", {"content": "Что с предыдущей машиной?"}),
+            ("ticket-drafts", {}),
+            ("cancel", {}),
+        ]:
+            stale = client.post(
+                f"{chat_url}/{route}",
+                json=payload,
+                headers={**headers, "X-Context-Version": str(stale_version)},
+            )
+            assert stale.status_code == 409, stale.text
+            assert stale.json()["code"] == "CONTEXT_VERSION_CONFLICT"
+        assert ml.calls == llm.calls == toir.payloads == []
+        snapshot = client.get(chat_url, headers=headers).json()
+        assert snapshot["state"] == "SELECTED" and snapshot["messages"] == []
+        assert (snapshot["vehicle_id"], snapshot["session_id"]) == ("SYN-002", "SYN-S-0005")
+        outcome = client.post(
+            f"{chat_url}/diagnose", headers={**headers, "X-Context-Version": str(current_version)}
+        )
+        assert outcome.status_code == 200, outcome.text
+        assert ml.calls == [("SYN-002", "SYN-S-0005")]
+
+
+def test_workspace_rechecks_context_at_diagnosis_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_diagnosis = DiagnosticOrchestrator.run_diagnosis
+
+    def _switch_before_worker_turn(self: DiagnosticOrchestrator, chat_id: str, **kwargs: Any) -> TurnOutcome:
+        selected = self.state_store.get_chat_session(chat_id)
+        assert selected is not None
+        self.state_store.select_vehicle_context(
+            chat_id,
+            vehicle_id="SYN-002",
+            session_id="SYN-S-0005",
+            engine_model="ЯМЗ-536",
+            expected_context_version=selected.context_version,
+        )
+        return run_diagnosis(self, chat_id, **kwargs)
+
+    monkeypatch.setattr(DiagnosticOrchestrator, "run_diagnosis", _switch_before_worker_turn)
+    app, ml, _, _, _ = _build_test_app(tmp_path)
+    with TestClient(app) as client:
+        chat_id, headers = _create_and_select(client)
+        chat_url = f"/api/v1/chats/{chat_id}"
+        version = client.get(chat_url, headers=headers).json()["context_version"]
+        diagnosis = client.post(f"{chat_url}/diagnose", headers={**headers, "X-Context-Version": str(version)})
+        assert diagnosis.status_code == 409, diagnosis.text
+        assert diagnosis.json()["code"] == "CONTEXT_VERSION_CONFLICT"
+        snapshot = client.get(chat_url, headers=headers).json()
+        assert (snapshot["vehicle_id"], snapshot["session_id"]) == ("SYN-002", "SYN-S-0005")
+        assert snapshot["state"] == "SELECTED"
+        assert ml.calls == []
 
 
 def test_t_api_03_diagnose_messages_correlation_doc_id_parity_and_rate_limit(tmp_path: Path) -> None:

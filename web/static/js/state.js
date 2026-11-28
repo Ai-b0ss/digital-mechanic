@@ -70,9 +70,9 @@ export function selectActiveSubmission(subs,one,{vehicleId:v=null,sessionId:s=nu
   return ok(one)?one:null;
 }
 
-export const canDiagnose=(x)=>!x.busy&&x.state!==S.SUBMITTING&&Boolean(x.chatId&&x.vehicleId&&x.sessionId);
+export const canDiagnose=(x)=>!x.busy&&!x.ticketBusy&&x.state!==S.SUBMITTING&&Boolean(x.chatId&&x.vehicleId&&x.sessionId);
 export const canOpenDraft=(x)=>x.state!==S.SUBMITTING&&Boolean(x.draft||x.gap||DRAFT_STATES.has(x.state));
-export const canSendChat=(x)=>!x.busy&&x.state!==S.SUBMITTING&&Boolean(x.chatId&&x.vehicleId)&&CHAT_ALLOWED_STATES.has(x.state);
+export const canSendChat=(x)=>!x.busy&&!x.ticketBusy&&x.state!==S.SUBMITTING&&Boolean(x.chatId&&x.vehicleId&&x.sessionId)&&CHAT_ALLOWED_STATES.has(x.state);
 export const canCancelTurn=(x,ab=false)=>x.state!==S.SUBMITTING&&Boolean(x.busy||ab)&&(CANCELLABLE_STATES.has(x.state)||ab);
 
 export function createDrawerStack(){

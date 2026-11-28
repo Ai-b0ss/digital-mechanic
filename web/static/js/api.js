@@ -1,5 +1,11 @@
 import { UNKNOWN_SUBMIT_TEXT } from "./state.js";
 
+export const CHAT_CONTENT_LIMIT = 4000;
+// Same edge whitespace as Python str.strip() in the message validator.
+const CHAT_EDGE_WHITESPACE = /^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+export const normalizeChatContent = (raw) => String(raw ?? "").replace(CHAT_EDGE_WHITESPACE, "").normalize("NFC");
+export const chatContentLength = (content) => [...content].length;
+
 const CM={UNAUTHORIZED:"Сессия недействительна.",FORBIDDEN:"Доступ запрещён.",MANUAL_PAGE_NOT_CITED:"Страница не цитировалась.",WARNING_ACK_REQUIRED:"Подтвердите осмотр.",DRAFT_VERSION_CONFLICT:"Черновик обновлён.",DUPLICATE_SUBMISSION:"Заявка уже отправлена.",SUBMISSION_OUTCOME_UNKNOWN:UNKNOWN_SUBMIT_TEXT,TOIR_OUTCOME_UNKNOWN:UNKNOWN_SUBMIT_TEXT,TOIR_REJECTED:"ТОиР отклонил заявку.",INSUFFICIENT_EVIDENCE:"Недостаточно данных в руководстве.",CANCEL_NOT_ALLOWED_DURING_SUBMIT:"Отмена при отправке запрещена.",TURN_TIMEOUT:"Таймаут операции. Повторите.",DRAFT_TIMEOUT:"Таймаут черновика. Повторите.",INVALID_RESPONSE:"Некорректный ответ сервера.",BUDGET_EXHAUSTED:"Лимит модели исчерпан.",LLM_UNAVAILABLE:"Модель недоступна.",NOT_FOUND:"Не найдено."};
 const SM={401:CM.UNAUTHORIZED,403:CM.FORBIDDEN,404:CM.NOT_FOUND,409:"Конфликт состояния.",422:"Ошибка проверки.",429:"Слишком много запросов.",502:CM.TOIR_REJECTED,503:CM.LLM_UNAVAILABLE,504:CM.TURN_TIMEOUT};
 
@@ -23,9 +29,10 @@ const bad=(status,cid,retryable=true,msg=CM.INVALID_RESPONSE)=>new ApiError({sta
 
 export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
   let tok=null;
-  async function req(method,path,{body=null,auth=false,signal,confirm=false,allowArray=false}={}){
+  async function req(method,path,{body=null,auth=false,signal,confirm=false,allowArray=false,contextVersion}={}){
     const cid=generateCorrelationId(),headers={Accept:"application/json","X-Correlation-ID":cid};
     if(auth&&tok)headers["X-Chat-Token"]=tok;
+    if(contextVersion!=null)headers["X-Context-Version"]=String(contextVersion);
     const init={method,headers,signal,credentials:"same-origin"};
     if(body!=null){headers["Content-Type"]="application/json";init.body=JSON.stringify(body);}
     let res;
@@ -48,8 +55,8 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
     listVehicles:()=>arr("/api/v1/vehicles","vehicles"),listSessions:(v)=>arr(`/api/v1/vehicles/${e(v)}/sessions`,"sessions"),listFaultTypes:()=>arr("/api/v1/fault-types","fault_types"),
     createChat:async()=>{const r=await req("POST","/api/v1/chats");if(typeof r.data?.chat_id!=="string"||!r.data.chat_id||typeof r.data?.chat_token!=="string"||!r.data.chat_token)throw bad(r.status,r.correlationId);tok=r.data.chat_token;return r.data;},
     getChat:(c)=>g(cp(c),true),selectContext:(c,vehicle_id,session_id)=>post(cp(c,"/select"),{vehicle_id,session_id}),
-    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content:String(content||"").normalize("NFC")},o),
-    cancelTurn:(c)=>post(cp(c,"/cancel"),{}),createTicketDraft:(c,b={},o={})=>post(cp(c,"/ticket-drafts"),b&&typeof b==="object"&&!("signal" in b)?b:{},b&&"signal" in b?b:o),
+    diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content:normalizeChatContent(content)},o),
+    cancelTurn:(c,o)=>post(cp(c,"/cancel"),{},o),createTicketDraft:(c,b={},o={})=>post(cp(c,"/ticket-drafts"),b&&typeof b==="object"&&!("signal" in b)?b:{},b&&"signal" in b?b:o),
     patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
     confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},
     getManualPage:async(doc,p)=>{const r=await req("GET",`/api/v1/manuals/${e(doc)}/pages/${e(String(p))}`,{auth:true});if(typeof r.data?.pdf_page!=="number"||(typeof r.data?.text!=="string"&&!Array.isArray(r.data?.tables)))throw bad(r.status,r.correlationId);return r.data;},

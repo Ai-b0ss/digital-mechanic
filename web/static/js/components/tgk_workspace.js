@@ -19,6 +19,123 @@ export function syncVehicleContexts(contexts, vCtx) {
   }
 }
 
+export function matchesRecordingContext(snapshot, vehicleId, sessionId) {
+  return snapshot?.vehicle_id === vehicleId && snapshot?.session_id === sessionId
+    && Number.isInteger(snapshot.context_version) && snapshot.context_version > 0;
+}
+
+export function createRecordingSelection({
+  api, get, set, vehicleSelect, recordingSelect, vehicleContexts, storage, onReset, onSelected, setAlert,
+}) {
+  let revision = 0;
+  let pendingWrite = Promise.resolve();
+  const emptyVehicleKey = () => `dm_empty_vehicle:${get().chatId}`;
+
+  function maySelect() {
+    const {chatId, busy, ticketBusy, state} = get();
+    return Boolean(chatId && !busy && !ticketBusy && state !== S.SUBMITTING);
+  }
+
+  function reset(vehicleId, sessions = get().sessions) {
+    revision += 1;
+    onReset();
+    set({
+      vehicleId, sessions, sessionId: null, state: S.IDLE, diagnosis: null, messages: [],
+      draft: null, draftStale: false, warnings: [], gap: null, sub: null, subs: [], ack: false,
+      ticketErr: null, drawer: null, alert: null, checkedSteps: {}, obs: {outcome: "", note: ""},
+      vehicleMemory: null,
+    });
+    return revision;
+  }
+
+  function showRecordingPlaceholder(text) {
+    clearNode(recordingSelect);
+    recordingSelect.appendChild(el("option", {value: ""}, text));
+  }
+
+  function rejectRecording(message) {
+    if (recordingSelect.options[0]?.value !== "") {
+      recordingSelect.prepend(el("option", {value: "", disabled: true}, "Выберите запись"));
+    }
+    recordingSelect.value = "";
+    setAlert(message);
+  }
+
+  function accept(snapshot) {
+    try { storage.removeItem(emptyVehicleKey()); } catch {}
+    syncVehicleContexts(snapshot.vehicle_contexts, vehicleContexts);
+    vehicleContexts.set(snapshot.vehicle_id, snapshot.session_id);
+    onSelected(snapshot);
+  }
+
+  function bind(vehicleId, sessionId, requestedRevision) {
+    const {chatId} = get();
+    // An aborted fetch cannot undo a server-side selection. Serialize writes
+    // and only apply the snapshot that matches the latest user selection.
+    pendingWrite = pendingWrite.then(async () => {
+      if (requestedRevision !== revision) return;
+      try {
+        const snapshot = await api.selectContext(chatId, vehicleId, sessionId);
+        if (requestedRevision !== revision) return;
+        if (matchesRecordingContext(snapshot, vehicleId, sessionId)) accept(snapshot);
+        else rejectRecording("Сервер не подтвердил выбранную запись. Выберите запись заново.");
+      } catch (error) {
+        if (requestedRevision === revision) rejectRecording(error.messageRu || "Ошибка выбора.");
+      }
+    });
+    return pendingWrite;
+  }
+
+  async function load(vehicleId, preferredSession = null, restored = null) {
+    if (!maySelect() || !get().vehicles.some((vehicle) => vehicle.vehicle_id === vehicleId)) return;
+    vehicleSelect.value = vehicleId;
+    showRecordingPlaceholder("Загрузка...");
+    const requestedRevision = reset(vehicleId, []);
+    try {
+      const sessions = await api.listSessions(vehicleId);
+      if (requestedRevision !== revision) return;
+      if (!sessions.length) {
+        // Keep this tab's empty selection on reload without modifying server history.
+        try { storage.setItem(emptyVehicleKey(), vehicleId); } catch {}
+        showRecordingPlaceholder("Нет записей");
+        return;
+      }
+      clearNode(recordingSelect);
+      for (const session of sessions) {
+        recordingSelect.appendChild(el("option", {value: session.session_id}, U.formatSessionOption(session)));
+      }
+      const preferred = preferredSession || vehicleContexts.get(vehicleId);
+      const recording = sessions.find((session) => session.session_id === preferred) || U.selectNewestSession(sessions);
+      recordingSelect.value = recording.session_id;
+      set({sessions});
+      if (matchesRecordingContext(restored, vehicleId, recording.session_id)) accept(restored);
+      else await bind(vehicleId, recording.session_id, requestedRevision);
+    } catch (error) {
+      if (requestedRevision !== revision) return;
+      showRecordingPlaceholder("Ошибка");
+      setAlert(error.messageRu || "Ошибка загрузки записей.");
+    }
+  }
+
+  return {
+    load,
+    restoreEmptyVehicle() {
+      try { return storage.getItem(emptyVehicleKey()); } catch { return null; }
+    },
+    choose(sessionId) {
+      const {vehicleId, sessions} = get();
+      if (maySelect() && sessions.some((session) => session.session_id === sessionId)) {
+        bind(vehicleId, sessionId, reset(vehicleId));
+      }
+    },
+    invalidate() {
+      reset(get().vehicleId);
+      rejectRecording("Контекст записи изменился. Выберите запись заново.");
+    },
+    revision: () => revision,
+  };
+}
+
 export function syncHeroDiagState(st) {
   const { diagState, riskKey } = I.resolveDiagnosticRisk(st);
   const panel = document.getElementById("panel-work") || document.querySelector(".tgk-hero-stage");
