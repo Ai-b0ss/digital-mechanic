@@ -10,7 +10,7 @@ const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabl
 
 function initApp(){
   const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack();
-  let ac=null,voice=null,fc=null;
+  let ac=null,voice=null,fc=null,optCtrl=null;
 
   const setAlert=(messageRu,tone="danger")=>set({alert:messageRu?{messageRu,tone}:null});
   const setOpt=(s,m)=>{U.clearNode(s);s.appendChild(el("option",{value:""},m));};
@@ -79,7 +79,7 @@ function initApp(){
   async function bindSelection(v,s){
     const {chatId:c,cv}=get();if(!c||!v||!s)return;
     setAlert(null);fc=null;ds.clear();
-    try{const d=await api.selectContext(c,v,s);set({vehicleId:v,sessionId:s,state:d?.state||S.SELECTED,cv:d?.context_version??cv+1,diagnosis:null,draft:null,ack:false,gap:null,warnings:[],sub:null,drawer:null,ticketErr:null});}catch(e){setAlert(em(e,"Ошибка выбора."));}
+    try{const d=await api.selectContext(c,v,s);set({vehicleId:v,sessionId:s,state:d?.state||S.SELECTED,cv:d?.context_version??cv+1,diagnosis:null,draft:null,ack:false,gap:null,warnings:[],sub:null,drawer:null,ticketErr:null});optCtrl?.setActiveVehicle?.(v,s);}catch(e){setAlert(em(e,"Ошибка выбора."));}
   }
   async function loadSessions(v,pref=null,skip=false){
     const sel=$("session-select");setOpt(sel,"Загрузка...");set({vehicleId:v,sessionId:null,sessions:[]});
@@ -125,7 +125,7 @@ function initApp(){
     const {chatId:c,draft:dr}=get();if(!c||!dr)return;
     const done=(p)=>set({ticketBusy:false,...p}),ctx={vehicle_id:dr.vehicle_id,session_id:dr.session_id,draft_id:dr.draft_id};
     set({ticketBusy:true,ticketErr:null,state:S.SUBMITTING});
-    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim();done({state:S.SUBMITTED,sub:{...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid}});}
+    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim();done({state:S.SUBMITTED,sub:{...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid}});optCtrl?.refresh?.();}
     catch(err){
       const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка отправки."}),k=e.code;
       if(e.status===504||k==="TOIR_OUTCOME_UNKNOWN"||k==="SUBMISSION_OUTCOME_UNKNOWN")done({state:S.SUBMIT_UNKNOWN,sub:{...ctx,status:S.SUBMIT_UNKNOWN,error_code:k}});
@@ -142,8 +142,8 @@ function initApp(){
     try{m("loaded",{page:await api.getManualPage(doc,pg)});}catch(e){m("error",{error:e instanceof ApiError?e:new ApiError({messageRu:"Ошибка загрузки."})});}
   }
   async function loadOpt(caps){
-    if(!caps?.b3_fleet_enabled)return;
-    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,onSelectVehicle:(v)=>{$("vehicle-select").value=v;loadSessions(v);}});}catch{$("optional-fleet-slot").hidden=true;}
+    if(!caps?.b3_fleet_enabled&&!caps?.history_enabled)return;
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
   }
 
   const on=(i,ev,f)=>$(i).addEventListener(ev,f);

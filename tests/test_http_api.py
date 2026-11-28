@@ -381,8 +381,8 @@ def test_t_api_01_health_capabilities_voice_toggle_csp_and_robots(tmp_path: Path
         assert data["ml_ok"] is True
         assert data["toir_ok"] is True
         assert data["capabilities"] == {
-            "history_enabled": False,
-            "b3_fleet_enabled": False,
+            "history_enabled": True,
+            "b3_fleet_enabled": True,
             "voice_enabled": True,
         }
         assert data["confidence_policy"]["warning_threshold"] == 0.65

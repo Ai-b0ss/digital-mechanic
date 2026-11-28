@@ -53,5 +53,7 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
     patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
     confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},
     getManualPage:async(doc,p)=>{const r=await req("GET",`/api/v1/manuals/${e(doc)}/pages/${e(String(p))}`,{auth:true});if(typeof r.data?.pdf_page!=="number"||(typeof r.data?.text!=="string"&&!Array.isArray(r.data?.tables)))throw bad(r.status,r.correlationId);return r.data;},
+    getVehicleHistory:(v,lim=5)=>{const q=new URLSearchParams({limit:String(lim)});return g(`/api/v1/vehicles/${e(v)}/history?${q}`,true);},
+    getFleetSummary:({status,engine_group,q:qry}={})=>{const sp=new URLSearchParams();if(status)sp.set("status",status);if(engine_group)sp.set("engine_group",engine_group);if(qry)sp.set("q",qry);const s=sp.toString();return g(`/api/v1/fleet/summary${s?`?${s}`:""}`,true);},
   };
 }

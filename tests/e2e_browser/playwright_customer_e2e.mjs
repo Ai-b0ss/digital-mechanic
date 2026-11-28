@@ -1117,19 +1117,51 @@ async function main() {
 
     if (shouldRun("T-E2E-09")) {
       results.push(
-        await runScenario("T-E2E-09", "Optional fleet dashboard slot behavior", toirUrl, async () => {
+        await runScenario("T-E2E-09", "B2/B3/C4 Chief Mechanic fleet dashboard and history trend flow", toirUrl, async () => {
           const { context, page, tracker } = await openFreshWorkbench(browser, baseUrl);
           try {
             const b3Enabled = Boolean(targets.health?.capabilities?.b3_fleet_enabled);
-            const slotHidden = await page.$eval("#optional-fleet-slot", (el) => el.hidden);
-            if (!b3Enabled) {
-              assert(slotHidden === true, "#optional-fleet-slot must stay hidden when b3_fleet_enabled=false");
-              assert(tracker.pageErrors.length === 0, `Page errors: ${tracker.pageErrors.join("; ")}`);
-              return { skipped: true, status: "SKIPPED_OPTIONAL_FLEET_MODULE", b3_fleet_enabled: false };
-            }
-            assert(slotHidden === false, "#optional-fleet-slot must be visible when b3_fleet_enabled=true");
+            const historyEnabled = Boolean(targets.health?.capabilities?.history_enabled);
+            assert(b3Enabled === true, "capabilities.b3_fleet_enabled must be true (B3/C4 cannot be silently skipped)");
+            assert(historyEnabled === true, "capabilities.history_enabled must be true (B2 cannot be silently skipped)");
+
+            await page.waitForSelector("#optional-fleet-slot:not([hidden])", { timeout: 5000 });
+            await page.waitForSelector('#optional-fleet-slot [data-triage-filter="quarantine"]', { timeout: 5000 });
+            const allText = await page.locator('#optional-fleet-slot [data-triage-filter="all"] .fleet-kpi-val').innerText();
+            assert(Number(allText.trim()) === 50, `Expected 50 vehicles in fleet summary, got ${allText}`);
+
+            // C4: Click "Карантин", verify quarantine rows render and click priority vehicle into B2 history.
+            await page.click('#optional-fleet-slot [data-triage-filter="quarantine"]');
+            await page.waitForSelector('#fleet-priority-table tbody tr[data-triage-status="quarantine"]', { timeout: 5000 });
+            const nonQuarantineRows = await page.locator('#fleet-priority-table tbody tr:not([data-triage-status="quarantine"])').count();
+            assert(nonQuarantineRows === 0, `Quarantine filter leaked ${nonQuarantineRows} non-quarantine rows`);
+
+            const firstQuarantineBtn = page.locator('#fleet-priority-table tbody tr[data-triage-status="quarantine"] .fleet-veh-btn').first();
+            const targetVehicleId = await firstQuarantineBtn.getAttribute("data-vehicle-select");
+            assert(Boolean(targetVehicleId), "Missing data-vehicle-select on top quarantine vehicle");
+
+            const histRespWait = page.waitForResponse(
+              (r) => r.url().includes(`/api/v1/vehicles/${encodeURIComponent(targetVehicleId)}/history`) && r.request().method() === "GET"
+            );
+            await firstQuarantineBtn.click();
+            const histResp = await histRespWait;
+            assert(histResp.status() === 200, `Vehicle history returned HTTP ${histResp.status()}`);
+            const histBody = await histResp.json();
+            assert(histBody.trend?.forecast_included === false, "Trend must never include failure-date forecast");
+
+            await page.waitForSelector("#optional-fleet-slot .trend-svg", { timeout: 5000 });
+            await page.waitForSelector('#optional-fleet-slot [data-trend-explanation="true"]', { timeout: 5000 });
+            const selectedVal = await page.$eval("#vehicle-select", (el) => el.value);
+            assert(selectedVal === targetVehicleId, `Expected #vehicle-select=${targetVehicleId}, got ${selectedVal}`);
+
             assert(tracker.pageErrors.length === 0, `Page errors: ${tracker.pageErrors.join("; ")}`);
-            return { b3_fleet_enabled: true };
+            return {
+              b3_fleet_enabled: true,
+              history_enabled: true,
+              total_vehicles: 50,
+              c4_selected_vehicle: targetVehicleId,
+              history_points: (histBody.anomaly_score_series || []).length,
+            };
           } finally {
             await context.close();
           }
