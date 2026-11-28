@@ -258,7 +258,7 @@ export function buildVerdictView(st) {
   let badge = "Ожидание проверки";
   let title = "Готово к диагностике";
   let act = "";
-  if (ss === S.FETCHING_DIAGNOSIS) {
+  if (ss === S.FETCHING_DIAGNOSIS || (st.busy && String(st.progress).startsWith("Диагностика"))) {
     badge = "Диагностика...";
     title = "Выполняется проверка записи";
   } else if (ss === S.SERVICE_ERROR) {

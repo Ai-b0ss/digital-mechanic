@@ -91,6 +91,10 @@ class Settings(BaseSettings):
     dm_llm_base_url: str = Field(default="http://127.0.0.1:11434/v1")
     dm_llm_api_key: str = Field(default="")
     dm_llm_model: str = Field(default="qwen2.5:14b")
+    dm_llm_cloud_base_url: str = Field(default="")
+    dm_llm_cloud_model: str = Field(default="")
+    dm_llm_cloud_api_key: str = Field(default="")
+    dm_llm_cloud_timeout_seconds: float = Field(default=20.0, gt=0.0)
     dm_allow_external_manual_egress: bool = Field(default=False)
     dm_llm_trusted_local_hosts: str = Field(
         default="localhost,127.0.0.1,::1,host.docker.internal,ollama,vllm,llm,llama-server",

@@ -1,12 +1,12 @@
-import { ApiError, CHAT_CONTENT_LIMIT, chatContentLength, createApiClient, normalizeChatContent } from "./api.js?v=workspace-fixes-1";
-import { renderChatTimeline, renderVerdictCard } from "./components/chat_panel.js?v=workspace-fixes-1";
-import * as I from "./components/inspection_panel.js?v=workspace-fixes-1";
+import { ApiError, CHAT_CONTENT_LIMIT, chatContentLength, createApiClient, normalizeChatContent } from "./api.js?v=workspace-pr27-live-1";
+import { renderChatTimeline, renderVerdictCard } from "./components/chat_panel.js?v=workspace-pr27-live-1";
+import * as I from "./components/inspection_panel.js?v=workspace-pr27-live-1";
 import { renderManualDrawer } from "./components/manual_drawer.js";
-import { renderTicketDrawer } from "./components/ticket_drawer.js?v=workspace-fixes-1";
+import { renderTicketDrawer } from "./components/ticket_drawer.js?v=workspace-pr27-live-1";
 import { createVoiceController } from "./components/voice_input.js";
 import { renderEngineVisual } from "./components/engine_visual.js";
-import * as T from "./components/tgk_workspace.js?v=workspace-fixes-1";
-import * as U from "./state.js?v=workspace-fixes-1";
+import * as T from "./components/tgk_workspace.js?v=workspace-pr27-live-1";
+import * as U from "./state.js?v=workspace-pr27-live-1";
 
 const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{const n=$(i);if(n)n.textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
 const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
@@ -14,6 +14,15 @@ const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabl
 function initApp(){
   const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack(),vCtx=new Map();
   let ac=null,voice=null,fc=null,optCtrl=null,polKey="";
+  let progressClock=null;
+  function startProgressClock(label){
+    stopProgressClock();
+    const started=Date.now();
+    const tick=()=>{const sec=Math.floor((Date.now()-started)/1000);tx("turn-progress-text",label+" — "+Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0")+" · ожидаем ответ модели");};
+    tick();progressClock=setInterval(tick,1000);
+  }
+  function stopProgressClock(){if(progressClock!==null){clearInterval(progressClock);progressClock=null;}}
+
   let cancelPending=false;
   const authReq=async(m,p)=>{const r=await fetch(p,{method:m,credentials:"same-origin",headers:{Accept:"application/json"}});const d=await r.json().catch(()=>null);if(!r.ok||!d)throw new ApiError({status:r.status,code:d?.code||`HTTP_${r.status}`,messageRu:d?.message_ru||"Ошибка сессии."});return d;};
 
@@ -127,7 +136,7 @@ function initApp(){
 
   async function runTurn(progress,fn,cMsg){
     const {chatId:c,busy,vehicleId,sessionId,cv}=get();if(!c||!sessionId||busy)return null;
-    setAlert(null);ac=new AbortController();set({busy:true,progress});
+    setAlert(null);ac=new AbortController();set({busy:true,progress});startProgressClock(progress);
     try{
       const r=await fn(c,{signal:ac.signal,contextVersion:cv});
       if(ac.signal.aborted)return null;
@@ -145,7 +154,7 @@ function initApp(){
       setAlert(ab?cMsg:em(e,"Ошибка запроса."),ab?"info":"danger");
       return null;
     }
-    finally{ac=null;set({busy:cancelPending,progress:cancelPending?"Отмена...":""});}
+    finally{stopProgressClock();ac=null;set({busy:cancelPending,progress:cancelPending?"Отмена...":""});}
   }
   const diagnose=()=>(U.canDiagnose(get())?runTurn("Диагностика...",(c,options)=>api.diagnose(c,options),"Отменено."):null);
   const messageTooLong=`Сократите сообщение до ${CHAT_CONTENT_LIMIT} символов.`;
@@ -179,7 +188,7 @@ function initApp(){
     const st=get();if(st.state===S.SUBMITTING)return setAlert("Отмена при отправке запрещена.","warn");
     if(cancelPending||!U.canCancelTurn(st,ac!==null))return;
     cancelPending=true;
-    ac?.abort();
+    ac?.abort();stopProgressClock();
     set({busy:true,progress:"Отмена..."});
     try{
       const result=await api.cancelTurn(st.chatId,{contextVersion:st.cv});
@@ -254,6 +263,7 @@ function initApp(){
     try{
       const [health,vehicles]=await Promise.all([api.getHealth(),api.listVehicles()]);
       const caps=health?.capabilities||{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy=health?.confidence_policy||{warning_threshold:0.65,repeat_first_threshold:0.5,min_ticket_confidence:0};
+      api.enableAsyncTurns(Boolean(caps.async_turns));
       set({health,healthErr:false,caps,policy,vehicles});api.listFaultTypes().then((faultTypes)=>set({faultTypes})).catch(()=>{});
       voice=createVoiceController({enabled:Boolean(caps.voice_enabled),buttonEl:$("btn-voice"),panelEl:$("voice-panel"),...I.buildVoiceCallbacks({get,getAc:()=>ac,getVoice:()=>voice,inputEl:$("chat-input"),onInput:renderComposer,diagnose,openTicket,cancelTurn})});
       const chat=await ensureChat(),vs=$("vehicle-select");U.clearNode(vs);
@@ -265,6 +275,9 @@ function initApp(){
         await selection.load(vehicle.vehicle_id,vehicle.vehicle_id===chat.vehicle_id?chat.session_id:null,chat);
       }
       await loadOpt(caps);
+      if(chat?.active_job?.job_id && chat.context_version===get().cv && chat.vehicle_id===get().vehicleId && chat.session_id===get().sessionId){
+        await runTurn("Восстановление операции...",(c,options)=>api.resumeTurn(c,chat.active_job.job_id,options),"Отменено.");
+      }
     }catch(e){set({healthErr:true});setAlert(em(e,"Ошибка запуска."));}
   })();
 }

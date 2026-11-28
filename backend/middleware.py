@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -162,7 +163,7 @@ def build_error_response(
     response = JSONResponse(
         status_code=status_code,
         content=envelope.model_dump(mode="json"),
-        headers=dict(extra_headers or {}),
+        headers={"Content-Type": "application/json; charset=utf-8", **dict(extra_headers or {})},
     )
     apply_security_headers(response, correlation_id=correlation_id, request_path=request_path)
     return response
@@ -262,6 +263,8 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
     ) -> None:
         super().__init__(app)
         self._limiter = SlidingWindowRateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0)
+        self._asset_limiter = SlidingWindowRateLimiter(max_requests=max(600, rate_limit_per_min * 10), window_seconds=60.0)
+        self._poll_limiter = SlidingWindowRateLimiter(max_requests=max(240, rate_limit_per_min * 4), window_seconds=60.0)
         self._exempt_paths = rate_limit_exempt_paths
         self._access_basic_user = (access_basic_user or "").strip()
         self._access_basic_password = access_basic_password or ""
@@ -336,7 +339,17 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
             return response
 
         if path not in self._exempt_paths:
-            allowed, retry_after = self._limiter.allow(client_ip)
+            method = request.method.upper()
+            is_read = method in {"GET", "HEAD"}
+            is_asset = is_read and (path in {"/", "/favicon.ico", "/robots.txt"} or path.startswith("/static/"))
+            # A single page load can request dozens of assets. Keep that traffic
+            # in a separate bounded bucket, and isolate API reads from writes.
+            if is_asset:
+                allowed, retry_after = self._asset_limiter.allow(client_ip)
+            elif is_read and "/turn-jobs/" in path and path.startswith("/api/v1/chats/"):
+                allowed, retry_after = self._poll_limiter.allow(client_ip)
+            else:
+                allowed, retry_after = self._limiter.allow(client_ip + (":read" if is_read else ":write"))
             if not allowed:
                 request.state.error_code = "RATE_LIMITED"
                 response = build_error_response(
@@ -398,9 +411,21 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
         )
 
 
+def _configured_public_origin(request: Request) -> bool:
+    """Only accept the exact deployment-owned HTTPS origin, never arbitrary proxy headers."""
+    public = os.environ.get("DM_PUBLIC_HTTPS_ORIGIN", "").strip()
+    origin = request.headers.get("origin", "").strip()
+    if not public or origin != public:
+        return False
+    parsed = urlparse(public)
+    return bool(parsed.scheme == "https" and parsed.hostname and not parsed.username
+                and not parsed.password and not parsed.path and not parsed.params
+                and not parsed.query and not parsed.fragment)
+
+
 def is_https_request(request: Request) -> bool:
     """Return True when the incoming request arrived over HTTPS directly or via reverse proxy."""
-    if request.url.scheme.lower() == "https":
+    if request.url.scheme.lower() == "https" or _configured_public_origin(request):
         return True
     forwarded_proto = request.headers.get("x-forwarded-proto", "")
     first_proto = forwarded_proto.split(",")[0].strip().lower()
@@ -501,7 +526,7 @@ def verify_same_origin_cookie_request(request: Request) -> None:
         parsed_origin = urlparse(cleaned_origin)
         expected_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
         origin_host = (parsed_origin.netloc or "").strip().lower()
-        if not origin_host or (expected_host and origin_host != expected_host):
+        if not origin_host or (expected_host and origin_host != expected_host and not _configured_public_origin(request)):
             request.state.error_code = "CSRF_FORBIDDEN"
             raise APIError(
                 status_code=403,

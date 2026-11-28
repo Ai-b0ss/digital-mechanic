@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import importlib
 import importlib.util
@@ -2214,7 +2215,9 @@ def create_app(
         resolved_verifier: VerifierPort = GroundingVerifier(registry=resolved_capability)
     else:
         resolved_verifier = verifier
-    resolved_llm = llm_provider or EgressSafeLLMProvider(settings=cfg)
+    from agent.llm_fallback import build_llm_provider
+
+    resolved_llm = llm_provider or build_llm_provider(cfg)
     resolved_history = history_reader or CatalogStoreHistoryReader(
         resolved_catalog,
         resolved_store,
@@ -2247,6 +2250,8 @@ def create_app(
         owned_closables=owned_closables,
     )
 
+    async_turn_jobs: dict[tuple[str, str], dict[str, Any]] = {}
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         recovered = await anyio.to_thread.run_sync(container.state_store.recover_orphaned_submissions)
@@ -2274,6 +2279,9 @@ def create_app(
                 container._active_turns.clear()
             for evt in events:
                 evt.set()
+            pending = [job["task"] for job in async_turn_jobs.values() if not job["task"].done()]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             await anyio.to_thread.run_sync(container.close_owned_resources)
 
     docs_enabled = (
@@ -2411,6 +2419,13 @@ def create_app(
             "submissions": [_project_submission(sub) for sub in submissions],
             "vehicle_contexts": [ctx.model_dump(mode="json") for ctx in contexts],
             "vehicle_memory": _build_vehicle_memory_projection(session.vehicle_id),
+            "active_job": next((
+                {"job_id": job["id"], "kind": job["kind"],
+                 "poll_url": f"/api/v1/chats/{chat_id}/turn-jobs/{job['id']}"}
+                for job in async_turn_jobs.copy().values()
+                if job["chat_id"] == chat_id and job["context_version"] == session.context_version
+                and not job["task"].done()
+            ), None),
             "restored": restored,
             "created_at": session.created_at,
             "updated_at": session.updated_at,
@@ -2501,6 +2516,7 @@ def create_app(
                 "history_enabled": container.history_enabled,
                 "b3_fleet_enabled": container.b3_fleet_enabled,
                 "voice_enabled": bool(cfg.dm_enable_voice_input),
+                "async_turns": True,
             },
             "confidence_policy": get_confidence_policy_metadata(cfg),
         }
@@ -3439,6 +3455,112 @@ def create_app(
             },
             "correlation_id": correlation_id,
         }
+
+    def _turn_job_response(job: dict[str, Any]) -> JSONResponse:
+        if not job["task"].done():
+            return JSONResponse(status_code=202, content={
+                "job_id": job["id"], "kind": job["kind"], "status": "running",
+                "poll_url": f"/api/v1/chats/{job['chat_id']}/turn-jobs/{job['id']}",
+            }, headers={"Retry-After": "2"})
+        if job["task"].cancelled():
+            raise APIError(status_code=503, code="TURN_INTERRUPTED",
+                           message_ru="Операция прервана. Обновите состояние сессии.", retryable=False)
+        result = job["task"].result()
+        return JSONResponse(status_code=result[0], content=result[1])
+
+    @app.post("/api/v1/chats/{chat_id}/turn-jobs")
+    async def start_turn_job(chat_id: str, request: Request,
+                             payload: dict[str, Any] = Body(...),
+                             _owner: str = Depends(require_chat_owner),
+                             expected_context_version: ExpectedContextVersion = None) -> JSONResponse:
+        job_id = payload.get("request_id")
+        kind = payload.get("kind")
+        if (not isinstance(job_id, str) or not re.fullmatch(r"[a-fA-F0-9-]{36}", job_id)
+                or kind not in ("diagnose", "message")
+                or set(payload) - {"request_id", "kind", "content"}):
+            raise APIError(status_code=422, code="INVALID_REQUEST",
+                           message_ru="Некорректные параметры операции.", retryable=False)
+        message = None
+        if kind == "message":
+            try:
+                message = ChatMessageRequest(content=payload.get("content"))
+            except ValidationError as exc:
+                raise APIError(status_code=422, code="INVALID_REQUEST",
+                               message_ru="Некорректный текст сообщения.", retryable=False) from exc
+        elif "content" in payload:
+            raise APIError(status_code=422, code="INVALID_REQUEST",
+                           message_ru="Некорректные параметры диагностики.", retryable=False)
+        session = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
+        if session is None:
+            raise APIError(status_code=404, code="NOT_FOUND", message_ru="Сессия не найдена.")
+        _require_context_version(session, expected_context_version)
+        now = time.monotonic()
+        for key, job in list(async_turn_jobs.items()):
+            if job["task"].done() and now - job["finished"] > 900:
+                async_turn_jobs.pop(key, None)
+        existing = async_turn_jobs.get((chat_id, job_id))
+        fingerprint = (kind, message.content if message else None)
+        if existing is not None:
+            if existing["fingerprint"] != fingerprint or existing["context_version"] != session.context_version:
+                raise APIError(status_code=409, code="IDEMPOTENCY_KEY_CONFLICT",
+                               message_ru="Операция относится к другому запросу или контексту.")
+            return _turn_job_response(existing)
+        running = [job for job in async_turn_jobs.values() if not job["task"].done()]
+        if any(job["chat_id"] == chat_id for job in running):
+            raise APIError(status_code=409, code="TURN_IN_PROGRESS",
+                           message_ru="Операция уже выполняется.", retryable=True)
+        if len(running) >= 2 or len(async_turn_jobs) >= 256:
+            raise APIError(status_code=503, code="SERVER_BUSY",
+                           message_ru="Сервис занят. Повторите позже.", retryable=True)
+        if not session.vehicle_id or not session.session_id or not session.engine_model:
+            raise APIError(status_code=409, code="CONTEXT_NOT_SELECTED", message_ru="Выберите ТС и запись.")
+        if (kind == "diagnose" and session.state not in _DIAGNOSE_ALLOWED_STATES) or (
+                kind == "message" and session.state in _CHAT_FORBIDDEN_STATES):
+            raise APIError(status_code=409, code="INVALID_STATE_TRANSITION",
+                           message_ru="Состояние сессии изменилось. Обновите её.",
+                           details={"state": session.state.value})
+        job = {"id": job_id, "chat_id": chat_id, "kind": kind, "fingerprint": fingerprint,
+               "context_version": session.context_version, "finished": now}
+        cid = get_correlation_id(request)
+
+        async def _run() -> tuple[int, dict[str, Any]]:
+            try:
+                current = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
+                if current is None or current.context_version != job["context_version"]:
+                    raise APIError(status_code=409, code="CONTEXT_VERSION_CONFLICT",
+                                   message_ru="Контекст сессии изменился.")
+                if kind == "diagnose":
+                    result = await diagnose_chat(chat_id, request, _owner, job["context_version"])
+                else:
+                    result = await post_chat_message(chat_id, message, request, _owner, job["context_version"])
+                return 200, result
+            except APIError as exc:
+                return exc.status_code, {"code": exc.code, "message_ru": exc.message_ru,
+                    "retryable": exc.retryable, "details": exc.details, "correlation_id": cid}
+            except Exception as exc:
+                emit_http_log({"event": "async_turn_error", "error_type": type(exc).__name__,
+                               "correlation_id": cid}, level=logging.ERROR)
+                return 500, {"code": "INTERNAL_ERROR", "message_ru": "Ошибка выполнения операции.",
+                             "retryable": False, "details": {}, "correlation_id": cid}
+            finally:
+                job["finished"] = time.monotonic()
+
+        job["task"] = asyncio.create_task(_run())
+        async_turn_jobs[(chat_id, job_id)] = job
+        return _turn_job_response(job)
+
+    @app.get("/api/v1/chats/{chat_id}/turn-jobs/{job_id}")
+    async def poll_turn_job(chat_id: str, job_id: str,
+                            _owner: str = Depends(require_chat_owner)) -> JSONResponse:
+        job = async_turn_jobs.get((chat_id, job_id))
+        if job is None:
+            raise APIError(status_code=404, code="JOB_NOT_FOUND",
+                           message_ru="Операция не найдена. Обновите состояние сессии.")
+        session = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
+        if session is None or session.context_version != job["context_version"]:
+            raise APIError(status_code=409, code="CONTEXT_VERSION_CONFLICT",
+                           message_ru="Контекст сессии изменился.")
+        return _turn_job_response(job)
 
     @app.post("/api/v1/chats/{chat_id}/cancel")
     async def cancel_chat_turn(
