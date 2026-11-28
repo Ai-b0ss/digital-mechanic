@@ -22,6 +22,7 @@ PHYSICALLY_IMPOSSIBLE_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
         ("G2", "F14"),
         ("G3", "F08"),
         ("G3", "F09"),
+        ("G3", "F14"),  # ЗМЗ-5234.10 uses gear-driven OHV camshaft (шестерня распредвала), no timing chain/tensioner.
         ("G4", "F08"),
         ("G4", "F09"),
         ("G4", "F11"),
@@ -30,6 +31,7 @@ PHYSICALLY_IMPOSSIBLE_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
 
 NOT_COVERED_IN_MANUAL_PAIRS: frozenset[tuple[EngineGroup, str]] = frozenset(
     {
+        ("G2", "F06"),  # ЯМЗ-536 OP/REP manuals lack clutch service/repair procedures (SAE flywheel interface only).
         ("G2", "F07"),
         ("G3", "F07"),
         ("G4", "F07"),

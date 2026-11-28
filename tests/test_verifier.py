@@ -477,22 +477,22 @@ def test_t_ver_07_verify_patched_draft_allows_plain_shop_note_and_enforces_norms
 
 
 def test_t_ver_08_three_state_capability_status_13_impossible_pairs() -> None:
-    """T-VER-08: 3-state CapabilityStatus matches exact 13 impossible pairs, 5 uncovered pairs, and G3+F11 supported."""
+    """T-VER-08: 3-state CapabilityStatus matches verified 14 impossible pairs, 6 uncovered pairs, and G3+F11."""
     from rag.manual_registry import NOT_COVERED_IN_MANUAL_PAIRS, PHYSICALLY_IMPOSSIBLE_PAIRS, ManualRegistry
 
     registry = ManualRegistry()
     assert isinstance(registry, EngineCapabilityPort)
-    assert len(PHYSICALLY_IMPOSSIBLE_PAIRS) == 13
-    assert len(NOT_COVERED_IN_MANUAL_PAIRS) == 5
+    assert len(PHYSICALLY_IMPOSSIBLE_PAIRS) == 14
+    assert len(NOT_COVERED_IN_MANUAL_PAIRS) == 6
 
     expected_impossible = {
         ("G1", "F09"), ("G1", "F11"), ("G1", "F12"), ("G1", "F13"), ("G1", "F14"),
         ("G2", "F12"), ("G2", "F13"), ("G2", "F14"),
-        ("G3", "F08"), ("G3", "F09"),
+        ("G3", "F08"), ("G3", "F09"), ("G3", "F14"),
         ("G4", "F08"), ("G4", "F09"), ("G4", "F11"),
     }
     expected_not_covered = {
-        ("G2", "F07"), ("G3", "F07"), ("G4", "F07"),
+        ("G2", "F06"), ("G2", "F07"), ("G3", "F07"), ("G4", "F07"),
         ("G3", "F10"), ("G4", "F10"),
     }
     assert PHYSICALLY_IMPOSSIBLE_PAIRS == expected_impossible
@@ -3045,3 +3045,366 @@ def test_generalized_source_conflict_detection_positive_and_negative_invariants(
         numeric_norms_eligible=False,
     )
     assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_op_tbl, ch_low_ocr]) == []
+
+
+def test_main_bearing_vertical_unit_equivalence_vs_horizontal_tie_bolt_conflict() -> None:
+    """p.56/p.286 vertical torque rounding is non-conflict while horizontal/tie-bolt range mismatch is true conflict."""
+    from rag.text_norm import find_raw_source_conflicts
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+    ch_p56 = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=56,
+        chunk_id="SYN-P56-MB",
+        text=(
+            "Крышки коренных подшипников крепятся вертикальными болтами с моментом затяжки "
+            "421–461 Н·м (43–47 кгс·м), стяжные болты затягиваются моментом 88–118 Н·м (9–12 кгс·м)."
+        ),
+    )
+    ch_p286 = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=286,
+        chunk_id="SYN-P286-MB",
+        breadcrumb="Приложение B - Моменты затяжки основных резьбовых соединений",
+        text=(
+            "Момент затяжки\n"
+            "Н·м (кгс·м)\n"
+            "Болты крепления крышек коренных\n"
+            "подшипников:\n"
+            "- вертикальные 430-470 (43-47)\n"
+            "- горизонтальные 100-120 (10-12)\n"
+            "Болт крепления топливопровода низкого давления М16 48-50 (4,8-6)"
+        ),
+    )
+    ch_p248 = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=248,
+        chunk_id="SYN-P248-MB",
+        text="Затянуть болты крепления крышек коренных подшипников моментом 421–461 Н·м (42–46 кгс·м).",
+    )
+    ch_op68 = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=68,
+        chunk_id="SYN-OP68-MB",
+        breadcrumb="ПРИЛОЖЕНИЯ",
+        text=(
+            "Момент затяжки\n"
+            "Н·м (кгс·м)\n"
+            "Болт крепления топливопровода низкого давления М16 48-50 (4,8-6)"
+        ),
+    )
+
+    # p.56 vs p.286: ONLY horizontal/tie bolts conflict (88-118 vs 100-120); vertical 421-461 vs 430-470 is unit equiv.
+    cf_56_286 = verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_p56, ch_p286])
+    assert len(cf_56_286) == 1
+    assert cf_56_286[0].conflict_kind == "numeric"
+    assert "88" in cf_56_286[0].claim_a or "88" in cf_56_286[0].claim_b
+    assert "100" in cf_56_286[0].claim_a or "100" in cf_56_286[0].claim_b
+
+    # p.286 (430-470 / 43-47) vs p.248 (421-461 / 42-46): cross-unit g=9.80665/10 rounding -> zero conflict.
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_p286, ch_p248]) == []
+
+    # Identical OEM table rows with internal rounding quirk (48-50 (4,8-6)) never conflict across OP and REP.
+    assert verifier.detect_source_conflicts("ЯМЗ-236М2", [ch_p286, ch_op68]) == []
+
+    # Warmup-precondition temp (80-90 °С ignition timing) vs optimal coolant operating temp (80-95 °С) -> 0 conflicts.
+    warmup_pair = [
+        (
+            "G3-ZMZ5234-REP",
+            "G3",
+            "Установку момента зажигания проверять, предварительно прогрев двигатель до температуры "
+            "охлаждающей жидкости 80–90 °С.",
+        ),
+        (
+            "G3-ZMZ5234-REP",
+            "G3",
+            "Оптимальная рабочая температура охлаждающей жидкости двигателя составляет 80–95 °С.",
+        ),
+    ]
+    assert find_raw_source_conflicts(warmup_pair, pages=[64, 158]) == []
+
+
+def test_nm_only_and_split_torque_tables_unit_equivalence_and_split_angle_verification() -> None:
+    """N·m-only tables, split breadcrumb/pipe torque tables, split angle superscripts, and unit equivalence verify."""
+    from rag.text_norm import is_toc_chunk
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+
+    # 1. N·m-only torque appendix (e.g. G2-REP pp.584-587) with Sвн=6 wrench size.
+    ch_nm_only = _chunk(
+        document_id="G2-YAMZ536-REP",
+        pdf_page=585,
+        chunk_id="SYN-G2-NM-ONLY",
+        breadcrumb="Порядок и моменты затяжки деталей крепления основных узлов",
+        text=(
+            "Моменты затяжки Мкр (в Н·м)\n"
+            "| Наименование соединения | Ключ | Мкр |\n"
+            "| --- | --- | --- |\n"
+            "| Болт крепления крышки масляного насоса | Sвн=6 | 50-55 |"
+        ),
+    )
+    ok_nm = GroundedItem(
+        text="Затянуть болт крепления крышки масляного насоса моментом 50–55 Н·м.",
+        references=[ch_nm_only.to_ticket_reference("| Болт крепления крышки масляного насоса | Sвн=6 | 50-55 |")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    assert verifier.verify_answer("ЯМЗ-536", _sections(repairs=[ok_nm]), [ch_nm_only], [], ml=None).passed is True
+
+    bad_nm = ok_nm.model_copy(
+        update={"text": "Затянуть болт крепления крышки масляного насоса моментом 80–90 Н·м."}
+    )
+    r_bad_nm = verifier.verify_answer("ЯМЗ-536", _sections(repairs=[bad_nm]), [ch_nm_only], [], ml=None)
+    assert r_bad_nm.passed is False and "UNCITED_NUMERIC_NORM" in r_bad_nm.error_codes
+
+    # 2. Headerless split pipe torque table (physical ~9.81 N·m/kgf·m ratio) + negative visual bolt sequence.
+    ch_split_pipe = _chunk(
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=231,
+        chunk_id="SYN-G4-SPLIT-PIPE",
+        breadcrumb="Наименование соединения Момент",
+        text=(
+            "| Наименование | Значение |\n"
+            "| --- | --- |\n"
+            "| Болты крепления крышки шатуна | 66,6-73,5 (6,8-7,5) |"
+        ),
+    )
+    ok_split = GroundedItem(
+        text="Затянуть болты крепления крышки шатуна моментом 66,6–73,5 Н·м.",
+        references=[ch_split_pipe.to_ticket_reference("| Болты крепления крышки шатуна | 66,6-73,5 (6,8-7,5) |")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    assert verifier.verify_answer("ЗМЗ-40905.10", _sections(repairs=[ok_split]), [ch_split_pipe], [], ml=None).passed
+
+    bad_seq = ok_split.model_copy(
+        update={"text": "Затянуть болты крепления крышки шатуна от середины к краям моментом 66,6–73,5 Н·м."}
+    )
+    r_bad_seq = verifier.verify_answer("ЗМЗ-40905.10", _sections(repairs=[bad_seq]), [ch_split_pipe], [], ml=None)
+    assert r_bad_seq.passed is False and "UNVERIFIED_VISUAL_SEQUENCE" in r_bad_seq.error_codes
+
+    # 3. pdfium newline-split angle superscript (180\n0±5\n0).
+    ch_angle = _chunk(
+        document_id="G2-YAMZ536-REP",
+        pdf_page=390,
+        chunk_id="SYN-G2-ANGLE",
+        text="Довернуть болты крышки шатуна на угол 180\n0±5\n0 до окончательной посадки.",
+    )
+    ok_angle = GroundedItem(
+        text="Довернуть болты крышки шатуна на угол 180°±5°.",
+        references=[ch_angle.to_ticket_reference("Довернуть болты крышки шатуна на угол 180\n0±5\n0")],
+        item_kind="repair_action",
+        required_conditions=[],
+    )
+    assert verifier.verify_answer("ЯМЗ-536", _sections(repairs=[ok_angle]), [ch_angle], [], ml=None).passed is True
+
+    bad_angle = ok_angle.model_copy(update={"text": "Довернуть болты крышки шатуна на угол 120°±5°."})
+    r_bad_ang = verifier.verify_answer("ЯМЗ-536", _sections(repairs=[bad_angle]), [ch_angle], [], ml=None)
+    assert r_bad_ang.passed is False and "UNCITED_NUMERIC_NORM" in r_bad_ang.error_codes
+
+    # 4. Physical unit equivalence (400-700 kPa source -> 0,4-0,7 MPa PASS; 4,0-7,0 MPa FAIL).
+    ch_press = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=7,
+        chunk_id="SYN-G1-PRESS",
+        text="Давление масла в системе смазки двигателя на номинальных оборотах 400–700 кПа.",
+    )
+    ok_mpa = GroundedItem(
+        text="Проверить давление масла в системе смазки двигателя: норма 0,4–0,7 МПа.",
+        references=[ch_press.to_ticket_reference("Давление масла в системе смазки двигателя на номинальных оборотах")],
+        item_kind="check",
+        required_conditions=[],
+    )
+    assert verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[ok_mpa]), [ch_press], [], ml=None).passed is True
+
+    bad_mpa = ok_mpa.model_copy(
+        update={"text": "Проверить давление масла в системе смазки двигателя: норма 4,0–7,0 МПа."}
+    )
+    r_bad_mpa = verifier.verify_answer("ЯМЗ-236М2", _sections(checks=[bad_mpa]), [ch_press], [], ml=None)
+    assert r_bad_mpa.passed is False and "UNCITED_NUMERIC_NORM" in r_bad_mpa.error_codes
+
+    # 5. Canonical TOC classifier: catches real TOC, preserves technical specs and precious-metals note.
+    assert is_toc_chunk(
+        "СОДЕРЖАНИЕ\n1 Общие сведения ........ 5\n2 Устройство ........ 12\n3 Ремонт ........ 40",
+        "Содержание",
+    )
+    assert not is_toc_chunk(
+        "О содержании драгоценных металлов в узлах электрооборудования двигателя.",
+        "Сведения о содержании драгоценных металлов",
+    )
+    assert not is_toc_chunk(
+        "Таблица 1 Технические характеристики двигателя\nМощность номинальная 132 кВт\nДавление масла 400-700 кПа",
+        "Технические характеристики",
+    )
+
+
+def test_f7_repair_extraction_and_grounded_spare_parts_interface() -> None:
+    """F7 repair and spare-parts extraction enforce grounding, finding ranking, and fail-closed gates."""
+    from rag.verifier import GroundingVerifier
+
+    verifier = GroundingVerifier()
+
+    # 1. Prose repair extraction + finding_query prioritization + full verify_ticket_draft pass.
+    ml_f08 = _ml(
+        anomaly_type="F08",
+        anomaly_title="Неисправность топливной аппаратуры",
+        description="Нарушение момента впрыскивания топлива ТНВД.",
+    )
+    ch_f08_other = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=250,
+        chunk_id="SYN-F08-OTHER",
+        text="Промыть топливный фильтр грубой очистки дизельным топливом и заменить фильтрующий элемент.",
+    )
+    ch_f08_marks = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=257,
+        chunk_id="SYN-F08-MARKS",
+        text=(
+            "На остановленном двигателе ослабить гайки фланца муфты опережения впрыскивания ТНВД, "
+            "совместить установочные метки и затянуть гайки моментом 44–60 Н·м (4,4–6,0 кгс·м)."
+        ),
+    )
+    reps_f08 = verifier.extract_verified_repair_actions(
+        "ЯМЗ-236М2",
+        ml_f08,
+        [ch_f08_other, ch_f08_marks],
+        [],
+        finding_query="смещены установочные метки муфты опережения впрыскивания ТНВД",
+    )
+    assert len(reps_f08) >= 2
+    assert reps_f08[0].references[0].chunk_id == ch_f08_marks.chunk_id
+    assert reps_f08[0].item_kind == "repair_action"
+    assert "на остановленном двигателе" in [c.lower() for c in reps_f08[0].required_conditions]
+
+    # 2. Intact multi-stage tightening extraction keeps all stages together.
+    ml_f01 = _ml(
+        anomaly_type="F01",
+        anomaly_title="Клапанный механизм",
+        description="Стук и ослабление крепления головки цилиндров.",
+    )
+    ch_multistage = _chunk(
+        document_id="G2-YAMZ536-REP",
+        pdf_page=325,
+        chunk_id="SYN-G2-MULTISTAGE",
+        text=(
+            "Затянуть болты крепления головки цилиндров в три приема:\n"
+            "1-й прием — моментом 60 Н·м;\n"
+            "2-й прием — моментом 120 Н·м;\n"
+            "3-й прием — довернуть на угол 90°."
+        ),
+    )
+    reps_ms = verifier.extract_verified_repair_actions("ЯМЗ-536", ml_f01, [ch_multistage], [])
+    assert len(reps_ms) == 1
+    assert "1-й прием" in reps_ms[0].text and "2-й прием" in reps_ms[0].text and "3-й прием" in reps_ms[0].text
+
+    # 3. Troubleshooting table row extraction (G3+F05 generator bearing) + spare parts + verify_ticket_draft.
+    ml_g3_f05 = _ml(
+        anomaly_type="F05",
+        anomaly_title="Неисправность генератора",
+        description="Шум подшипника генератора.",
+    )
+    ch_g3_tbl = _chunk(
+        document_id="G3-ZMZ5234-REP",
+        pdf_page=57,
+        chunk_id="SYN-G3-F05-TBL",
+        text=(
+            "| Возможная причина | Способ устранения |\n"
+            "| --- | --- |\n"
+            "| Неисправен подшипник генератора | Заменить подшипник |"
+        ),
+    )
+    reps_g3 = verifier.extract_verified_repair_actions("ЗМЗ-5234.10", ml_g3_f05, [ch_g3_tbl], [])
+    assert len(reps_g3) == 1
+    assert "Заменить подшипник" in reps_g3[0].text
+    parts_g3 = verifier.extract_verified_spare_parts("ЗМЗ-5234.10", [ch_g3_tbl], operations=reps_g3)
+    assert parts_g3 == ["подшипник"]
+
+    draft_g3 = _draft(
+        ml=ml_g3_f05,
+        items=reps_g3,
+        conclusion="По результатам осмотра генератора требуется замена подшипника генератора.",
+        spare_parts=parts_g3,
+    )
+    v_g3 = verifier.verify_ticket_draft("ЗМЗ-5234.10", draft_g3, [ch_g3_tbl], ml=ml_g3_f05)
+    assert v_g3.passed is True, f"F7 draft failed: {v_g3.error_codes} {v_g3.warnings}"
+
+    # 4. Spare parts extraction (sealant + SKU) and strict candidate filtering.
+    ch_parts = _chunk(
+        document_id="G4-ZMZ409-COMB",
+        pdf_page=179,
+        chunk_id="SYN-G4-PARTS",
+        text=(
+            "Заменить цепь ГРМ 40904.1006040 и гидронатяжитель, нанести герметик Loctite 243 на резьбу болта."
+        ),
+    )
+    ml_f14 = _ml(
+        anomaly_type="F14",
+        anomaly_title="Привод ГРМ",
+        description="Износ цепи ГРМ и гидронатяжителя.",
+    )
+    reps_f14 = verifier.extract_verified_repair_actions("ЗМЗ-40904.10", ml_f14, [ch_parts], [])
+    assert len(reps_f14) == 1
+    auto_parts = verifier.extract_verified_spare_parts("ЗМЗ-40904.10", [ch_parts], operations=reps_f14)
+    assert any("40904.1006040" in p for p in auto_parts)
+    assert any("Loctite 243" in p for p in auto_parts)
+
+    filtered_parts = verifier.extract_verified_spare_parts(
+        "ЗМЗ-40904.10",
+        [ch_parts],
+        operations=reps_f14,
+        candidate_parts=[
+            "гидронатяжитель",
+            "Loctite 243",
+            "40904.1006040",
+            "99999.9999999",  # ungrounded SKU
+            "Bosch фильтр",  # ungrounded foreign brand
+            "ЗМЗ-409051.10 прокладка",  # foreign submodel
+            "120 Н·м",  # numeric-only
+        ],
+    )
+    assert filtered_parts == ["гидронатяжитель", "Loctite 243", "40904.1006040"]
+
+    # 5. Negative fail-closed gates: PHYSICALLY_IMPOSSIBLE (G3+F14), NOT_COVERED (G2+F06), conflict, low OCR, garbled.
+    assert verifier.extract_verified_repair_actions("ЗМЗ-5234.10", ml_f14, [ch_g3_tbl], []) == []
+    ml_f06 = _ml(anomaly_type="F06", anomaly_title="Сцепление", description="Пробуксовка сцепления.")
+    ch_g2_f06 = _chunk(
+        document_id="G2-YAMZ536-REP",
+        pdf_page=247,
+        chunk_id="SYN-G2-F06",
+        text="Установить кожух маховика и затянуть болты крепления картера сцепления.",
+    )
+    assert verifier.extract_verified_repair_actions("ЯМЗ-536", ml_f06, [ch_g2_f06], []) == []
+
+    low_ocr_marks = ch_f08_marks.model_copy(update={"numeric_norms_eligible": False})
+    assert verifier.extract_verified_repair_actions("ЯМЗ-236М2", ml_f08, [low_ocr_marks], []) == []
+
+    garbled_tbl = (
+        "| 5 | 2 | п | о | в | е | р | х |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| з | а | м | е | н | и | т | ь |\n"
+        "| б | о | л | т | ы | 4 | 4 | 0 |"
+    )
+    ch_garbled = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=52,
+        chunk_id="SYN-G1-GARBLED",
+        text=garbled_tbl,
+    )
+    assert verifier.extract_verified_repair_actions("ЯМЗ-236М2", ml_f08, [ch_garbled], []) == []
+
+    ch_conflict_a = _chunk(
+        document_id="G1-YAMZ236M2-OP",
+        pdf_page=31,
+        chunk_id="SYN-CF-OP31",
+        text="Отрегулировать тепловые зазоры клапанов менее чем через 15 минут после остановки двигателя.",
+    )
+    ch_conflict_b = _chunk(
+        document_id="G1-YAMZ236M2-REP",
+        pdf_page=269,
+        chunk_id="SYN-CF-REP269",
+        text="Отрегулировать тепловые зазоры клапанов не ранее, чем через 15 мин после остановки двигателя.",
+    )
+    assert verifier.extract_verified_repair_actions("ЯМЗ-236М2", ml_f01, [ch_conflict_a, ch_conflict_b], []) == []

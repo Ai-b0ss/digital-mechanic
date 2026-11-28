@@ -27,6 +27,8 @@ from rag.text_norm import (
     check_g4_text_applicability,
     expand_synonyms,
     find_raw_source_conflicts,
+    is_garbled_table_text,
+    is_toc_chunk,
     normalize_for_matching,
     partition_source_clauses_for_submodel,
     stem_word,
@@ -158,12 +160,22 @@ _UNIT_STOP_STEMS: frozenset[str] = _ENGINE_NOISE_STEMS | _QUERY_INTENT_NOISE_STE
     }
 )
 
-_TOC_BREADCRUMB_RE = re.compile(
-    r"(?:содержани\w*|оглавлени\w*|перечень\s+рисунк\w*|алфавитн\w+\s+указател\w*|table\s+of\s+contents)",
+_STORAGE_SECTION_RE = re.compile(
+    r"\b(?:консервац\w*|расконсервац\w*|длительн\w*\s+хранен\w*|хранен\w*\s+двигател\w*|транспортирован\w*)\b",
     re.IGNORECASE,
 )
-_TOC_DOTTED_LINE_RE = re.compile(r"(?:\.{4,}|…{2,})\s*\d+\b")
-_TOC_NUMBERED_LINE_RE = re.compile(r"(?m)^\s*\d+(?:\.\d+)*\s+[^\n]{3,90}\s+\d{1,4}\s*$")
+_STORAGE_QUERY_STEMS: frozenset[str] = frozenset({"консервац", "расконсервац", "хранен", "транспортир"})
+
+
+def _is_toc_chunk_fast(chunk: EvidenceChunk) -> bool:
+    return is_toc_chunk(chunk.text, chunk.breadcrumb)
+
+
+def _is_storage_chunk(chunk: EvidenceChunk) -> bool:
+    head = f"{chunk.breadcrumb}\n" + "\n".join(chunk.text.splitlines()[:6])
+    return bool(_STORAGE_SECTION_RE.search(head))
+
+
 _CHECK_SENTENCE_RE = re.compile(
     r"(?:\b(?:провер(?:ить|ять|ьте|яйте)|проконтролир(?:овать|уйте)|контролир(?:овать|уйте)|"
     r"осмотр(?:еть|ите)|осматрива(?:ть|йте)|оцен(?:ить|ивать|ите|ивайте)|"
@@ -198,21 +210,6 @@ _MULTI_STAGE_RE = re.compile(
     r"\b1\s*(?:[-–]\s*й\s+)?при[её]м\b.*\b2\s*(?:[-–]\s*й\s+)?при[её]м\b",
     re.IGNORECASE | re.DOTALL,
 )
-
-
-def _is_toc_chunk_fast(chunk: EvidenceChunk) -> bool:
-    if _TOC_BREADCRUMB_RE.search(chunk.breadcrumb or ""):
-        return True
-    text = (chunk.text or "").strip()
-    if not text:
-        return True
-    dotted = len(_TOC_DOTTED_LINE_RE.findall(text))
-    if dotted >= 3:
-        return True
-    first_line = text.splitlines()[0].strip()
-    if _TOC_BREADCRUMB_RE.match(first_line) and (dotted >= 1 or len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 3):
-        return True
-    return len(_TOC_NUMBERED_LINE_RE.findall(text)) >= 5 and "|" not in text
 
 
 def _extract_inspection_sentence_stems(chunk: EvidenceChunk) -> set[str]:
@@ -374,8 +371,11 @@ class BM25ManualRetriever(RetrieverPort):
 
         self._chunk_tf: dict[str, Counter[str]] = {}
         self._chunk_stems: dict[str, set[str]] = {}
+        self._chunk_bigrams: dict[str, set[tuple[str, str]]] = {}
         self._chunk_len: dict[str, int] = {}
         self._chunk_is_toc: dict[str, bool] = {}
+        self._chunk_is_garbled: dict[str, bool] = {}
+        self._chunk_is_storage: dict[str, bool] = {}
         self._chunk_check_stems: dict[str, set[str]] = {}
         self._df_by_group: dict[EngineGroup, Counter[str]] = {
             "G1": Counter(),
@@ -390,11 +390,20 @@ class BM25ManualRetriever(RetrieverPort):
         for chunk in self._store.chunks:
             if not (chunk.provenance_verified and chunk.citation_eligible):
                 continue
+            toc_flag = _is_toc_chunk_fast(chunk)
+            garbled_flag = is_garbled_table_text(chunk.text)
+            self._chunk_is_toc[chunk.chunk_id] = toc_flag
+            self._chunk_is_garbled[chunk.chunk_id] = garbled_flag
+            if toc_flag or garbled_flag:
+                continue
+            self._chunk_is_storage[chunk.chunk_id] = _is_storage_chunk(chunk)
             stems = tokenize_and_stem(f"{chunk.breadcrumb} {chunk.text}", strip_f_codes=True)
             tf = Counter(stems)
             self._chunk_tf[chunk.chunk_id] = tf
             self._chunk_stems[chunk.chunk_id] = set(tf.keys())
-            self._chunk_is_toc[chunk.chunk_id] = _is_toc_chunk_fast(chunk)
+            self._chunk_bigrams[chunk.chunk_id] = {
+                (stems[i], stems[i + 1]) for i in range(len(stems) - 1)
+            }
             self._chunk_check_stems[chunk.chunk_id] = _extract_inspection_sentence_stems(chunk)
             doc_len = max(1, len(stems))
             self._chunk_len[chunk.chunk_id] = doc_len
@@ -449,12 +458,38 @@ class BM25ManualRetriever(RetrieverPort):
             denom = freq + self._k1 * (1.0 - self._b + self._b * (doc_len / max(1.0, avg_len)))
             term_score = idf * (((freq * (self._k1 + 1.0)) / denom) + self._delta)
             score += weight * term_score
+
+        # Reward exact adjacent-stem phrase collocations (e.g. "давление масла", "момент затяжки").
+        if score > 0.0 and len(core_stems) >= 2:
+            doc_bigrams = self._chunk_bigrams.get(chunk.chunk_id)
+            if doc_bigrams:
+                bigram_bonus = 0.0
+                seen_bg: set[tuple[str, str]] = set()
+                for idx in range(len(core_stems) - 1):
+                    bg = (core_stems[idx], core_stems[idx + 1])
+                    if bg in seen_bg or bg not in doc_bigrams:
+                        continue
+                    seen_bg.add(bg)
+                    idf_a = max(0.05, math.log((n_docs + 1.0) / (df_map.get(bg[0], 0) + 0.5)))
+                    idf_b = max(0.05, math.log((n_docs + 1.0) / (df_map.get(bg[1], 0) + 0.5)))
+                    bigram_bonus += 0.45 * (idf_a + idf_b)
+                    if len(seen_bg) >= 4:
+                        break
+                score += bigram_bonus
+
+        # Demote storage/conservation sections unless the query explicitly asks about storage/conservation.
+        if score > 0.0 and self._chunk_is_storage.get(chunk.chunk_id, False):
+            if not (core_set & _STORAGE_QUERY_STEMS):
+                score *= 0.50
+
         return score
 
     def _eligible_chunks(self, engine_model: str, engine_group: EngineGroup) -> list[EvidenceChunk]:
         eligible: list[EvidenceChunk] = []
         for chunk in self._store.get_chunks_for_group(engine_group):
             if not (chunk.provenance_verified and chunk.citation_eligible):
+                continue
+            if self._chunk_is_toc.get(chunk.chunk_id, False) or self._chunk_is_garbled.get(chunk.chunk_id, False):
                 continue
             if engine_group == "G4":
                 if check_g4_text_applicability(chunk.text, engine_model):
@@ -467,6 +502,8 @@ class BM25ManualRetriever(RetrieverPort):
         chunk: EvidenceChunk,
         concept_groups: Sequence[set[str]],
         score: float,
+        *,
+        engine_group: EngineGroup | None = None,
     ) -> bool:
         if score <= 0.0:
             return False
@@ -482,6 +519,11 @@ class BM25ManualRetriever(RetrieverPort):
         if total == 2:
             return matched >= 1
         coverage_ratio = matched / total
+        if engine_group is not None:
+            df_map = self._df_by_group[engine_group]
+            has_oov_concept = any(all(df_map.get(st, 0) == 0 for st in grp) for grp in concept_groups)
+            if has_oov_concept and coverage_ratio < 0.55:
+                return False
         return coverage_ratio >= 0.45 or (matched >= 2 and score >= 2.2)
 
     def _score_pool(
@@ -496,7 +538,7 @@ class BM25ManualRetriever(RetrieverPort):
         scored: list[tuple[float, str, EvidenceChunk]] = []
         for chunk in pool:
             sc = self._bm25_plus_score(chunk, core_stems, synonym_stems, engine_group)
-            if not self._passes_coverage(chunk, concept_groups, sc):
+            if not self._passes_coverage(chunk, concept_groups, sc, engine_group=engine_group):
                 continue
             scored.append((sc, chunk.chunk_id, chunk))
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -536,7 +578,7 @@ class BM25ManualRetriever(RetrieverPort):
         scored: list[tuple[int, int, float, str, EvidenceChunk]] = []
         for chunk in pool:
             sc_orig = self._bm25_plus_score(chunk, core_stems, synonym_stems, engine_group)
-            orig_ok = self._passes_coverage(chunk, concept_groups, sc_orig)
+            orig_ok = self._passes_coverage(chunk, concept_groups, sc_orig, engine_group=engine_group)
 
             doc_stems = self._chunk_stems.get(chunk.chunk_id, set())
             unit_hits = len(doc_stems & fault_unit_stems)

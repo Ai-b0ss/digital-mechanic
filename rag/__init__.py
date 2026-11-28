@@ -15,6 +15,7 @@ from rag.manual_registry import (
     normalize_engine_model,
 )
 from rag.retriever import BM25ManualRetriever
+from rag.text_norm import is_garbled_table_text, is_toc_chunk
 from rag.verifier import (
     AtomicClaimVerdict,
     GroundingVerifier,
@@ -39,5 +40,7 @@ __all__ = [
     "get_engine_group",
     "get_manual_record",
     "has_executable_procedural_action",
+    "is_garbled_table_text",
+    "is_toc_chunk",
     "normalize_engine_model",
 ]
