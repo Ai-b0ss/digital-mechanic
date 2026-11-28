@@ -9,8 +9,10 @@ const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{$(i).
 const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
 function initApp(){
-  const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack();
+  const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ds=U.createDrawerStack(),vCtx=new Map();
   let ac=null,voice=null,fc=null;
+  const syncCtx=(cs)=>{if(Array.isArray(cs))cs.forEach((c)=>{if(c?.vehicle_id&&c?.session_id&&!vCtx.has(c.vehicle_id))vCtx.set(c.vehicle_id,c.session_id);});};
+  const authReq=async(m,p)=>{const r=await fetch(p,{method:m,credentials:"same-origin",headers:{Accept:"application/json"}});const d=await r.json().catch(()=>null);if(!r.ok||!d)throw new ApiError({status:r.status,code:d?.code||`HTTP_${r.status}`,messageRu:d?.message_ru||"Ошибка сессии."});return d;};
 
   const setAlert=(messageRu,tone="danger")=>set({alert:messageRu?{messageRu,tone}:null});
   const setOpt=(s,m)=>{U.clearNode(s);s.appendChild(el("option",{value:""},m));};
@@ -71,15 +73,18 @@ function initApp(){
   const refresh=async()=>{if(get().chatId)try{applyTurn(await api.getChat(get().chatId));}catch(e){if(e instanceof ApiError)setAlert(e.messageRu);}};
 
   async function ensureChat(){
-    const sid=ss.getItem("dm_chat_id"),tok=ss.getItem("dm_chat_token");
-    if(sid&&tok){api.setToken(tok);try{const sn=await api.getChat(sid);set({chatId:sid,chatToken:tok});applyTurn(sn);return sn;}catch{ss.clear();api.setToken(null);}}
-    const c=await api.createChat();ss.setItem("dm_chat_id",c.chat_id);ss.setItem("dm_chat_token",c.chat_token);
-    set({chatId:c.chat_id,chatToken:c.chat_token,state:c.state||S.IDLE,cv:c.context_version??1});return c;
+    try{sessionStorage.removeItem("dm_chat_token");sessionStorage.removeItem("dm_chat_id");localStorage.removeItem("dm_chat_token");}catch{}
+    api.setToken(null);
+    const sn=await authReq("POST","/api/v1/auth/session");
+    syncCtx(sn.vehicle_contexts);
+    if(sn.vehicle_id&&sn.session_id)vCtx.set(sn.vehicle_id,sn.session_id);
+    set({chatId:sn.chat_id,chatToken:null,state:sn.state||S.IDLE,cv:sn.context_version??1});
+    applyTurn(sn);return sn;
   }
   async function bindSelection(v,s){
     const {chatId:c,cv}=get();if(!c||!v||!s)return;
-    setAlert(null);fc=null;ds.clear();
-    try{const d=await api.selectContext(c,v,s);set({vehicleId:v,sessionId:s,state:d?.state||S.SELECTED,cv:d?.context_version??cv+1,diagnosis:null,draft:null,ack:false,gap:null,warnings:[],sub:null,drawer:null,ticketErr:null});}catch(e){setAlert(em(e,"Ошибка выбора."));}
+    setAlert(null);fc=null;ds.clear();vCtx.set(v,s);
+    try{const d=await api.selectContext(c,v,s);syncCtx(d?.vehicle_contexts);set({drawer:null,ticketErr:null,warnings:[]});applyTurn({...d,vehicle_id:d?.vehicle_id??v,session_id:d?.session_id??s,context_version:d?.context_version??cv+1,messages:Array.isArray(d?.messages)?d.messages:[],active_draft:d?.active_draft??null,submissions:Array.isArray(d?.submissions)?d.submissions:[]});}catch(e){setAlert(em(e,"Ошибка выбора."));}
   }
   async function loadSessions(v,pref=null,skip=false){
     const sel=$("session-select");setOpt(sel,"Загрузка...");set({vehicleId:v,sessionId:null,sessions:[]});
@@ -87,7 +92,7 @@ function initApp(){
       const ls=await api.listSessions(v);U.clearNode(sel);
       if(!ls.length){setOpt(sel,"Нет записей");return set({sessions:[],sessionId:null});}
       ls.forEach((s)=>sel.appendChild(el("option",{value:s.session_id},U.formatSessionOption(s))));
-      const ch=(pref&&ls.find((s)=>s.session_id===pref))||U.selectNewestSession(ls);
+      const want=pref||vCtx.get(v),ch=(want&&ls.find((s)=>s.session_id===want))||U.selectNewestSession(ls);
       sel.value=ch.session_id;set({sessions:ls,sessionId:ch.session_id});if(!skip)await bindSelection(v,ch.session_id);
     }catch(e){setOpt(sel,"Ошибка");setAlert(em(e,"Ошибка загрузки записей."));}
   }
@@ -143,7 +148,7 @@ function initApp(){
   }
   async function loadOpt(caps){
     if(!caps?.b3_fleet_enabled)return;
-    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,onSelectVehicle:(v)=>{$("vehicle-select").value=v;loadSessions(v);}});}catch{$("optional-fleet-slot").hidden=true;}
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;loadSessions(v,s);}});}catch{$("optional-fleet-slot").hidden=true;}
   }
 
   const on=(i,ev,f)=>$(i).addEventListener(ev,f);

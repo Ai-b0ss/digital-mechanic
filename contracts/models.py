@@ -546,6 +546,8 @@ class ChatSession(BaseModel):
     session_id: str | None = None
     engine_model: str | None = None
     active_draft_id: str | None = None
+    owner_id: str | None = None
+    conversation_id: str | None = None
     created_at: str
     updated_at: str
 
@@ -765,6 +767,9 @@ class ChatMessage(BaseModel):
     cited_pages: list[tuple[str, int]] = Field(default_factory=list)
     correlation_id: str
     created_at: str
+    vehicle_id: str | None = None
+    session_id: str | None = None
+    conversation_id: str | None = None
 
     @field_validator("chat_id", "correlation_id", "created_at", mode="before")
     @classmethod
@@ -1298,3 +1303,131 @@ class ApiErrorEnvelope(BaseModel):
     @classmethod
     def _validate_required(cls, value: object, info: Any) -> str:
         return _require_non_blank(value, info.field_name)
+
+
+class OperatorSession(BaseModel):
+    """Server-side authenticated operator session backed by an HttpOnly cookie."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operator_session_id: str
+    user_id: str
+    active_chat_id: str | None = None
+    created_at: str
+    last_seen_at: str
+    expires_at: str
+
+    @field_validator("operator_session_id", "user_id", "created_at", "last_seen_at", "expires_at", mode="before")
+    @classmethod
+    def _validate_required(cls, value: object, info: Any) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class VehicleSessionContext(BaseModel):
+    """Durable per-(scope, vehicle_id, session_id) conversation bookmark and snapshot metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str
+    scope_key: str
+    chat_id: str
+    vehicle_id: str
+    session_id: str
+    engine_model: str | None = None
+    state: SessionState
+    has_diagnosis: bool = False
+    diagnosis_status: DiagnosisStatus | None = None
+    anomaly_type: str | None = None
+    anomaly_score: float | None = None
+    message_count: int = Field(default=0, ge=0)
+    submitted_ticket_count: int = Field(default=0, ge=0)
+    last_active_at: str
+    created_at: str
+    updated_at: str
+
+    @field_validator(
+        "conversation_id",
+        "scope_key",
+        "chat_id",
+        "vehicle_id",
+        "session_id",
+        "last_active_at",
+        "created_at",
+        "updated_at",
+        mode="before",
+    )
+    @classmethod
+    def _validate_required(cls, value: object, info: Any) -> str:
+        return _require_non_blank(value, info.field_name)
+
+    @field_validator("anomaly_score")
+    @classmethod
+    def _validate_score(cls, value: float | None, info: Any) -> float | None:
+        return _require_finite_float(value, info.field_name)
+
+
+class VehicleMemoryInspection(BaseModel):
+    """Single factual acoustic inspection entry in a vehicle's B1 memory timeline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    recorded_at: str | None = None
+    status: DiagnosisStatus | None = None
+    signal_quality: SignalQuality | None = None
+    anomaly_type: str | None = None
+    anomaly_title: str | None = None
+    anomaly_score: float | None = None
+    confidence: float | None = None
+    source: Literal["catalog", "diagnosed_context", "catalog_and_context"] = "catalog"
+
+    @field_validator("session_id", mode="before")
+    @classmethod
+    def _validate_session_id(cls, value: object) -> str:
+        return _require_non_blank(value, "session_id")
+
+    @field_validator("anomaly_score", "confidence")
+    @classmethod
+    def _validate_metrics(cls, value: float | None, info: Any) -> float | None:
+        return _require_finite_float(value, info.field_name)
+
+
+class VehicleMemoryTicket(BaseModel):
+    """Enriched submitted TOiR ticket summary for a vehicle's B1 memory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    submission_id: str
+    external_ticket_id: str | None = None
+    session_id: str
+    draft_id: str
+    status: SubmissionStatus
+    anomaly_type: str | None = None
+    urgency: UrgencyLevel | None = None
+    conclusion: str | None = None
+    created_at: str
+
+    @field_validator("submission_id", "session_id", "draft_id", "created_at", mode="before")
+    @classmethod
+    def _validate_required(cls, value: object, info: Any) -> str:
+        return _require_non_blank(value, info.field_name)
+
+
+class VehicleMemorySummary(BaseModel):
+    """Factual B1 vehicle memory aggregating past inspections, tickets, and deterministic comparisons."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vehicle_id: str
+    engine_model: str | None = None
+    recent_inspections: list[VehicleMemoryInspection] = Field(default_factory=list)
+    submitted_tickets: list[VehicleMemoryTicket] = Field(default_factory=list)
+    trend_direction: Literal["worsening", "improving", "stable", "insufficient_data"] = "insufficient_data"
+    comparison_notes: list[str] = Field(default_factory=list)
+    total_inspections: int = Field(default=0, ge=0)
+    total_submitted_tickets: int = Field(default=0, ge=0)
+
+    @field_validator("vehicle_id", mode="before")
+    @classmethod
+    def _validate_vehicle_id(cls, value: object) -> str:
+        return _require_non_blank(value, "vehicle_id")

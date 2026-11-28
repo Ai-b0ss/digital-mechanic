@@ -341,8 +341,29 @@ _EXPLICIT_DRAFT_QUERY_RE = re.compile(
     r"(?:подготов\w*|созда\w*|оформ\w*|выпиш\w*|сформиру\w*)\s+(?:[^\n]{0,25}\s+)?(?:черновик|заявк\w*|наряд\w*)",
     re.IGNORECASE,
 )
+_MANUAL_SPEC_KEYWORD_RE = re.compile(
+    r"(?:зазор|момент|затяж|давлен|температур|клапан|форсунк|тнвд|грм|гбц|цеп|ремен|масл|охлажд|"
+    r"турбин|наддув|сцеплен|свеч|зажиган|компресси|регулир|ремонт|дефектовк|допуск|норм|порядк|"
+    r"холодн|горяч|egr|егр|срог|стр\.?\s*\d|руководств|мануал)",
+    re.IGNORECASE,
+)
 _EXPLICIT_HISTORY_QUERY_RE = re.compile(
-    r"(?:истори\w*\s+(?:проверок|обслуживан|тс|машин)|прошл\w*\s+(?:проверк|заявк)|динамик\w*\s+anomaly)",
+    r"(?:истори\w*\s+(?:проверо?к\w*|обслуживан|тс|машин|этого|этой|диагностик)|"
+    r"прошл\w*\s+(?:проверо?к\w*|заяво?к\w*|диагностик|запис)|"
+    r"предыдущ\w*\s+(?:проверо?к\w*|заяво?к\w*|диагностик|запис|результат)|"
+    r"ранее\s+(?:провер\w*|выявл\w*|отправл\w*|подавал\w*|оформл\w*|были\s+ли\s+заяво?к)|"
+    r"были\s+ли\s+(?:ранее\s+|раньше\s+)?(?:заяво?к\w*|проверо?к\w*|отклонен|аномал)|"
+    r"сравни\w*\s+(?:с\s+)?(?:прошл|предыдущ|динамик|истор|последн\w*\s+проверо?к|текущ\w*\s+проверо?к)|"
+    r"как\s+(?:изменил\w*|менял\w*|меняет\w*)\s+(?:состоян|оценк|anomaly|показател|динамик)|"
+    r"динамик\w*\s+(?:anomaly|проверо?к\w*|оценк|отклонен|состоян)|"
+    r"повторн\w*\s+(?:проблем|неисправност|аномал|заяво?к))",
+    re.IGNORECASE,
+)
+_FAILURE_DATE_PREDICTION_RE = re.compile(
+    r"(?:отказ(?:а|ет)?\s+(?:произойд[её]т|случится|наступит)\s+(?:через|до|к|в\s+течение)|"
+    r"прогноз\w*\s+(?:дат\w*|срок\w*)\s+(?:отказ|поломк|выхода\s+из\s+строя)|"
+    r"сломается\s+через\s+\d+|выход\s+из\s+строя\s+через\s+\d+|"
+    r"остаточный\s+ресурс\s*[:\-]?\s*\d+)",
     re.IGNORECASE,
 )
 # Only an unambiguous, generic request for checks in the current diagnostic
@@ -516,6 +537,30 @@ def _has_unclosed_think_tag(text: str) -> bool:
     return bool(_OPEN_THINK_TAG_RE.search(cleaned))
 
 
+_PAST_TICKET_CONTEXT_RE = re.compile(
+    r"\b(?:ранее|раньше|прошл\w*|предыдущ\w*|истори\w*|сесси[ияю]\s+[A-Za-z0-9_-]+)\b",
+    re.IGNORECASE,
+)
+_CURRENT_SUBMIT_CLAIM_RE = re.compile(
+    r"\b(?:текущ\w*\s+заявк\w*|новая\s+заявк\w*|только\s+что\s+отправлен\w*|уже\s+отправлен\w*\s+в\s+тоир)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_verified_history_ticket_ids(history_data: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(history_data, Mapping):
+        return set()
+    ids: set[str] = set()
+    raw_tickets = history_data.get("submitted_tickets")
+    if isinstance(raw_tickets, Sequence) and not isinstance(raw_tickets, (str, bytes)):
+        for item in raw_tickets:
+            if isinstance(item, Mapping):
+                tid = item.get("external_ticket_id") or item.get("ticket_id")
+                if isinstance(tid, str) and tid.strip():
+                    ids.add(tid.strip().upper())
+    return ids
+
+
 def _has_phantom_submission_claim(
     text: str,
     *,
@@ -525,6 +570,7 @@ def _has_phantom_submission_claim(
     if not text or session_state == SessionState.SUBMITTED:
         return False
     history_blob = str(history_data) if history_data else ""
+    verified_tkt_ids = _extract_verified_history_ticket_ids(history_data)
     for clause in re.split(r"(?<=[.!?])\s+|\n+|;", text):
         c = clause.strip()
         if not c or _NEGATED_SUBMISSION_CLAUSE_RE.search(c):
@@ -532,9 +578,14 @@ def _has_phantom_submission_claim(
         match = _PHANTOM_SUBMISSION_CLAIM_RE.search(c)
         if not match:
             continue
-        tkt_match = re.search(r"TKT-\d+", c, re.IGNORECASE)
-        if tkt_match and tkt_match.group(0) in history_blob and "уже отправлен" not in c.lower():
-            continue
+        tkt_matches = [m.group(0).upper() for m in re.finditer(r"TKT-\d+", c, re.IGNORECASE)]
+        if tkt_matches and all(
+            (tid in verified_tkt_ids or tid in history_blob.upper()) for tid in tkt_matches
+        ):
+            if not _CURRENT_SUBMIT_CLAIM_RE.search(c) and (
+                _PAST_TICKET_CONTEXT_RE.search(c) or "уже отправлен" not in c.lower()
+            ):
+                continue
         return True
     return False
 
@@ -2708,6 +2759,14 @@ class DiagnosticOrchestrator:
                     evidence_gap=policy.evidence_gap,
                 )
                 content = f"{policy.reason} {policy.recommended_action}".strip()
+                diag_history = self._load_vehicle_memory_safe(vehicle_id, limit=5)
+                b1_note = self._render_post_diag_b1_note(
+                    diag_history,
+                    current_session_id=session_id,
+                    current_ml=ml,
+                )
+                if b1_note:
+                    content = f"{content}\n{b1_note}".strip()
                 self._persist_assistant_message(
                     chat_id=chat_id,
                     context_version=pinned_cv,
@@ -2725,6 +2784,7 @@ class DiagnosticOrchestrator:
                     evidence=[],
                     ml=ml,
                     policy=policy,
+                    history_data=diag_history,
                     warnings=warnings,
                     trace=trace,
                     ledger_summary=ledger.finalize(final_status=status_out),
@@ -2845,6 +2905,14 @@ class DiagnosticOrchestrator:
                 chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
             )
             returned_evidence = _retain_dual_doc_conflict_chunks(applicable, chunks, all_conflicts)
+            diag_history = self._load_vehicle_memory_safe(vehicle_id, limit=5)
+            b1_note = self._render_post_diag_b1_note(
+                diag_history,
+                current_session_id=session_id,
+                current_ml=ml,
+            )
+            if b1_note and b1_note not in content:
+                content = f"{content}\n{b1_note}".strip()
             self._persist_assistant_message(
                 chat_id=chat_id,
                 context_version=pinned_cv,
@@ -2871,6 +2939,7 @@ class DiagnosticOrchestrator:
                 evidence=returned_evidence,
                 ml=ml,
                 policy=policy,
+                history_data=diag_history,
                 warnings=warnings,
                 trace=trace,
                 ledger_summary=ledger.finalize(final_status=out_status),
@@ -3410,6 +3479,484 @@ class DiagnosticOrchestrator:
         return fb_sections, content, True, True
 
     # ------------------------------------------------------------------
+    # B1 Vehicle-Scoped Memory, History Budgeting & Summarization
+    # ------------------------------------------------------------------
+
+    def _load_vehicle_memory_safe(self, vehicle_id: str, *, limit: int = 5) -> dict[str, Any] | None:
+        """Read factual B1 vehicle inspection/ticket history without failing the turn on reader error."""
+        if not isinstance(vehicle_id, str) or not vehicle_id.strip():
+            return None
+        try:
+            data = self.history_reader.get_vehicle_history(vehicle_id.strip(), limit=limit)
+            return dict(data) if isinstance(data, Mapping) else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _compute_history_comparison_lines(
+        history: Mapping[str, Any] | None,
+        *,
+        current_session_id: str | None = None,
+        current_ml: MLDiagnosis | None = None,
+    ) -> list[str]:
+        """Build strictly factual check-to-check and prior-ticket comparison notes (null-safe, no failure dates)."""
+        if not isinstance(history, Mapping):
+            return []
+        series_raw = history.get("anomaly_score_series") or history.get("sessions") or []
+        series: list[dict[str, Any]] = [
+            dict(item)
+            for item in series_raw
+            if isinstance(item, Mapping)
+        ] if isinstance(series_raw, Sequence) and not isinstance(series_raw, (str, bytes)) else []
+
+        # Merge live current_ml into the active session entry without coercing check_failed None to 0.
+        if current_ml is not None:
+            matched = False
+            for item in series:
+                if str(item.get("session_id") or "") == current_ml.session_id:
+                    item["status"] = current_ml.status
+                    item["signal_quality"] = current_ml.signal_quality
+                    item["anomaly_type"] = None if current_ml.status == "check_failed" else current_ml.anomaly_type
+                    item["anomaly_score"] = None if current_ml.status == "check_failed" else current_ml.anomaly_score
+                    item["confidence"] = None if current_ml.status == "check_failed" else current_ml.confidence
+                    matched = True
+                    break
+            if not matched:
+                series.append(
+                    {
+                        "session_id": current_ml.session_id,
+                        "status": current_ml.status,
+                        "signal_quality": current_ml.signal_quality,
+                        "anomaly_type": None if current_ml.status == "check_failed" else current_ml.anomaly_type,
+                        "anomaly_score": None if current_ml.status == "check_failed" else current_ml.anomaly_score,
+                        "confidence": None if current_ml.status == "check_failed" else current_ml.confidence,
+                    }
+                )
+
+        tickets_raw = history.get("submitted_tickets") or []
+        tickets: list[Mapping[str, Any]] = [
+            t for t in tickets_raw if isinstance(t, Mapping)
+        ] if isinstance(tickets_raw, Sequence) and not isinstance(tickets_raw, (str, bytes)) else []
+
+        lines: list[str] = []
+        valid_pts = [
+            s
+            for s in series
+            if s.get("status") != "check_failed" and s.get("anomaly_score") is not None
+        ]
+        failed_sids = [
+            str(s.get("session_id") or "")
+            for s in series
+            if (s.get("status") == "check_failed" or s.get("anomaly_score") is None) and s.get("session_id")
+        ]
+
+        if len(valid_pts) >= 2:
+            prev, latest = valid_pts[-2], valid_pts[-1]
+            p_sc = float(prev["anomaly_score"])
+            l_sc = float(latest["anomaly_score"])
+            delta = l_sc - p_sc
+            p_tag = str(prev.get("status") or "unknown") + (
+                f"/{prev['anomaly_type']}" if prev.get("anomaly_type") else ""
+            )
+            l_tag = str(latest.get("status") or "unknown") + (
+                f"/{latest['anomaly_type']}" if latest.get("anomaly_type") else ""
+            )
+            lines.append(
+                f"Сравнение проверок: {prev.get('session_id')} ({p_tag}, оценка {p_sc:.2f}) -> "
+                f"{latest.get('session_id')} ({l_tag}, оценка {l_sc:.2f}, изменение {delta:+.2f})."
+            )
+            if len(valid_pts) >= 3:
+                first = valid_pts[0]
+                f_sc = float(first["anomaly_score"])
+                lines.append(
+                    f"Общая динамика ({len(valid_pts)} валидных проверок {first.get('session_id')} -> "
+                    f"{latest.get('session_id')}): {f_sc:.2f} -> {l_sc:.2f} ({l_sc - f_sc:+.2f})."
+                )
+        elif len(series) >= 2:
+            # Even when scores are absent/null on some sessions, summarize factual status sequence.
+            seq_str = " -> ".join(
+                f"{s.get('session_id')} ({s.get('status') or 'н/д'}"
+                + (f"/{s['anomaly_type']}" if s.get("anomaly_type") else "")
+                + ")"
+                for s in series[-5:]
+            )
+            lines.append(f"Последовательность проверок: {seq_str}.")
+
+        if failed_sids:
+            lines.append(
+                f"Сбои записи (check_failed, метрики отсутствуют / null): {', '.join(failed_sids)}."
+            )
+
+        fault_counts: dict[str, int] = {}
+        for s in valid_pts:
+            fc = s.get("anomaly_type")
+            if isinstance(fc, str) and fc.strip():
+                key = fc.strip().upper()
+                fault_counts[key] = fault_counts.get(key, 0) + 1
+        repeated = [f"{k} ({v}x)" for k, v in sorted(fault_counts.items()) if v >= 2]
+        if repeated:
+            lines.append(f"Повторяющиеся коды аномалий: {', '.join(repeated)}.")
+
+        if tickets:
+            t_parts: list[str] = []
+            for t in tickets[-3:]:
+                tid = t.get("external_ticket_id") or t.get("submission_id") or "заявка"
+                tsid = t.get("session_id") or "?"
+                tcode = t.get("anomaly_type")
+                turg = t.get("urgency")
+                extra = ", ".join(str(x) for x in (tcode, turg) if x)
+                t_parts.append(f"{tid} (сессия {tsid}" + (f", {extra}" if extra else "") + ")")
+            lines.append(f"Ранее отправленные заявки ТОиР ({len(tickets)}): {'; '.join(t_parts)}.")
+
+        return lines
+
+    def _render_post_diag_b1_note(
+        self,
+        history: Mapping[str, Any] | None,
+        *,
+        current_session_id: str | None,
+        current_ml: MLDiagnosis | None,
+    ) -> str:
+        """Render a compact factual B1 history note appended post-verification when prior checks/tickets exist."""
+        if not isinstance(history, Mapping):
+            return ""
+        sessions_raw = history.get("anomaly_score_series") or history.get("sessions") or []
+        tickets_raw = history.get("submitted_tickets") or []
+        is_sess_seq = isinstance(sessions_raw, Sequence) and not isinstance(sessions_raw, (str, bytes))
+        is_tkt_seq = isinstance(tickets_raw, Sequence) and not isinstance(tickets_raw, (str, bytes))
+        n_sess = len(sessions_raw) if is_sess_seq else 0
+        n_tkt = len(tickets_raw) if is_tkt_seq else 0
+        if n_sess < 2 and n_tkt < 1:
+            return ""
+        notes = self._compute_history_comparison_lines(
+            history,
+            current_session_id=current_session_id,
+            current_ml=current_ml,
+        )
+        if not notes:
+            return ""
+        return "История ТС: " + " ".join(notes[:5])
+
+    def _format_vehicle_memory_block(
+        self,
+        history: Mapping[str, Any] | None,
+        *,
+        vehicle_id: str,
+        current_session_id: str | None = None,
+        current_ml: MLDiagnosis | None = None,
+        max_chars: int = 1200,
+    ) -> str:
+        """Format strictly vehicle-scoped factual B1 memory (checks, dynamics, submitted tickets) within budget."""
+        if not isinstance(history, Mapping):
+            return ""
+        series_raw = history.get("anomaly_score_series") or history.get("sessions") or []
+        series = [
+            s for s in series_raw if isinstance(s, Mapping)
+        ][-5:] if isinstance(series_raw, Sequence) and not isinstance(series_raw, (str, bytes)) else []
+        tickets_raw = history.get("submitted_tickets") or []
+        tickets = [
+            t for t in tickets_raw if isinstance(t, Mapping)
+        ][-5:] if isinstance(tickets_raw, Sequence) and not isinstance(tickets_raw, (str, bytes)) else []
+        if not series and not tickets:
+            return ""
+
+        lines: list[str] = [f"[Память ТС {vehicle_id} — факты проверок и заявок, без прогноза дат отказа]"]
+        if series:
+            lines.append("Последние проверки:")
+            for item in series:
+                sid = str(item.get("session_id") or "?")
+                mark = "*" if current_session_id and sid == current_session_id else ""
+                dt = str(item.get("recorded_at") or "")[:10]
+                st = str(item.get("status") or "н/д")
+                code = item.get("anomaly_type")
+                score = item.get("anomaly_score")
+                conf = item.get("confidence")
+                if st == "check_failed" or score is None:
+                    metric_str = "null (сбой записи)"
+                else:
+                    metric_str = f"оценка={float(score):.2f}" + (
+                        f", увер={float(conf):.2f}" if conf is not None else ""
+                    )
+                code_str = f"/{code}" if code and st != "check_failed" else ""
+                dt_str = f" {dt}" if dt else ""
+                lines.append(f"- {sid}{mark}{dt_str}: {st}{code_str}, {metric_str}")
+
+        if tickets:
+            lines.append("Отправленные заявки ТОиР:")
+            for t in tickets:
+                tid = t.get("external_ticket_id") or t.get("submission_id") or "без номера"
+                tsid = t.get("session_id") or "?"
+                tcode = t.get("anomaly_type") or "н/д"
+                turg = t.get("urgency") or "н/д"
+                raw_concl = str(t.get("conclusion") or "").strip()
+                clean_concl, _ = sanitize_untrusted_field(raw_concl) if raw_concl else ("", [])
+                concl_tail = f" — {clean_concl[:80]}" if clean_concl else ""
+                lines.append(f"- {tid} ({tsid}, {tcode}, {turg}){concl_tail}")
+
+        comp_lines = self._compute_history_comparison_lines(
+            history,
+            current_session_id=current_session_id,
+            current_ml=current_ml,
+        )
+        cur_len = sum(len(ln) + 1 for ln in lines)
+        for note in comp_lines[:3]:
+            entry = f"• {note}"
+            if cur_len + len(entry) + 1 <= max_chars:
+                lines.append(entry)
+                cur_len += len(entry) + 1
+
+        rendered = "\n".join(lines)
+        if len(rendered) > max_chars:
+            rendered = rendered[: max(80, max_chars - 1)].rstrip() + "…"
+        return rendered
+
+    @staticmethod
+    def _summarize_older_dialogue_turns(
+        messages: Sequence[ChatMessage],
+        *,
+        max_chars: int,
+    ) -> str:
+        """Deterministically summarize older turns preserving sanitized facts, citations, conflicts, and gaps."""
+        if not messages or max_chars < 60:
+            return ""
+        user_topics: list[str] = []
+        assistant_facts: list[str] = []
+        cited_pages: list[str] = []
+        seen_pages: set[str] = set()
+        has_conflict = False
+        has_gap = False
+
+        for msg in messages:
+            clean_txt, _ = sanitize_untrusted_field(msg.content or "")
+            compact = re.sub(r"\s+", " ", clean_txt).strip()
+            if not compact:
+                continue
+            if msg.role == "user":
+                user_topics.append(compact[:110])
+            elif msg.role == "assistant":
+                first_sent = re.split(r"(?<=[.!?])\s+|\n+", compact, maxsplit=1)[0]
+                assistant_facts.append(first_sent[:140])
+                for doc_id, pg in msg.cited_pages:
+                    tag = f"{doc_id}:стр.{pg}"
+                    if tag not in seen_pages:
+                        seen_pages.add(tag)
+                        cited_pages.append(tag)
+                if msg.sections is not None:
+                    if msg.sections.source_conflicts:
+                        has_conflict = True
+                    if msg.sections.evidence_gap is not None:
+                        has_gap = True
+
+        parts: list[str] = [f"[Сжатое резюме ранних реплик ({len(messages)} сообщ.)]"]
+        if user_topics:
+            parts.append("Вопросы механика: " + "; ".join(user_topics[-4:]))
+        if assistant_facts:
+            parts.append("Ключевые выводы: " + "; ".join(assistant_facts[-4:]))
+        if cited_pages:
+            parts.append("Процитированные страницы: " + ", ".join(cited_pages[:6]))
+        flags: list[str] = []
+        if has_conflict:
+            flags.append("выявлялось расхождение руководств")
+        if has_gap:
+            flags.append("фиксировался пробел в руководстве")
+        if flags:
+            parts.append("Отметки: " + ", ".join(flags) + ".")
+        summary = "\n".join(parts)
+        if len(summary) > max_chars:
+            summary = summary[: max(60, max_chars - 1)].rstrip() + "…"
+        return summary
+
+    def _build_scoped_history_and_memory(
+        self,
+        *,
+        chat_id: str,
+        vehicle_id: str,
+        session_id: str | None,
+        pinned_cv: int,
+        current_ml: MLDiagnosis | None,
+        current_user_message: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Build vehicle-scoped, injection-sanitized dialogue history + B1 memory within token/char budget."""
+        ctx_window = int(self.settings.dm_llm_context_window)
+        max_out = int(self.settings.dm_llm_max_tokens)
+        # Reserve space for system/user prompt wrapper, tool schemas (~2900 tok), and output headroom
+        # so pack_messages_to_window never blindly slices off B1 memory or older-turn summaries.
+        avail_history_tokens = max(120, ctx_window - max_out - 2950)
+        total_char_budget = min(max(320, int(avail_history_tokens * 1.45)), 3600)
+
+        # 1. Load factual B1 vehicle memory strictly for vehicle_id.
+        preloaded_history = self._load_vehicle_memory_safe(vehicle_id, limit=5)
+        memory_budget = min(1300, max(180, int(total_char_budget * 0.36)))
+        memory_block = self._format_vehicle_memory_block(
+            preloaded_history,
+            vehicle_id=vehicle_id,
+            current_session_id=session_id,
+            current_ml=current_ml,
+            max_chars=memory_budget,
+        )
+
+        # 2. Load active conversation messages with strict vehicle/context isolation filter.
+        raw_active = self.state_store.list_messages(chat_id)
+        active_msgs: list[ChatMessage] = []
+        for msg in raw_active:
+            if msg.vehicle_id is not None:
+                if msg.vehicle_id != vehicle_id:
+                    continue
+                if session_id is not None and msg.session_id is not None and msg.session_id != session_id:
+                    continue
+            elif msg.context_version != pinned_cv:
+                continue
+            active_msgs.append(msg)
+
+        # Drop trailing duplicate of the current incoming user message (rendered separately in prompt).
+        norm_cur = _norm_ws_fold(current_user_message)
+        if active_msgs and active_msgs[-1].role == "user" and _norm_ws_fold(active_msgs[-1].content) == norm_cur:
+            active_msgs = active_msgs[:-1]
+
+        # 3. Optionally summarize substantial prior-session dialogue for the SAME vehicle_id only.
+        prior_sess_summary = ""
+        list_veh_msgs = getattr(self.state_store, "list_messages_for_vehicle", None)
+        if callable(list_veh_msgs) and vehicle_id:
+            sess_obj = self.state_store.get_chat_session(chat_id)
+            cur_conv_id = sess_obj.conversation_id if sess_obj is not None else None
+            owner_id = sess_obj.owner_id if sess_obj is not None else None
+            try:
+                prior_msgs = list_veh_msgs(
+                    vehicle_id=vehicle_id,
+                    chat_id=chat_id,
+                    owner_id=owner_id,
+                    exclude_conversation_id=cur_conv_id,
+                    limit=20,
+                )
+            except Exception:
+                prior_msgs = []
+            # Strictly double-check vehicle_id isolation before summarizing.
+            same_veh_prior = [
+                m
+                for m in prior_msgs
+                if m.vehicle_id == vehicle_id and (session_id is None or m.session_id != session_id)
+            ]
+            if same_veh_prior:
+                prior_budget = min(480, max(160, int(total_char_budget * 0.14)))
+                prior_sess_summary = self._summarize_older_dialogue_turns(
+                    same_veh_prior,
+                    max_chars=prior_budget,
+                ).replace("[Сжатое резюме ранних реплик", "[Диалог прошлых сессий этого ТС")
+
+        # 4. Allocate remaining budget to active dialogue: verbatim recent turns + summary of older turns.
+        used_chars = len(memory_block) + len(prior_sess_summary) + 40
+        dialogue_budget = max(480, total_char_budget - used_chars)
+        per_msg_cap = min(560, max(220, dialogue_budget // 3))
+
+        recent_lines_rev: list[str] = []
+        recent_used = 0
+        split_idx = len(active_msgs)
+        verbatim_target = max(320, int(dialogue_budget * 0.72))
+
+        for idx in range(len(active_msgs) - 1, -1, -1):
+            m = active_msgs[idx]
+            clean_c, _ = sanitize_untrusted_field(m.content or "")
+            compact_c = re.sub(r"\s+", " ", clean_c).strip()
+            if not compact_c:
+                split_idx = idx
+                continue
+            if len(compact_c) > per_msg_cap:
+                compact_c = compact_c[: per_msg_cap - 1].rstrip() + "…"
+            line = f"{m.role}: {compact_c}"
+            if recent_lines_rev and (recent_used + len(line) + 1) > verbatim_target:
+                break
+            recent_lines_rev.append(line)
+            recent_used += len(line) + 1
+            split_idx = idx
+
+        older_msgs = active_msgs[:split_idx]
+        older_summary = ""
+        if older_msgs:
+            older_budget = max(140, dialogue_budget - recent_used - 16)
+            older_summary = self._summarize_older_dialogue_turns(older_msgs, max_chars=older_budget)
+
+        blocks: list[str] = []
+        if memory_block:
+            blocks.append(memory_block)
+        if prior_sess_summary:
+            blocks.append(prior_sess_summary)
+        if older_summary:
+            blocks.append(older_summary)
+        if recent_lines_rev:
+            recent_lines = list(reversed(recent_lines_rev))
+            blocks.append("[Последние реплики текущей сессии]\n" + "\n".join(recent_lines))
+
+        history_block = "\n\n".join(blocks) if blocks else "нет"
+        return history_block, preloaded_history
+
+    def _build_verified_history_comparison_fallback(
+        self,
+        *,
+        chat_id: str,
+        pinned_cv: int,
+        current_state: SessionState,
+        vehicle_id: str,
+        session_id: str | None,
+        engine_model: str,
+        current_ml: MLDiagnosis | None,
+        current_policy: PolicyAssessment | None,
+        history_data: Mapping[str, Any] | None,
+        warnings: list[str],
+        trace: TurnTraceSummary,
+        ledger: ScenarioLedger,
+        corr_id: str,
+        cancel: threading.Event,
+    ) -> TurnOutcome | None:
+        """Build a strictly factual B1 history/comparison answer when LLM fails on an explicit history query."""
+        if not isinstance(history_data, Mapping):
+            return None
+        formatted = self._format_vehicle_memory_block(
+            history_data,
+            vehicle_id=vehicle_id,
+            current_session_id=session_id,
+            current_ml=current_ml,
+            max_chars=1600,
+        )
+        if not formatted:
+            return None
+        trace.fallback_used = True
+        self._assert_fresh_and_not_cancelled(
+            chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
+        )
+        sections = build_structured_sections(
+            ml=current_ml,
+            engine_model=engine_model,
+            limitations=[
+                *warnings,
+                "Сводка сформирована по фактической истории проверок и заявок ТОиР для данного ТС "
+                "без прогнозирования даты отказа.",
+            ],
+        )
+        self._persist_assistant_message(
+            chat_id=chat_id,
+            context_version=pinned_cv,
+            content=formatted,
+            sections=sections,
+            correlation_id=corr_id,
+        )
+        return TurnOutcome(
+            status="completed",
+            chat_id=chat_id,
+            context_version=pinned_cv,
+            final_state=current_state,
+            content=formatted,
+            sections=sections,
+            evidence=[],
+            ml=current_ml,
+            policy=current_policy,
+            history_data=dict(history_data),
+            warnings=warnings,
+            trace=trace,
+            ledger_summary=ledger.finalize(final_status="ok"),
+            correlation_id=corr_id,
+        )
+
+    # ------------------------------------------------------------------
     # Model-Driven Tool-Selection Chat Loop
     # ------------------------------------------------------------------
 
@@ -3804,8 +4351,37 @@ class DiagnosticOrchestrator:
                 reason_code=reason_code,
             )
 
-        history_msgs = self.state_store.list_messages(chat_id)[-4:]
-        history_block = "\n".join(f"{m.role}: {m.content[:200]}" for m in history_msgs) or "нет"
+        history_block, preloaded_history = self._build_scoped_history_and_memory(
+            chat_id=chat_id,
+            vehicle_id=vehicle_id,
+            session_id=session_id,
+            pinned_cv=pinned_cv,
+            current_ml=current_ml,
+            current_user_message=cleaned_msg,
+        )
+
+        def _try_history_fallback() -> TurnOutcome | None:
+            if not is_hist_q:
+                return None
+            eff_hist = history_data or preloaded_history
+            if eff_hist is None:
+                return None
+            return self._build_verified_history_comparison_fallback(
+                chat_id=chat_id,
+                pinned_cv=pinned_cv,
+                current_state=current_state,
+                vehicle_id=vehicle_id,
+                session_id=session_id,
+                engine_model=engine_model,
+                current_ml=current_ml,
+                current_policy=current_policy,
+                history_data=eff_hist,
+                warnings=warnings,
+                trace=trace,
+                ledger=ledger,
+                corr_id=corr_id,
+                cancel=cancel,
+            )
 
         try:
             for round_idx in range(1, max(1, max_rounds) + 1):
@@ -4818,6 +5394,7 @@ class DiagnosticOrchestrator:
                 combined_answer = f"{answer_summary}\n{details}".strip()
 
                 # Screen full untruncated free-text answer against safety and grounding invariants.
+                effective_history_data = history_data or preloaded_history
                 all_ev_chunks = list(evidence_map.values())
                 has_unknown_cid = any(cid not in evidence_map for cid in raw_cids)
                 ungrounded_norms = _has_ungrounded_manual_norm(
@@ -4834,8 +5411,10 @@ class DiagnosticOrchestrator:
                     engine_group=engine_group,
                     ml=current_ml,
                     session_state=current_state,
-                    history_data=history_data,
+                    history_data=effective_history_data,
                 )
+                if (is_hist_q or history_data is not None) and _FAILURE_DATE_PREDICTION_RE.search(combined_answer):
+                    free_text_safety_errors.append("UNSUPPORTED_FAILURE_DATE_PREDICTION")
                 for hyp in raw_hyps:
                     free_text_safety_errors.extend(
                         _screen_free_text_safety(
@@ -4845,7 +5424,7 @@ class DiagnosticOrchestrator:
                             engine_group=engine_group,
                             ml=current_ml,
                             session_state=current_state,
-                            history_data=history_data,
+                            history_data=effective_history_data,
                         )
                     )
                 if has_unknown_cid:
@@ -4922,6 +5501,9 @@ class DiagnosticOrchestrator:
                         continue
 
                 if not combined_answer and not has_hard_safety_issue:
+                    hist_fb = _try_history_fallback()
+                    if hist_fb is not None:
+                        return hist_fb
                     fb_outcome = _try_contextual_followup_fallback("empty_tool_selection_output")
                     if fb_outcome is not None:
                         return fb_outcome
@@ -5023,8 +5605,19 @@ class DiagnosticOrchestrator:
                 )
                 sections_for_verifier = _attach_text_for_verification(sections, combined_answer)
 
+                is_pure_history_answer = (
+                    (is_hist_q or history_data is not None)
+                    and not is_op_drive
+                    and not manual_searched_in_turn
+                    and not cited_chunks
+                    and not bool(_MANUAL_SPEC_KEYWORD_RE.search(cleaned_msg))
+                    and not has_hard_safety_issue
+                )
                 ver: VerificationResult | None = None
-                if cited_chunks or evidence_map or is_op_drive or is_tech_q or has_hard_safety_issue:
+                if (
+                    not is_pure_history_answer
+                    and (cited_chunks or evidence_map or is_op_drive or is_tech_q or has_hard_safety_issue)
+                ):
                     ver = self.verifier.verify_answer(
                         engine_model,
                         sections_for_verifier,
@@ -5295,7 +5888,7 @@ class DiagnosticOrchestrator:
                     ml=current_ml,
                     policy=current_policy,
                     prepared_draft=prepared_draft,
-                    history_data=history_data,
+                    history_data=effective_history_data if (is_hist_q or history_data is not None) else history_data,
                     warnings=warnings,
                     trace=trace,
                     ledger_summary=ledger.finalize(final_status=final_status),
@@ -5303,6 +5896,9 @@ class DiagnosticOrchestrator:
                 )
 
             # Max rounds exhausted cleanly.
+            hist_fb = _try_history_fallback()
+            if hist_fb is not None:
+                return hist_fb
             fb_outcome = _try_contextual_followup_fallback("max_rounds_reached")
             if fb_outcome is not None:
                 return fb_outcome
