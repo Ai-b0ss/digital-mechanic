@@ -6,6 +6,7 @@ import hmac
 import importlib
 import importlib.util
 import logging
+import math
 import re
 import threading
 import time
@@ -38,6 +39,8 @@ from agent.orchestrator import (
     is_executable_procedural_step,
 )
 from agent.policy import (
+    SCORE_ESCALATION_THRESHOLD,
+    SOFT_LOW_ANOMALY_SCORE_THRESHOLD,
     EvidenceGateResult,
     assess_diagnosis_policy,
     detect_foreign_engine_mention,
@@ -89,16 +92,19 @@ from backend.toir_client import (
 from config.settings import Settings, get_settings
 from contracts.models import (
     CANCELLABLE_STATES,
+    OFFICIAL_FAULT_TYPES,
     URGENCY_OPERATIONAL_MEANINGS,
     AttemptRecord,
     ChatMessage,
     ChatSession,
     ConfirmDraftRequest,
     EvidenceChunk,
+    FaultType,
     GroundedItem,
     MLDiagnosis,
     PriorityRationale,
     SessionState,
+    SessionSummary,
     SourceConflict,
     StructuredDiagnosticSections,
     SubmissionRecord,
@@ -106,6 +112,7 @@ from contracts.models import (
     TicketDraft,
     TicketReference,
     UrgencyLevel,
+    VehicleCard,
     is_transition_allowed,
 )
 from contracts.ports import (
@@ -392,120 +399,590 @@ def _summarize_vehicle_history_dynamics(
     return trend_direction, notes
 
 
+_TREND_DEADBAND = 0.05
+_TREND_NO_PREDICTION_NOTE = (
+    "Оценка отражает только историческую динамику anomaly_score по выполненным проверкам "
+    "и не является прогнозом даты отказа или остаточного ресурса двигателя."
+)
+_FLEET_TRIAGE_RULE_VERSION = "b3-triage-v1"
+_URGENCY_LADDER: tuple[UrgencyLevel, ...] = ("low", "medium", "high")
+_OFFICIAL_FAULTS_MAP: dict[str, FaultType] = {ft.code: ft for ft in OFFICIAL_FAULT_TYPES}
+_HIGH_BASE_FAULT_CODES: tuple[str, ...] = tuple(
+    sorted(ft.code for ft in OFFICIAL_FAULT_TYPES if ft.base_urgency == "high")
+)
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _safe_parse_timestamp_utc(raw: str | None) -> tuple[int, datetime, str]:
+    """Parse ISO-8601 timestamp safely without raising on missing or malformed values."""
+    if not isinstance(raw, str) or not raw.strip():
+        return (1, datetime.min.replace(tzinfo=UTC), "")
+    cleaned = raw.strip()
+    normalized = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return (1, datetime.min.replace(tzinfo=UTC), cleaned)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    else:
+        parsed = parsed.astimezone(UTC)
+    return (0, parsed, cleaned)
+
+
+def _finite_metric(value: object) -> float | None:
+    """Return a rounded finite float or None; never coerces missing values to 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval):
+        return None
+    return round(fval, 4)
+
+
+def _resolve_fault_entry(catalog: FleetCatalogPort, code: str | None) -> FaultType | None:
+    if not isinstance(code, str) or not code.strip():
+        return None
+    norm_code = code.strip().upper()
+    entry = catalog.get_fault_type(norm_code)
+    if entry is not None:
+        return entry
+    return _OFFICIAL_FAULTS_MAP.get(norm_code)
+
+
+def _build_chronological_points(
+    sessions: Sequence[SessionSummary],
+    *,
+    catalog: FleetCatalogPort,
+    tickets_by_session: Mapping[str, list[str]],
+) -> list[dict[str, Any]]:
+    """Order sessions chronologically oldest -> newest, preserving null scores for gaps/check_failed."""
+    ordered = sorted(
+        sessions,
+        key=lambda sess: (_safe_parse_timestamp_utc(sess.recorded_at), sess.session_id),
+    )
+    points: list[dict[str, Any]] = []
+    for sess in ordered:
+        is_failed = sess.status == "check_failed" or sess.signal_quality == "bad"
+        score = None if is_failed else _finite_metric(sess.anomaly_score)
+        conf = None if is_failed else _finite_metric(sess.confidence)
+        raw_code = (
+            sess.anomaly_type.strip().upper()
+            if isinstance(sess.anomaly_type, str) and sess.anomaly_type.strip()
+            else None
+        )
+        anomaly_type = None if is_failed else raw_code
+        fault = _resolve_fault_entry(catalog, anomaly_type)
+        sess_tickets = list(tickets_by_session.get(sess.session_id, ()))
+        points.append(
+            {
+                "session_id": sess.session_id,
+                "recorded_at": sess.recorded_at,
+                "status": sess.status,
+                "signal_quality": sess.signal_quality,
+                "anomaly_score": score,
+                "confidence": conf,
+                "anomaly_type": anomaly_type,
+                "anomaly_title": fault.title if fault is not None else None,
+                "is_gap": bool(is_failed or score is None),
+                "requires_repeat_recording": is_failed,
+                "has_submitted_ticket": bool(sess_tickets),
+                "ticket_ids": sess_tickets,
+            }
+        )
+    return points
+
+
+def _compute_history_trend(points: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Compute explicit non-predictive B2 trend explanation over valid scored chronological points."""
+    valid = [p for p in points if not p["is_gap"] and p["anomaly_score"] is not None]
+    gap_count = len(points) - len(valid)
+    latest_check_failed = bool(points and points[-1]["requires_repeat_recording"])
+    has_anomaly_in_window = any(
+        p["status"] == "anomaly" and not p["requires_repeat_recording"] for p in points
+    )
+
+    consecutive_anomalies = 0
+    if not latest_check_failed:
+        for point in reversed(points):
+            if point["is_gap"]:
+                continue
+            if point["status"] == "anomaly":
+                consecutive_anomalies += 1
+            else:
+                break
+
+    gap_note = (
+        f" Пропущено замеров из-за сбоя записи или отсутствия оценки: {gap_count} "
+        "(отображаются как разрыв null, не как 0.00)."
+        if gap_count > 0
+        else ""
+    )
+    latest_fail_note = (
+        " Последняя проверка завершилась сбоем записи (check_failed / качество bad): "
+        "выводы о текущем состоянии двигателя не делаются, требуется повторная запись."
+        if latest_check_failed
+        else ""
+    )
+
+    if not valid:
+        if not points:
+            explanation = "История акустических проверок по данному ТС отсутствует; расчёт динамики невозможен."
+        else:
+            explanation = (
+                f"В выбранном окне ({len(points)} проверок) нет валидных значений anomaly_score."
+                f"{gap_note}{latest_fail_note}"
+            )
+        return {
+            "direction": "insufficient_data",
+            "direction_label_ru": "Недостаточно валидных замеров",
+            "delta": None,
+            "latest_step_delta": None,
+            "valid_points_count": 0,
+            "gap_points_count": gap_count,
+            "first_valid_score": None,
+            "last_valid_score": None,
+            "min_score": None,
+            "max_score": None,
+            "latest_check_failed": latest_check_failed,
+            "has_anomaly_in_window": has_anomaly_in_window,
+            "consecutive_anomalies": 0,
+            "explanation_ru": explanation.strip(),
+            "no_failure_prediction_note": _TREND_NO_PREDICTION_NOTE,
+            "forecast_included": False,
+        }
+
+    scores = [float(p["anomaly_score"]) for p in valid]
+    first_s = scores[0]
+    last_s = scores[-1]
+    min_s = min(scores)
+    max_s = max(scores)
+
+    if len(valid) == 1:
+        only = valid[0]
+        explanation = (
+            f"Доступен только 1 валидный замер ({only['session_id']}: anomaly_score = {first_s:.2f}); "
+            "для оценки динамики требуется не менее 2 валидных проверок."
+            f"{gap_note}{latest_fail_note}"
+        )
+        return {
+            "direction": "insufficient_data",
+            "direction_label_ru": "Недостаточно валидных замеров",
+            "delta": None,
+            "latest_step_delta": None,
+            "valid_points_count": 1,
+            "gap_points_count": gap_count,
+            "first_valid_score": first_s,
+            "last_valid_score": last_s,
+            "min_score": min_s,
+            "max_score": max_s,
+            "latest_check_failed": latest_check_failed,
+            "has_anomaly_in_window": has_anomaly_in_window,
+            "consecutive_anomalies": consecutive_anomalies,
+            "explanation_ru": explanation.strip(),
+            "no_failure_prediction_note": _TREND_NO_PREDICTION_NOTE,
+            "forecast_included": False,
+        }
+
+    prev_s = scores[-2]
+    delta = round(last_s - first_s, 4)
+    step_delta = round(last_s - prev_s, 4)
+    first_id = valid[0]["session_id"]
+    last_id = valid[-1]["session_id"]
+
+    if (
+        has_anomaly_in_window
+        and valid[-1]["status"] == "normal"
+        and last_s < max_s
+        and step_delta <= -0.10
+    ):
+        direction = "decreasing"
+        direction_label_ru = "Снижение после ранее зафиксированного отклонения"
+        base_expl = (
+            f"По {len(valid)} валидным проверкам показатель снизился до {last_s:.2f} ({last_id}) "
+            f"после максимума {max_s:.2f} (последний шаг {step_delta:+.2f}; "
+            f"от {first_id} {first_s:.2f} к {last_id} {last_s:.2f}, итог {delta:+.2f}). "
+            "Отсутствие отклонения на последнем замере не является автоматическим допуском — "
+            "оценку эксплуатации выполняет ответственный механик."
+        )
+    elif (delta >= _TREND_DEADBAND and step_delta >= -0.05) or step_delta >= 0.15:
+        direction = "increasing"
+        direction_label_ru = "Рост показателя"
+        base_expl = (
+            f"Зафиксирован рост anomaly_score по {len(valid)} валидным проверкам: "
+            f"с {first_s:.2f} ({first_id}) до {last_s:.2f} ({last_id}), "
+            f"изменение {delta:+.2f} (последний шаг {step_delta:+.2f}, диапазон {min_s:.2f}–{max_s:.2f})."
+        )
+    elif (delta <= -_TREND_DEADBAND and step_delta <= 0.05) or step_delta <= -0.15:
+        direction = "decreasing"
+        direction_label_ru = "Снижение показателя"
+        base_expl = (
+            f"Зафиксировано снижение anomaly_score по {len(valid)} валидным проверкам: "
+            f"с {first_s:.2f} ({first_id}) до {last_s:.2f} ({last_id}), "
+            f"изменение {delta:+.2f} (последний шаг {step_delta:+.2f}, диапазон {min_s:.2f}–{max_s:.2f})."
+        )
+    else:
+        direction = "stable"
+        direction_label_ru = "Стабильный уровень"
+        base_expl = (
+            f"Показатель anomaly_score по {len(valid)} валидным проверкам остаётся в стабильном диапазоне "
+            f"{min_s:.2f}–{max_s:.2f}: с {first_s:.2f} ({first_id}) до {last_s:.2f} ({last_id}), "
+            f"изменение {delta:+.2f} (последний шаг {step_delta:+.2f})."
+        )
+
+    return {
+        "direction": direction,
+        "direction_label_ru": direction_label_ru,
+        "delta": delta,
+        "latest_step_delta": step_delta,
+        "valid_points_count": len(valid),
+        "gap_points_count": gap_count,
+        "first_valid_score": first_s,
+        "last_valid_score": last_s,
+        "min_score": min_s,
+        "max_score": max_s,
+        "latest_check_failed": latest_check_failed,
+        "has_anomaly_in_window": has_anomaly_in_window,
+        "consecutive_anomalies": consecutive_anomalies,
+        "explanation_ru": f"{base_expl}{gap_note}{latest_fail_note}".strip(),
+        "no_failure_prediction_note": _TREND_NO_PREDICTION_NOTE,
+        "forecast_included": False,
+    }
+
+
+def _evaluate_vehicle_triage(
+    card: VehicleCard,
+    all_points: Sequence[dict[str, Any]],
+    *,
+    catalog: FleetCatalogPort,
+    submitted_tickets: Sequence[SubmissionRecord],
+    warning_threshold: float,
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    """Classify a vehicle into normal / attention / quarantine with justified policy-aligned priority."""
+    window_points = list(all_points[-5:])
+    trend = _compute_history_trend(window_points)
+    latest = all_points[-1] if all_points else None
+    latest_ts_parsed = _safe_parse_timestamp_utc(latest["recorded_at"] if latest else None)
+    latest_epoch = (
+        (latest_ts_parsed[1] - _EPOCH_UTC).total_seconds() if latest_ts_parsed[0] == 0 else float("-inf")
+    )
+    prior_anomalies = sum(
+        1 for p in all_points[:-1] if p["status"] == "anomaly" and not p["requires_repeat_recording"]
+    )
+
+    urgency: UrgencyLevel | None = None
+    base_urgency: UrgencyLevel | None = None
+    requires_repeat = False
+    requires_ack_warning = False
+
+    if latest is None or latest["status"] is None:
+        triage_status = "attention"
+        triage_label_ru = "Требует внимания"
+        triage_reason_code = "missing_data"
+        triage_reason_ru = (
+            "Данные диагностических проверок отсутствуют или неполны: требуется первичная проверка "
+            "(не относится к норме или карантину)."
+        )
+        bucket_rank = 2
+        sub_rank = 0
+        sort_score = -1.0
+        priority_score = 25
+    elif latest["requires_repeat_recording"]:
+        triage_status = "attention"
+        triage_label_ru = "Требует внимания"
+        triage_reason_code = "repeat_recording_required"
+        triage_reason_ru = (
+            "Последняя запись отбракована (check_failed / качество bad): выводы о состоянии двигателя "
+            "не делаются, ТС не помещается в карантин — требуется повторная запись."
+        )
+        requires_repeat = True
+        bucket_rank = 2
+        sub_rank = 1
+        sort_score = -1.0
+        priority_score = 30
+    elif latest["status"] == "anomaly":
+        fault_code = latest["anomaly_type"]
+        fault_entry = _resolve_fault_entry(catalog, fault_code)
+        base_urgency = fault_entry.base_urgency if fault_entry is not None else "medium"
+        score = latest["anomaly_score"]
+        conf = latest["confidence"]
+        escalated = False
+        if score is not None and score >= SCORE_ESCALATION_THRESHOLD and base_urgency != "high":
+            urgency = _URGENCY_LADDER[_URGENCY_LADDER.index(base_urgency) + 1]
+            escalated = True
+        else:
+            urgency = base_urgency
+
+        requires_ack_warning = bool(
+            latest["signal_quality"] == "warning"
+            or (conf is not None and conf < warning_threshold)
+            or (score is not None and score < SOFT_LOW_ANOMALY_SCORE_THRESHOLD)
+        )
+        fault_label = (
+            f"{fault_code} ({latest['anomaly_title']})"
+            if fault_code and latest["anomaly_title"]
+            else (fault_code or "без кода")
+        )
+        score_txt = f"{score:.2f}" if score is not None else "н/д"
+        warn_suffix = (
+            " Требуется очный осмотр и явное подтверждение из-за предупреждения качества записи "
+            "или сниженной уверенности ML."
+            if requires_ack_warning
+            else ""
+        )
+        sort_score = float(score) if score is not None else -1.0
+        score_unit = float(score) if score is not None else 0.0
+
+        if urgency == "high":
+            triage_status = "quarantine"
+            triage_label_ru = "Карантин"
+            bucket_rank = 3
+            if base_urgency == "high":
+                triage_reason_code = "critical_fault_high"
+                triage_reason_ru = (
+                    f"Высокий приоритет ({fault_label}, anomaly_score={score_txt}): базовая критичность узла high — "
+                    f"рекомендация: {URGENCY_OPERATIONAL_MEANINGS['high']} "
+                    f"(не является автоматическим запретом без подтверждённой ссылки на руководство).{warn_suffix}"
+                )
+                sub_rank = 2
+                priority_score = min(100, 90 + round(score_unit * 10))
+            else:
+                triage_reason_code = "escalated_score_high"
+                triage_reason_ru = (
+                    f"Высокий приоритет ({fault_label}, anomaly_score={score_txt} >= "
+                    f"{SCORE_ESCALATION_THRESHOLD:.2f}): базовая срочность {base_urgency} повышена на +1 ступень "
+                    f"до high — рекомендация: {URGENCY_OPERATIONAL_MEANINGS['high']}.{warn_suffix}"
+                )
+                sub_rank = 1
+                priority_score = min(89, 80 + round(score_unit * 9))
+        elif urgency == "medium":
+            triage_status = "attention"
+            triage_label_ru = "Требует внимания"
+            triage_reason_code = "anomaly_medium"
+            bucket_rank = 2
+            sub_rank = 3
+            priority_score = min(75, 55 + round(score_unit * 20))
+            if escalated:
+                triage_reason_ru = (
+                    f"Средний приоритет ({fault_label}, anomaly_score={score_txt} >= "
+                    f"{SCORE_ESCALATION_THRESHOLD:.2f}): базовая срочность {base_urgency} повышена на +1 ступень "
+                    f"до medium — плановая дефектовка на ближайшем ТО под наблюдением.{warn_suffix}"
+                )
+            else:
+                triage_reason_ru = (
+                    f"Средний приоритет ({fault_label}, anomaly_score={score_txt}): "
+                    f"плановая дефектовка на ближайшем ТО под контролем механика.{warn_suffix}"
+                )
+        else:
+            triage_status = "attention"
+            triage_label_ru = "Требует внимания"
+            triage_reason_code = "anomaly_low"
+            bucket_rank = 2
+            sub_rank = 2
+            priority_score = min(54, 35 + round(score_unit * 19))
+            triage_reason_ru = (
+                f"Низкий приоритет ({fault_label}, anomaly_score={score_txt}): "
+                f"плановая проверка узла при следующем обслуживании.{warn_suffix}"
+            )
+    else:
+        triage_status = "normal"
+        triage_label_ru = "Норма"
+        triage_reason_code = "normal_latest"
+        score = latest["anomaly_score"]
+        score_txt = f"{score:.2f}" if score is not None else "н/д"
+        prior_suffix = f" В истории ранее фиксировались отклонения ({prior_anomalies})." if prior_anomalies else ""
+        triage_reason_ru = (
+            f"По последней проверке отклонений не выявлено (anomaly_score={score_txt}).{prior_suffix} "
+            "Окончательное решение по эксплуатации принимает ответственный механик."
+        )
+        bucket_rank = 1
+        sub_rank = 1 if prior_anomalies > 0 else 0
+        sort_score = float(score) if score is not None else -1.0
+        base_normal_score = round((float(score) if score is not None else 0.0) * 20)
+        priority_score = min(22, base_normal_score + (2 if prior_anomalies else 0))
+
+    latest_ticket_id = submitted_tickets[-1].external_ticket_id if submitted_tickets else None
+    item = {
+        "vehicle_id": card.vehicle_id,
+        "plate": card.plate,
+        "model": card.model,
+        "display_model": card.model if (isinstance(card.model, str) and card.model.strip()) else "Модель не указана",
+        "engine_model": card.engine_model,
+        "engine_group": card.engine_group,
+        "session_count": len(all_points),
+        "triage_status": triage_status,
+        "triage_label_ru": triage_label_ru,
+        "triage_reason_code": triage_reason_code,
+        "triage_reason_ru": triage_reason_ru,
+        "urgency": urgency,
+        "base_urgency": base_urgency,
+        "priority_score": priority_score,
+        "priority_rank": 0,
+        "requires_repeat_recording": requires_repeat,
+        "requires_ack_warning": requires_ack_warning,
+        "latest_session_id": latest["session_id"] if latest is not None else None,
+        "latest_recorded_at": latest["recorded_at"] if latest is not None else None,
+        "latest_status": latest["status"] if latest is not None else None,
+        "latest_signal_quality": latest["signal_quality"] if latest is not None else None,
+        "latest_anomaly_type": latest["anomaly_type"] if latest is not None else None,
+        "latest_anomaly_title": latest["anomaly_title"] if latest is not None else None,
+        "latest_anomaly_score": latest["anomaly_score"] if latest is not None else None,
+        "latest_confidence": latest["confidence"] if latest is not None else None,
+        "trend_direction": trend["direction"],
+        "trend_delta": trend["delta"],
+        "submitted_tickets_count": len(submitted_tickets),
+        "latest_ticket_id": latest_ticket_id,
+    }
+    sort_key = (
+        -bucket_rank,
+        -sub_rank,
+        -sort_score,
+        -int(trend["consecutive_anomalies"]),
+        -latest_epoch,
+        card.vehicle_id,
+    )
+    return item, sort_key
+
+
+def _fleet_triage_policy_metadata() -> dict[str, Any]:
+    return {
+        "rule_version": _FLEET_TRIAGE_RULE_VERSION,
+        "score_escalation_threshold": SCORE_ESCALATION_THRESHOLD,
+        "high_base_faults": list(_HIGH_BASE_FAULT_CODES),
+        "bad_recording_is_quarantine": False,
+        "quarantine_rule_ru": (
+            "Последняя проверка — отклонение (anomaly) с эффективной срочностью high: "
+            "критический базовый код (F02, F03, F14) либо код со срочностью medium при anomaly_score >= 0.85 "
+            "(ограниченное повышение +1 ступень; уверенность confidence не меняет приоритет)."
+        ),
+        "attention_rule_ru": (
+            "Отклонения со срочностью medium/low, сбой записи (check_failed / signal_quality=bad — "
+            "только повторная запись, не карантин), либо отсутствие данных проверок."
+        ),
+        "normal_rule_ru": (
+            "Последняя проверка завершилась со статусом normal при годном качестве сигнала."
+        ),
+        "dispatch_permission_note_ru": (
+            "Сводка парка носит информационно-рекомендательный характер: не заменяет очную дефектовку, "
+            "не формирует запрет эксплуатации без ссылки на руководство и не выдаёт автоматический допуск в рейс."
+        ),
+    }
+
+
 class CatalogStoreHistoryReader(HistoryReaderPort):
     """Default HistoryReaderPort backed by FleetCatalogPort and StateStorePort."""
 
-    def __init__(self, catalog: FleetCatalogPort, state_store: StateStorePort) -> None:
+    def __init__(
+        self,
+        catalog: FleetCatalogPort,
+        state_store: StateStorePort,
+        *,
+        warning_confidence_threshold: float = 0.65,
+    ) -> None:
         self._catalog = catalog
         self._state_store = state_store
+        self._warning_threshold = float(warning_confidence_threshold)
 
     def get_vehicle_history(self, vehicle_id: str, limit: int = 5) -> dict[str, Any]:
-        """Return recent recorded inspection sessions, enriched tickets, and factual B1 comparisons."""
+        """Return chronological inspection points (null-safe), B2 trend, B3 triage, and enriched B1 memory."""
         bounded_limit = max(1, min(int(limit), 20))
-        vehicle = self._catalog.get_vehicle(vehicle_id)
-        all_sessions = self._catalog.list_sessions(vehicle_id)
-        recent_sessions = all_sessions[-bounded_limit:]
+        cleaned_id = vehicle_id.strip() if isinstance(vehicle_id, str) else ""
+        vehicle = self._catalog.get_vehicle(cleaned_id) if cleaned_id else None
+        catalog_sessions = self._catalog.list_sessions(cleaned_id) if vehicle is not None else []
+        submitted = self._state_store.list_submitted_tickets_for_vehicle(cleaned_id) if vehicle is not None else []
 
-        # Merge any persisted runtime ML diagnoses from vehicle_contexts for this vehicle_id
-        # without ever coercing check_failed None metrics to 0.
+        # Overlay persisted runtime ML diagnoses from vehicle_contexts without coercing check_failed None to 0.
         diag_by_session: dict[str, dict[str, Any]] = {}
         diag_lister = getattr(self._state_store, "list_diagnosed_sessions_for_vehicle", None)
-        if callable(diag_lister):
-            for rec in diag_lister(vehicle_id, limit=bounded_limit):
+        if vehicle is not None and callable(diag_lister):
+            for rec in diag_lister(cleaned_id, limit=max(bounded_limit, 20)):
                 sid = str(rec.get("session_id") or "")
                 if sid:
                     diag_by_session[sid] = rec
 
-        score_series: list[dict[str, Any]] = []
-        sessions_out: list[dict[str, Any]] = []
+        merged_sessions: list[SessionSummary] = []
         seen_sids: set[str] = set()
-        for sess in recent_sessions:
+        for sess in catalog_sessions:
             seen_sids.add(sess.session_id)
             diag_rec = diag_by_session.get(sess.session_id)
-            status = sess.status if sess.status is not None else (diag_rec.get("status") if diag_rec else None)
-            sig_q = (
-                sess.signal_quality
-                if sess.signal_quality is not None
-                else (diag_rec.get("signal_quality") if diag_rec else None)
-            )
+            if diag_rec is None:
+                merged_sessions.append(sess)
+                continue
+            status = sess.status if sess.status is not None else diag_rec.get("status")
+            sig_q = sess.signal_quality if sess.signal_quality is not None else diag_rec.get("signal_quality")
+            is_failed = status == "check_failed" or sig_q == "bad"
             a_score = (
-                sess.anomaly_score
-                if sess.anomaly_score is not None
-                else (diag_rec.get("anomaly_score") if diag_rec else None)
+                None
+                if is_failed
+                else (sess.anomaly_score if sess.anomaly_score is not None else diag_rec.get("anomaly_score"))
             )
             conf = (
-                sess.confidence
-                if sess.confidence is not None
-                else (diag_rec.get("confidence") if diag_rec else None)
+                None
+                if is_failed
+                else (sess.confidence if sess.confidence is not None else diag_rec.get("confidence"))
             )
             a_type = (
-                sess.anomaly_type
-                if sess.anomaly_type is not None
-                else (diag_rec.get("anomaly_type") if diag_rec else None)
+                None
+                if is_failed
+                else (sess.anomaly_type if sess.anomaly_type is not None else diag_rec.get("anomaly_type"))
             )
-            if status == "check_failed":
-                a_score = None
-                conf = None
-                a_type = None
-            sess_dict = sess.model_dump(mode="json")
-            sess_dict.update(
-                {
-                    "status": status,
-                    "signal_quality": sig_q,
-                    "anomaly_score": a_score,
-                    "confidence": conf,
-                    "anomaly_type": a_type,
-                }
+            merged_sessions.append(
+                sess.model_copy(
+                    update={
+                        "status": status,
+                        "signal_quality": sig_q,
+                        "anomaly_score": a_score,
+                        "confidence": conf,
+                        "anomaly_type": a_type,
+                    }
+                )
             )
-            sessions_out.append(sess_dict)
-            score_series.append(
-                {
-                    "session_id": sess.session_id,
-                    "recorded_at": sess.recorded_at,
-                    "status": status,
-                    "signal_quality": sig_q,
-                    "anomaly_score": a_score,
-                    "confidence": conf,
-                    "anomaly_type": a_type,
-                    "anomaly_title": diag_rec.get("anomaly_title") if diag_rec else None,
-                }
-            )
-
         for sid, diag_rec in diag_by_session.items():
             if sid in seen_sids:
                 continue
             st_val = diag_rec.get("status")
-            entry = {
-                "session_id": sid,
-                "recorded_at": diag_rec.get("recorded_at"),
-                "status": st_val,
-                "signal_quality": diag_rec.get("signal_quality"),
-                "anomaly_score": None if st_val == "check_failed" else diag_rec.get("anomaly_score"),
-                "confidence": None if st_val == "check_failed" else diag_rec.get("confidence"),
-                "anomaly_type": None if st_val == "check_failed" else diag_rec.get("anomaly_type"),
-                "anomaly_title": None if st_val == "check_failed" else diag_rec.get("anomaly_title"),
-            }
-            score_series.append(entry)
-            sessions_out.append(
-                {
-                    "session_id": sid,
-                    "vehicle_id": vehicle_id,
-                    "recorded_at": diag_rec.get("recorded_at") or "",
-                    "status": entry["status"],
-                    "signal_quality": entry["signal_quality"],
-                    "anomaly_score": entry["anomaly_score"],
-                    "confidence": entry["confidence"],
-                    "anomaly_type": entry["anomaly_type"],
-                }
+            sig_val = diag_rec.get("signal_quality")
+            is_failed = st_val == "check_failed" or sig_val == "bad"
+            merged_sessions.append(
+                SessionSummary(
+                    session_id=sid,
+                    vehicle_id=cleaned_id,
+                    recorded_at=str(diag_rec.get("recorded_at") or ""),
+                    status=st_val,
+                    signal_quality=sig_val,
+                    anomaly_score=None if is_failed else _finite_metric(diag_rec.get("anomaly_score")),
+                    confidence=None if is_failed else _finite_metric(diag_rec.get("confidence")),
+                    anomaly_type=None if is_failed else diag_rec.get("anomaly_type"),
+                )
             )
-        if len(score_series) > bounded_limit:
-            score_series = score_series[-bounded_limit:]
-            sessions_out = sessions_out[-bounded_limit:]
+
+        tickets_by_session: dict[str, list[str]] = {}
+        for rec in submitted:
+            if rec.session_id and rec.external_ticket_id:
+                tickets_by_session.setdefault(rec.session_id, []).append(rec.external_ticket_id)
+
+        all_points = _build_chronological_points(
+            merged_sessions,
+            catalog=self._catalog,
+            tickets_by_session=tickets_by_session,
+        )
+        for pt in all_points:
+            if pt["anomaly_title"] is None and not pt["requires_repeat_recording"]:
+                diag_rec = diag_by_session.get(str(pt["session_id"]))
+                if diag_rec and diag_rec.get("anomaly_title"):
+                    pt["anomaly_title"] = diag_rec.get("anomaly_title")
+
+        recent_points = all_points[-bounded_limit:]
+        recent_ids = {p["session_id"] for p in recent_points}
+        ordered_sessions = sorted(
+            merged_sessions,
+            key=lambda sess: (_safe_parse_timestamp_utc(sess.recorded_at), sess.session_id),
+        )
+        recent_sessions = [sess for sess in ordered_sessions if sess.session_id in recent_ids][-bounded_limit:]
 
         enriched_lister = getattr(self._state_store, "list_submitted_tickets_for_vehicle_enriched", None)
-        submitted_raw = self._state_store.list_submitted_tickets_for_vehicle(vehicle_id)
-        if callable(enriched_lister):
-            recent_tickets_out = list(enriched_lister(vehicle_id, limit=bounded_limit))
+        if vehicle is not None and callable(enriched_lister):
+            recent_tickets_out = list(enriched_lister(cleaned_id, limit=bounded_limit))
         else:
             recent_tickets_out = [
                 {
@@ -519,28 +996,69 @@ class CatalogStoreHistoryReader(HistoryReaderPort):
                     "conclusion": None,
                     "created_at": item.created_at,
                 }
-                for item in submitted_raw[-bounded_limit:]
+                for item in submitted[-bounded_limit:]
             ]
 
+        trend = _compute_history_trend(recent_points)
         trend_direction, comparison_notes = _summarize_vehicle_history_dynamics(
-            score_series,
+            recent_points,
             recent_tickets_out,
         )
+        triage: dict[str, Any] | None = None
+        if vehicle is not None:
+            triage_item, _ = _evaluate_vehicle_triage(
+                vehicle,
+                all_points,
+                catalog=self._catalog,
+                submitted_tickets=submitted,
+                warning_threshold=self._warning_threshold,
+            )
+            triage = {
+                "triage_status": triage_item["triage_status"],
+                "triage_label_ru": triage_item["triage_label_ru"],
+                "triage_reason_code": triage_item["triage_reason_code"],
+                "triage_reason_ru": triage_item["triage_reason_ru"],
+                "urgency": triage_item["urgency"],
+                "base_urgency": triage_item["base_urgency"],
+                "priority_score": triage_item["priority_score"],
+                "requires_repeat_recording": triage_item["requires_repeat_recording"],
+                "requires_ack_warning": triage_item["requires_ack_warning"],
+            }
+
         return {
-            "vehicle_id": vehicle_id,
+            "vehicle_id": vehicle.vehicle_id if vehicle is not None else cleaned_id,
             "found": vehicle is not None,
-            "vehicle": vehicle.model_dump(mode="json") if vehicle is not None else None,
-            "sessions": sessions_out,
-            "anomaly_score_series": score_series,
+            "vehicle": (
+                {
+                    **vehicle.model_dump(mode="json"),
+                    "display_model": (
+                        vehicle.model
+                        if (isinstance(vehicle.model, str) and vehicle.model.strip())
+                        else "Модель не указана"
+                    ),
+                }
+                if vehicle is not None
+                else None
+            ),
+            "sessions": [sess.model_dump(mode="json") for sess in recent_sessions],
+            "anomaly_score_series": recent_points,
+            "trend": trend,
+            "triage": triage,
             "submitted_tickets": recent_tickets_out,
             "trend_direction": trend_direction,
             "comparison_notes": comparison_notes,
-            "total_sessions": max(len(all_sessions), len(sessions_out)),
-            "total_submitted_tickets": len(submitted_raw),
+            "total_sessions": len(all_points),
+            "total_submitted_tickets": len(submitted),
         }
 
-    def get_fleet_summary(self) -> dict[str, Any]:
-        """Return a read-only overview of fleet vehicle counts and latest session statuses."""
+    def get_fleet_summary(
+        self,
+        *,
+        status: str | None = None,
+        engine_group: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Return B3 Chief Mechanic fleet overview with normal/attention/quarantine counts and priority list."""
         vehicles = self._catalog.list_vehicles()
         status_counts: dict[str, int] = {
             "normal": 0,
@@ -549,18 +1067,96 @@ class CatalogStoreHistoryReader(HistoryReaderPort):
             "no_data": 0,
         }
         group_counts: dict[str, int] = {"G1": 0, "G2": 0, "G3": 0, "G4": 0}
+        triage_counts: dict[str, int] = {"normal": 0, "attention": 0, "quarantine": 0}
+        attention_breakdown: dict[str, int] = {
+            "anomaly": 0,
+            "repeat_recording": 0,
+            "missing_data": 0,
+        }
+
+        ranked_entries: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         for card in vehicles:
             group_counts[card.engine_group] = group_counts.get(card.engine_group, 0) + 1
             sessions = self._catalog.list_sessions(card.vehicle_id)
-            if not sessions or sessions[-1].status is None:
+            submitted = self._state_store.list_submitted_tickets_for_vehicle(card.vehicle_id)
+            tickets_by_session: dict[str, list[str]] = {}
+            for rec in submitted:
+                if rec.session_id and rec.external_ticket_id:
+                    tickets_by_session.setdefault(rec.session_id, []).append(rec.external_ticket_id)
+
+            all_points = _build_chronological_points(
+                sessions,
+                catalog=self._catalog,
+                tickets_by_session=tickets_by_session,
+            )
+            if not all_points or all_points[-1]["status"] is None:
                 status_counts["no_data"] += 1
             else:
-                latest_status = sessions[-1].status
-                status_counts[latest_status] = status_counts.get(latest_status, 0) + 1
+                latest_raw_status = str(all_points[-1]["status"])
+                status_counts[latest_raw_status] = status_counts.get(latest_raw_status, 0) + 1
+
+            item, sort_key = _evaluate_vehicle_triage(
+                card,
+                all_points,
+                catalog=self._catalog,
+                submitted_tickets=submitted,
+                warning_threshold=self._warning_threshold,
+            )
+            bucket = str(item["triage_status"])
+            triage_counts[bucket] = triage_counts.get(bucket, 0) + 1
+            if bucket == "attention":
+                reason_code = str(item["triage_reason_code"])
+                if reason_code == "repeat_recording_required":
+                    attention_breakdown["repeat_recording"] += 1
+                elif reason_code == "missing_data":
+                    attention_breakdown["missing_data"] += 1
+                else:
+                    attention_breakdown["anomaly"] += 1
+            ranked_entries.append((sort_key, item))
+
+        ranked_entries.sort(key=lambda pair: pair[0])
+        ordered_items: list[dict[str, Any]] = []
+        for idx, (_, item) in enumerate(ranked_entries, start=1):
+            item["priority_rank"] = idx
+            ordered_items.append(item)
+
+        filtered = ordered_items
+        if isinstance(status, str) and status.strip():
+            norm_status = status.strip().lower()
+            filtered = [item for item in filtered if item["triage_status"] == norm_status]
+        if isinstance(engine_group, str) and engine_group.strip():
+            norm_group = engine_group.strip().upper()
+            filtered = [item for item in filtered if item["engine_group"] == norm_group]
+        if isinstance(query, str) and query.strip():
+            needle = query.strip().lower().replace("ё", "е")
+            filtered = [
+                item
+                for item in filtered
+                if needle
+                in " ".join(
+                    str(part or "")
+                    for part in (
+                        item["vehicle_id"],
+                        item["plate"],
+                        item["display_model"],
+                        item["engine_model"],
+                        item["latest_anomaly_type"],
+                        item["latest_anomaly_title"],
+                    )
+                )
+                .lower()
+                .replace("ё", "е")
+            ]
+
         return {
             "total_vehicles": len(vehicles),
+            "filtered_total": len(filtered),
+            "counts": triage_counts,
+            "attention_breakdown": attention_breakdown,
             "engine_groups": group_counts,
             "latest_status_counts": status_counts,
+            "triage_policy": _fleet_triage_policy_metadata(),
+            "vehicles": filtered,
         }
 
 
@@ -1480,7 +2076,11 @@ def create_app(
     else:
         resolved_verifier = verifier
     resolved_llm = llm_provider or EgressSafeLLMProvider(settings=cfg)
-    resolved_history = history_reader or CatalogStoreHistoryReader(resolved_catalog, resolved_store)
+    resolved_history = history_reader or CatalogStoreHistoryReader(
+        resolved_catalog,
+        resolved_store,
+        warning_confidence_threshold=float(cfg.dm_warning_confidence_threshold),
+    )
     resolved_orchestrator = orchestrator or DiagnosticOrchestrator(
         ml_client=resolved_ml_client,
         retriever=resolved_retriever,

@@ -1,0 +1,249 @@
+/* Optional B2 Trend Chart & B3 Chief Mechanic Fleet Dashboard Styles (strict style-src 'self') */
+.fleet-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.fleet-kpi {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-height: 44px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+.fleet-kpi-active {
+  box-shadow: inset 0 0 0 2px var(--primary);
+}
+.fleet-kpi-label,
+.fleet-kpi-sub {
+  font-size: 11.5px;
+  color: inherit;
+}
+.fleet-kpi-val {
+  font-size: 18px;
+  line-height: 1.2;
+}
+.fleet-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--control-border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+}
+.fleet-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: 360px;
+  container-type: inline-size;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.fleet-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+  --c1: "№";
+  --c3: "Статус";
+  --c4: "Оценка";
+  --c5: "Заявки";
+}
+.fleet-table th,
+.fleet-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 6px;
+  text-align: left;
+  vertical-align: top;
+}
+.fleet-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--surface-alt);
+  z-index: 1;
+  padding: 0;
+}
+.fleet-sort-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.fleet-table th[aria-sort="ascending"] .fleet-sort-ind::after {
+  content: "▲";
+}
+.fleet-table th[aria-sort="descending"] .fleet-sort-ind::after {
+  content: "▼";
+}
+.fleet-veh-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fleet-row-active {
+  background: var(--info-bg);
+}
+.fleet-policy {
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--bg);
+}
+.fleet-detail {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.trend-figure {
+  margin: 0;
+}
+.trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.trend-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.trend-grid-mid,
+.trend-grid-warn {
+  stroke-dasharray: 3 3;
+  stroke-width: 1;
+}
+.trend-grid-mid {
+  stroke: var(--control-border);
+}
+.trend-grid-warn {
+  stroke: var(--warn-border);
+}
+.trend-line {
+  stroke: var(--primary);
+  stroke-width: 2;
+}
+.trend-pt-normal {
+  fill: var(--ok-border);
+}
+.trend-pt-anomaly {
+  fill: var(--danger-border);
+}
+.trend-pt-gap {
+  fill: var(--surface);
+  stroke: var(--warn-border);
+  stroke-width: 2;
+  stroke-dasharray: 2 2;
+}
+.trend-gap-guide {
+  stroke: var(--warn-border);
+  stroke-width: 1.5;
+  stroke-dasharray: 3 3;
+}
+.trend-axis-lbl,
+.trend-x-lbl,
+.trend-x-sub,
+.trend-val-lbl,
+.trend-gap-lbl {
+  font-size: 9px;
+  fill: var(--muted);
+}
+.trend-val-lbl {
+  fill: var(--text);
+  font-weight: 700;
+}
+.trend-gap-lbl {
+  fill: var(--warn-text);
+  font-weight: 700;
+}
+.trend-caption {
+  margin-top: 6px;
+}
+.trend-subhead {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.trend-list,
+.trend-tickets {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.trend-item,
+.trend-ticket-item {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 13px;
+}
+.trend-item-active {
+  border-color: var(--primary);
+  background: var(--info-bg);
+}
+@container (width < 520px) {
+  .fleet-table,
+  .fleet-table tbody,
+  .fleet-table tr,
+  .fleet-table th,
+  .fleet-table td {
+    display: block;
+  }
+  .fleet-table thead {
+    display: none;
+  }
+  .fleet-table tr {
+    border-bottom: 2px solid var(--border);
+    padding: 6px;
+  }
+  .fleet-table td,
+  .fleet-table tbody th {
+    border: 0;
+    padding: 2px 0;
+  }
+  .fleet-table td:nth-child(1)::before {
+    content: var(--c1) ": ";
+    font-weight: 700;
+  }
+  .fleet-table td:nth-child(3)::before {
+    content: var(--c3) ": ";
+    font-weight: 700;
+  }
+  .fleet-table td:nth-child(4)::before {
+    content: var(--c4) ": ";
+    font-weight: 700;
+  }
+  .fleet-table td:nth-child(5)::before {
+    content: var(--c5) ": ";
+    font-weight: 700;
+  }
+}
