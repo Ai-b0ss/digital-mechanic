@@ -4,20 +4,21 @@ import * as I from "./components/inspection_panel.js";
 import { renderManualDrawer } from "./components/manual_drawer.js";
 import { renderTicketDrawer } from "./components/ticket_drawer.js";
 import { createVoiceController } from "./components/voice_input.js";
+import { renderEngineVisual } from "./components/engine_visual.js";
+import * as T from "./components/tgk_workspace.js";
 import * as U from "./state.js";
 
-const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{$(i).textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
+const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{const n=$(i);if(n)n.textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
 const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
 function initApp(){
   const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack(),vCtx=new Map();
   let ac=null,voice=null,fc=null,optCtrl=null,polKey="";
-  const syncCtx=(cs)=>{if(Array.isArray(cs))cs.forEach((c)=>{if(c?.vehicle_id&&c?.session_id&&!vCtx.has(c.vehicle_id))vCtx.set(c.vehicle_id,c.session_id);});};
   const authReq=async(m,p)=>{const r=await fetch(p,{method:m,credentials:"same-origin",headers:{Accept:"application/json"}});const d=await r.json().catch(()=>null);if(!r.ok||!d)throw new ApiError({status:r.status,code:d?.code||`HTTP_${r.status}`,messageRu:d?.message_ru||"Ошибка сессии."});return d;};
 
   const setAlert=(messageRu,tone="danger")=>set({alert:messageRu?{messageRu,tone}:null});
   const setOpt=(s,m)=>{U.clearNode(s);s.appendChild(el("option",{value:""},m));};
-  const syncBg=(o)=>[".skip-link","header","main"].forEach((q)=>{const n=document.querySelector(q);if(n){n.inert=o;if(o)n.setAttribute("aria-hidden","true");else n.removeAttribute("aria-hidden");}});
+  const syncBg=(o)=>[".skip-link","header","main","footer"].forEach((q)=>{const n=document.querySelector(q);if(n){n.inert=o;if(o)n.setAttribute("aria-hidden","true");else n.removeAttribute("aria-hidden");}});
   const openDrawer=(n,ref=null)=>{const ch=ds.open(n,document.activeElement instanceof HTMLElement?document.activeElement:null,ref);set({drawer:ds.current()});if(ch)$(`${n}-drawer`)?.focus();};
   const closeDrawers=()=>{
     const p=ds.close();if(!p)return;
@@ -27,6 +28,7 @@ function initApp(){
     else if(nx)$(`${nx}-drawer`)?.focus();
   };
   const openTicket=async()=>{if(!U.canOpenDraft(get()))return;openDrawer("ticket");if(!get().draft&&[S.DRAFT_READY,S.NEEDS_ACK,S.SUBMIT_FAILED].includes(get().state))await refresh();};
+  const nav=T.bindTgkNavigation({onSelectFleet:()=>optCtrl?.refresh?.(),onSwitchView:()=>voice?.cancel?.()});
 
   function render(st){
     I.renderServiceStatusPills($("service-status"),st.health,st.healthErr);
@@ -44,9 +46,14 @@ function initApp(){
     $("turn-progress").hidden=!st.busy;tx("turn-progress-text",st.progress||"Запрос...");
     $("btn-cancel-turn").disabled=!kOk;$("btn-cancel-rail").hidden=!kOk;
     const a=$("global-alert");a.hidden=!st.alert;
-    if(st.alert){a.className=`alert-bar ${st.alert.tone==="warn"?"alert-warn":st.alert.tone==="info"?"alert-info":""}`.trim();tx("global-alert-text",st.alert.messageRu);}
+    if(st.alert){a.className=`alert-bar alert-strip ${st.alert.tone==="warn"?"alert-warn":st.alert.tone==="info"?"alert-info":""}`.trim();tx("global-alert-text",st.alert.messageRu);}
     renderVerdictCard($("verdict-card"),st,{onOpenDraft:openTicket,onOpenManual});
+    T.syncHeroDiagState(st);
+    renderEngineVisual($("engine-slot"),st);
+    T.renderNextStepSlot($("next-step-slot"),st,{onOpenDraft:openTicket,onCreateDraft:createDraft,onOpenChat:()=>{$("chat-input")?.scrollIntoView?.({behavior:"smooth",block:"center"});$("chat-input")?.focus?.();},onFocusSession:()=>{$("session-select")?.focus?.();}});
+    T.renderChatVerdictBanner($("chat-verdict-banner"),st);
     I.renderOptionalMemorySlot($("optional-memory-slot"),st.vehicleMemory);
+    T.renderLedgerSlot($("tgk-ledger-slot"),st);
     const tl=$("chat-timeline"),ae0=document.activeElement,kid0=ae0&&tl.contains(ae0)?ae0.id:"";
     renderChatTimeline(tl,st,{onOpenManual,onOpenDraft:openTicket,onRequestDraft:createDraft,onToggleStep:(i,c)=>I.saveScopedObservation(ss,set((p)=>({...p,checkedSteps:{...p.checkedSteps,[i]:c}}))),onOutcomeChange:(o)=>I.saveScopedObservation(ss,set((p)=>({...p,obs:{...p.obs,outcome:o}}))),onNoteChange:(n)=>I.saveScopedObservation(ss,set((p)=>({...p,obs:{...p.obs,note:n}}))),onSendObservation:sendMsg,onApplyToDraft:applyObsToDraft});
     if(kid0){const k=$(kid0);if(k&&tl.contains(k)&&!k.disabled)k.focus();}
@@ -87,7 +94,7 @@ function initApp(){
     try{sessionStorage.removeItem("dm_chat_token");sessionStorage.removeItem("dm_chat_id");localStorage.removeItem("dm_chat_token");}catch{}
     api.setToken(null);
     const sn=await authReq("POST","/api/v1/auth/session");
-    syncCtx(sn.vehicle_contexts);
+    T.syncVehicleContexts(sn.vehicle_contexts,vCtx);
     if(sn.vehicle_id&&sn.session_id)vCtx.set(sn.vehicle_id,sn.session_id);
     set({chatId:sn.chat_id,chatToken:null,state:sn.state||S.IDLE,cv:sn.context_version??1});
     applyTurn(sn);return sn;
@@ -95,10 +102,10 @@ function initApp(){
   async function bindSelection(v,s){
     const {chatId:c,cv}=get();if(!c||!v||!s)return;
     setAlert(null);fc=null;ds.clear();vCtx.set(v,s);
-    try{const d=await api.selectContext(c,v,s);syncCtx(d?.vehicle_contexts);set({drawer:null,ticketErr:null,warnings:[]});applyTurn({...d,vehicle_id:d?.vehicle_id??v,session_id:d?.session_id??s,context_version:d?.context_version??cv+1,messages:Array.isArray(d?.messages)?d.messages:[],active_draft:d?.active_draft??null,submissions:Array.isArray(d?.submissions)?d.submissions:[],draft_stale:Boolean(d?.draft_stale),vehicle_memory:d?.vehicle_memory??null});optCtrl?.setActiveVehicle?.(v,s);}catch(e){setAlert(em(e,"Ошибка выбора."));}
+    try{const d=await api.selectContext(c,v,s);T.syncVehicleContexts(d?.vehicle_contexts,vCtx);set({drawer:null,ticketErr:null,warnings:[]});applyTurn({...d,vehicle_id:d?.vehicle_id??v,session_id:d?.session_id??s,context_version:d?.context_version??cv+1,messages:Array.isArray(d?.messages)?d.messages:[],active_draft:d?.active_draft??null,submissions:Array.isArray(d?.submissions)?d.submissions:[],draft_stale:Boolean(d?.draft_stale),vehicle_memory:d?.vehicle_memory??null});optCtrl?.setActiveVehicle?.(v,s);}catch(e){setAlert(em(e,"Ошибка выбора."));}
   }
   async function loadSessions(v,pref=null,skip=false){
-    const sel=$("session-select");setOpt(sel,"Загрузка...");set({vehicleId:v,sessionId:null,sessions:[]});
+    const sel=$("session-select");setOpt(sel,"Загрузка...");set(skip?{vehicleId:v,sessionId:null,sessions:[]}:{vehicleId:v,sessionId:null,sessions:[],diagnosis:null});
     try{
       const ls=await api.listSessions(v);U.clearNode(sel);
       if(!ls.length){setOpt(sel,"Нет записей");return set({sessions:[],sessionId:null});}
@@ -134,14 +141,14 @@ function initApp(){
   async function patchDraft(b){
     const {chatId:c,draft:dr}=get();if(!c||!dr)return;
     set({ticketBusy:true,ticketErr:null});
-    try{const d=await api.patchTicketDraft(c,dr.draft_id,b),u=U.extractDraft(d)||(d?.draft_id?d:dr);fc=null;set({draft:u,state:d?.state||get().state,ack:Boolean(u.inspection_acknowledged),ticketBusy:false});}
+    try{const d=await api.patchTicketDraft(c,dr.draft_id,b),u=U.extractDraft(d)||(d?.draft_id?d:dr);fc=null;set({draft:u,state:d?.state||get().state,ack:Boolean(u.inspection_acknowledged),ticketBusy:false});T.showToast("Черновик сохранён");}
     catch(err){const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка сохранения."});set({ticketBusy:false,ticketErr:e});if(e.code==="DRAFT_VERSION_CONFLICT")await refresh();}
   }
   async function confirmDraft(b){
     const {chatId:c,draft:dr}=get();if(!c||!dr)return;
     const done=(p)=>set({ticketBusy:false,...p}),ctx={vehicle_id:dr.vehicle_id,session_id:dr.session_id,draft_id:dr.draft_id};
     set({ticketBusy:true,ticketErr:null,state:S.SUBMITTING});
-    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim();done({state:S.SUBMITTED,sub:{...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid}});optCtrl?.refresh?.();}
+    try{const {data}=await api.confirmTicketDraft(c,dr.draft_id,b),tid=String(data.ticket_id||data.external_ticket_id||"").trim(),sub={...ctx,status:S.SUBMITTED,ticket_id:tid,external_ticket_id:tid};done({state:S.SUBMITTED,sub,subs:[...get().subs.filter((x)=>x.draft_id!==dr.draft_id),sub]});optCtrl?.refresh?.();T.showToast(`Заявка ${tid} отправлена в ТОиР`);}
     catch(err){
       const e=err instanceof ApiError?err:new ApiError({messageRu:"Ошибка отправки."}),k=e.code;
       if(e.status===504||k==="TOIR_OUTCOME_UNKNOWN"||k==="SUBMISSION_OUTCOME_UNKNOWN")done({state:S.SUBMIT_UNKNOWN,sub:{...ctx,status:S.SUBMIT_UNKNOWN,error_code:k}});
@@ -158,11 +165,12 @@ function initApp(){
     try{m("loaded",{page:await api.getManualPage(doc,pg)});}catch(e){m("error",{error:e instanceof ApiError?e:new ApiError({messageRu:"Ошибка загрузки."})});}
   }
   async function loadOpt(caps){
+    nav.syncCaps(caps);
     if(!caps?.b3_fleet_enabled&&!caps?.history_enabled)return;
-    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;nav.switchView("work");return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
   }
 
-  const on=(i,ev,f)=>$(i).addEventListener(ev,f);
+  const on=(i,ev,f)=>$(i)?.addEventListener(ev,f);
   [["btn-diagnose",diagnose],["btn-open-draft",openTicket],["btn-cancel-turn",cancelTurn],["btn-cancel-rail",cancelTurn],["btn-dismiss-alert",()=>setAlert(null)],["btn-close-ticket",closeDrawers],["btn-close-manual",closeDrawers],["drawer-backdrop",closeDrawers]].forEach(([i,f])=>on(i,"click",f));
   on("vehicle-select","change",(e)=>e.target.value&&loadSessions(e.target.value));
   on("session-select","change",(e)=>e.target.value&&bindSelection(get().vehicleId,e.target.value));
@@ -187,7 +195,7 @@ function initApp(){
     try{
       const [health,vehicles]=await Promise.all([api.getHealth(),api.listVehicles()]);
       const caps=health?.capabilities||{history_enabled:false,b3_fleet_enabled:false,voice_enabled:false},policy=health?.confidence_policy||{warning_threshold:0.65,repeat_first_threshold:0.5,min_ticket_confidence:0};
-      set({health,healthErr:false,caps,policy,vehicles});
+      set({health,healthErr:false,caps,policy,vehicles});api.listFaultTypes().then((faultTypes)=>set({faultTypes})).catch(()=>{});
       voice=createVoiceController({enabled:Boolean(caps.voice_enabled),buttonEl:$("btn-voice"),panelEl:$("voice-panel"),...I.buildVoiceCallbacks({get,getAc:()=>ac,getVoice:()=>voice,inputEl:$("chat-input"),diagnose,openTicket,cancelTurn})});
       const chat=await ensureChat(),vs=$("vehicle-select");U.clearNode(vs);
       if(!vehicles.length)setOpt(vs,"Нет машин");

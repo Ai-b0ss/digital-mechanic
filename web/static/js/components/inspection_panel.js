@@ -33,6 +33,51 @@ const OUTCOMES = [
 ];
 const OUTCOME_TEXT = Object.fromEntries(OUTCOMES);
 const fmtNum = (v, fb) => (Number.isFinite(Number(v)) ? Number(v).toFixed(2) : fb);
+const setBtnLabel = (buttonEl, text) => {
+  const lbl = buttonEl?.querySelector?.(".voice-button-label");
+  if (lbl) lbl.textContent = text;
+  else if (buttonEl) buttonEl.textContent = text;
+};
+const NON_BLOCKING_GAP_STATES = new Set([
+  S.DIAGNOSED_ANOMALY,
+  S.DRAFT_READY,
+  S.NEEDS_ACK,
+  S.SUBMITTING,
+  S.SUBMITTED,
+  S.SUBMIT_UNKNOWN,
+  S.SUBMIT_FAILED,
+]);
+
+export function isBlockingEvidenceGap(state, gap) {
+  return state === S.INSUFFICIENT_EVIDENCE || (Boolean(gap) && !NON_BLOCKING_GAP_STATES.has(state));
+}
+
+export const RISK_LABELS = Object.freeze({
+  high: "высокий",
+  moderate: "умеренный",
+  low: "низкий",
+});
+
+export function resolveDiagnosticRisk(st) {
+  const { diagnosis: d, state: ss, draft, gap, policy } = st || {};
+  if (!d && ss === S.IDLE) return { diagState: "idle", riskKey: "" };
+  if (ss === S.SERVICE_ERROR) return { diagState: "service_error", riskKey: "" };
+  if (ss === S.RECORDING_FAILURE || d?.status === "check_failed" || d?.signal_quality === "bad") {
+    return { diagState: "recording_failure", riskKey: "" };
+  }
+  if (isBlockingEvidenceGap(ss, gap)) return { diagState: "insufficient_evidence", riskKey: "" };
+  if (d?.status === "normal" || ss === S.NORMAL) return { diagState: "normal", riskKey: "" };
+  if (d?.status === "anomaly") {
+    const urg = draft?.urgency || draft?.urgency_rationale?.urgency || "";
+    const pol = normalizeConfidencePolicy(policy);
+    const score = Number.isFinite(Number(d.anomaly_score)) ? Number(d.anomaly_score) : null;
+    let riskKey = "moderate";
+    if (urg === "high" || (score !== null && score >= pol.scoreEscalationThreshold)) riskKey = "high";
+    else if (urg === "low" || (score !== null && score < 0.5)) riskKey = "low";
+    return { diagState: riskKey, riskKey };
+  }
+  return { diagState: "idle", riskKey: "" };
+}
 
 export const VOICE_ERRORS = Object.freeze({
   "not-allowed": "Нет доступа к микрофону. Разрешите микрофон в браузере или введите текст.",
@@ -174,6 +219,7 @@ export function renderConfidencePolicyDetails(raw) {
 }
 
 export function renderServiceStatusPills(box, health, healthErr) {
+  if (!box) return;
   clearNode(box);
   if (healthErr) return box.appendChild(el("span", "pill danger", "Сервис: недоступен"));
   if (!health) return box.appendChild(el("span", "pill", "Проверка..."));
@@ -205,8 +251,9 @@ export function buildVerdictView(st) {
   const { diagnosis: d, state: ss, gap, policy: rawPol } = st;
   const pol = normalizeConfidencePolicy(rawPol);
   if (!d && ss === S.IDLE) {
-    return { idle: true, pol };
+    return { idle: true, pol, diagState: "idle", riskKey: "" };
   }
+  const { diagState, riskKey } = resolveDiagnosticRisk(st);
   let cls = "";
   let badge = "Ожидание проверки";
   let title = "Готово к диагностике";
@@ -228,7 +275,7 @@ export function buildVerdictView(st) {
     badge = "✕ Сбой записи";
     title = d?.description || "Повторите запись";
     act = "Выводы о двигателе не делаются, заявка заблокирована. Повторите запись на холостом ходу.";
-  } else if (ss === S.INSUFFICIENT_EVIDENCE || gap) {
+  } else if (isBlockingEvidenceGap(ss, gap)) {
     badge = "◌ Недостаточно данных";
     title = d?.anomaly_title || "Нет процедуры в руководстве";
     act = "Заявка не отправляется — оформите дефектовку вне системы по порядку автопарка.";
@@ -245,7 +292,7 @@ export function buildVerdictView(st) {
       ? `Низкая уверенность (< ${pol.repeatFirstThreshold.toFixed(2)}): сначала повторите запись; при подтверждении осмотра возможна дефектовка.`
       : U.needsConfidenceWarning(d, pol.warningThreshold)
         ? "Есть предупреждение по сигналу или уверенности: выполните очный осмотр по шагам ниже."
-        : "Выполните пошаговые проверки по руководству и зафиксируйте наблюдения осмотра.";
+        : "Предполагаемое отклонение по акустике — выполните пошаговые проверки по руководству и зафиксируйте осмотр.";
   }
   const sigCls = d?.signal_quality === "bad" ? "danger" : d?.signal_quality === "warning" ? "warn" : d?.signal_quality === "good" ? "ok" : "";
   const sigLabel = d?.signal_quality ? formatSignalQuality(d.signal_quality) : "";
@@ -259,7 +306,7 @@ export function buildVerdictView(st) {
         ? `Низкая уверенность (< ${pol.repeatFirstThreshold.toFixed(2)}, порог предупреждения < ${pol.warningThreshold.toFixed(2)}): сначала повторите запись; отправка заявки только после очного осмотра и подтверждения.`
         : `Предупреждение: сигнал «${sigLabel}» или уверенность < ${pol.warningThreshold.toFixed(2)}. Требуется очный осмотр.`;
   }
-  return { idle: false, cls, badge, title, act, sigCls, sigLabel, warnMsg, pol };
+  return { idle: false, cls, badge, title, act, sigCls, sigLabel, warnMsg, pol, diagState, riskKey };
 }
 
 export function renderVerdictTechDetails(d, { vehicle = null, sessionId = null, policy = null, cv = 1, signalLabel = "" } = {}) {
@@ -505,9 +552,15 @@ export function mergeObservationDraftForm(d, fc, obsText) {
 }
 
 export function renderVerdictCardImpl(box, st, { onOpenDraft = () => {}, onOpenManual = () => {} } = {}) {
+  if (!box) return;
   clearNode(box);
   const { diagnosis: d, state: ss, draft, draftStale, sub, vehicles, vehicleId, sessionId, cv } = st;
   const v = buildVerdictView(st);
+  if (box.dataset) {
+    box.dataset.diagState = v.diagState || "idle";
+    if (v.riskKey) box.dataset.risk = v.riskKey;
+    else delete box.dataset.risk;
+  }
   if (v.idle) {
     return box.append(
       el("span", "verdict-badge", "Ожидание проверки"),
@@ -515,13 +568,17 @@ export function renderVerdictCardImpl(box, st, { onOpenDraft = () => {}, onOpenM
     );
   }
   const veh = vehicles?.find?.((x) => x.vehicle_id === vehicleId) || null;
+  const metaPills = [
+    v.riskKey ? el("span", { className: "verdict-risk", dataset: { risk: v.riskKey } }, `Риск: ${RISK_LABELS[v.riskKey]}`) : null,
+    v.sigLabel ? el("span", `pill ${v.sigCls}`.trim(), `Сигнал: ${v.sigLabel}`) : null,
+  ].filter(Boolean);
   box.append(
     ...[
       el(
         "div",
         "row-between",
         el("span", `verdict-badge ${v.cls}`.trim(), v.badge),
-        v.sigLabel ? el("span", `pill ${v.sigCls}`.trim(), `Сигнал: ${v.sigLabel}`) : null,
+        metaPills.length ? el("div", "row", metaPills) : null,
       ),
       el("p", "verdict-title", v.title),
       v.act ? el("p", "verdict-action", v.act) : null,
@@ -595,8 +652,9 @@ export function createUnsupportedVoiceHandle({ enabled, cap, buttonEl, notify, s
   if (buttonEl) {
     buttonEl.hidden = !exp;
     if (exp) {
-      buttonEl.textContent = "Голос";
+      setBtnLabel(buttonEl, "Голос");
       buttonEl.setAttribute("aria-pressed", "false");
+      if (buttonEl.dataset) buttonEl.dataset.voiceState = "unavailable";
     }
   }
   sh([]);

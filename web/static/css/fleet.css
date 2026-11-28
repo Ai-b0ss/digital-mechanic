@@ -1,84 +1,136 @@
-/* Optional B2 Trend Chart & B3 Chief Mechanic Fleet Dashboard Styles (strict style-src 'self') */
+/* TGK Industrial B2 Trend Chart & B3 Chief Mechanic Fleet Dashboard Styles (strict style-src 'self') */
 .fleet-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
 }
+
+@media (max-width: 780px) {
+  .fleet-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .fleet-kpi {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  gap: 4px;
   min-height: 44px;
-  padding: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
-  color: var(--text);
+  padding: 14px 16px;
+  border-radius: var(--radius, 3px);
+  border: 1px solid var(--border-hairline, #C8C8D0);
+  border-top: 3px solid var(--ink, #111111);
+  background: var(--bg-panel, #E9E9ED);
+  color: var(--ink, #111111);
   cursor: pointer;
   text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
+
+.fleet-kpi.danger {
+  background: var(--bg-dark, #000000);
+  border-color: var(--bg-dark, #000000);
+  border-top: 3px solid var(--accent-red, #FE0000);
+  color: var(--bg-white, #FFFFFF);
+}
+
+.fleet-kpi.warn { border-top-color: var(--sig-warn, #C2410C); background: var(--sig-warn-bg, #FFF7ED); color: var(--sig-warn-ink, #7C2D12); }
+.fleet-kpi.ok { border-top-color: var(--sig-ok, #15803D); background: var(--sig-ok-bg, #F0FDF4); color: var(--sig-ok-ink, #14532D); }
+
 .fleet-kpi-active {
-  box-shadow: inset 0 0 0 2px var(--primary);
+  outline: 2px solid var(--ink, #111111);
+  outline-offset: -2px;
 }
+.fleet-kpi.danger.fleet-kpi-active { outline-color: var(--accent-red, #FE0000); }
+
 .fleet-kpi-label,
 .fleet-kpi-sub {
-  font-size: 11.5px;
+  font-family: var(--font-sans, 'Inter', sans-serif);
+  font-size: 12.5px;
+  font-weight: 600;
   color: inherit;
 }
+.fleet-kpi.danger .fleet-kpi-label,
+.fleet-kpi.danger .fleet-kpi-sub { color: #E2E1E8; }
+
 .fleet-kpi-val {
-  font-size: 18px;
-  line-height: 1.2;
+  font-family: var(--font-display, 'Furore', 'Inter', sans-serif);
+  font-weight: 400;
+  font-size: 26px;
+  line-height: 1.15;
 }
-.fleet-input {
+
+.fleet-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 780px) {
+  .fleet-controls { grid-template-columns: minmax(0, 1fr); }
+}
+
+.fleet-input,
+.fleet-select {
   width: 100%;
   min-height: 44px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--control-border);
-  background: var(--surface);
-  color: var(--text);
+  padding: 8px 12px;
+  border-radius: var(--radius, 3px);
+  border: 1.5px solid var(--border-hairline, #C8C8D0);
+  background: var(--bg-white, #FFFFFF);
+  color: var(--ink, #111111);
   font-size: 14px;
 }
+
 .fleet-table-wrap {
   overflow: auto;
   max-inline-size: 100%;
-  max-block-size: 360px;
+  max-block-size: 420px;
   container-type: inline-size;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  border: 1px solid var(--border-hairline, #C8C8D0);
+  border-radius: var(--radius, 3px);
+  background: var(--bg-white, #FFFFFF);
 }
+
 .fleet-table {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 13px;
+  font-size: 13.5px;
   --c1: "№";
   --c3: "Статус";
   --c4: "Оценка";
   --c5: "Заявки";
 }
+
 .fleet-table th,
 .fleet-table td {
-  border-bottom: 1px solid var(--border);
-  padding: 6px;
+  border-bottom: 1px solid var(--border-hairline, #C8C8D0);
+  padding: 8px 10px;
   text-align: left;
   vertical-align: top;
 }
+
 .fleet-table thead th {
   position: sticky;
   inset-block-start: 0;
-  background: var(--surface-alt);
+  background: var(--bg-dark, #000000);
+  color: var(--bg-white, #FFFFFF);
   z-index: 1;
   padding: 0;
 }
+
 .fleet-sort-btn {
   width: 100%;
   min-height: 44px;
-  padding: 6px 8px;
+  padding: 6px 10px;
   border: 0;
   background: transparent;
-  color: var(--text);
-  font-weight: 700;
+  color: var(--bg-white, #FFFFFF);
+  font-family: var(--font-display, 'Furore', 'Inter', sans-serif);
+  font-weight: 400;
+  font-size: 12px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
   text-align: left;
   cursor: pointer;
   display: flex;
@@ -86,109 +138,102 @@
   justify-content: space-between;
   gap: 4px;
 }
-.fleet-table th[aria-sort="ascending"] .fleet-sort-ind::after {
-  content: "▲";
-}
-.fleet-table th[aria-sort="descending"] .fleet-sort-ind::after {
-  content: "▼";
-}
+
+.fleet-table th[aria-sort="ascending"] .fleet-sort-ind::after { content: "▲"; }
+.fleet-table th[aria-sort="descending"] .fleet-sort-ind::after { content: "▼"; }
+
 .fleet-veh-btn {
   width: 100%;
   min-height: 44px;
   padding: 4px 0;
   border: 0;
   background: transparent;
-  color: var(--text);
+  color: var(--ink, #111111);
   text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
+
+.fleet-veh-btn strong {
+  font-family: var(--font-display, 'Furore', 'Inter', sans-serif);
+  font-weight: 400;
+  font-size: 14px;
+}
+
 .fleet-row-active {
-  background: var(--info-bg);
+  background: var(--bg-panel, #E9E9ED);
+  box-shadow: inset 3px 0 0 var(--accent-red, #FE0000);
 }
+
 .fleet-policy {
-  font-size: 12.5px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 8px;
-  background: var(--bg);
+  font-size: 13px;
+  border: 1px solid var(--border-hairline, #C8C8D0);
+  border-left: 3px solid var(--ink, #111111);
+  border-radius: var(--radius, 3px);
+  padding: 10px 12px;
+  background: var(--bg-subtle, #F4F4F7);
 }
+
 .fleet-detail {
-  border-top: 1px solid var(--border);
-  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline, #C8C8D0);
+  padding-top: 14px;
 }
+
+/* B2 Anomaly Score Trend Chart (Clean TGK Hairline Style, Capped Engineering Proportions) */
 .trend-figure {
   margin: 0;
+  max-width: 600px;
 }
+
 .trend-svg {
   width: 100%;
+  max-width: 600px;
+  max-height: 260px;
   height: auto;
   display: block;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  background: var(--bg-white, #FFFFFF);
+  border: 1px solid var(--border-hairline, #C8C8D0);
+  border-radius: var(--radius, 3px);
 }
-.trend-grid {
-  stroke: var(--border);
-  stroke-width: 1;
-}
+
+.trend-grid { stroke: var(--border-hairline, #C8C8D0); stroke-width: 1; }
 .trend-grid-mid,
-.trend-grid-warn {
-  stroke-dasharray: 3 3;
-  stroke-width: 1;
-}
-.trend-grid-mid {
-  stroke: var(--control-border);
-}
-.trend-grid-warn {
-  stroke: var(--warn-border);
-}
-.trend-line {
-  stroke: var(--primary);
-  stroke-width: 2;
-}
-.trend-pt-normal {
-  fill: var(--ok-border);
-}
-.trend-pt-anomaly {
-  fill: var(--danger-border);
-}
+.trend-grid-warn { stroke-dasharray: 4 4; stroke-width: 1; }
+.trend-grid-mid { stroke: var(--ink-index, #4B4954); }
+.trend-grid-warn { stroke: var(--sig-warn, #C2410C); }
+.trend-line { stroke: var(--accent-red-deep, #DD0303); stroke-width: 2.4; }
+.trend-pt-normal { fill: var(--sig-ok, #15803D); }
+.trend-pt-anomaly { fill: var(--accent-red-deep, #DD0303); }
 .trend-pt-gap {
-  fill: var(--surface);
-  stroke: var(--warn-border);
+  fill: var(--bg-white, #FFFFFF);
+  stroke: var(--sig-warn, #C2410C);
   stroke-width: 2;
   stroke-dasharray: 2 2;
 }
-.trend-gap-guide {
-  stroke: var(--warn-border);
-  stroke-width: 1.5;
-  stroke-dasharray: 3 3;
-}
+.trend-gap-guide { stroke: var(--sig-warn, #C2410C); stroke-width: 1.5; stroke-dasharray: 3 3; }
+
 .trend-axis-lbl,
 .trend-x-lbl,
 .trend-x-sub,
 .trend-val-lbl,
 .trend-gap-lbl {
+  font-family: var(--font-mono, 'IBM Plex Mono', monospace);
   font-size: 9px;
-  fill: var(--muted);
+  fill: var(--ink-muted, #3A3940);
 }
-.trend-val-lbl {
-  fill: var(--text);
-  font-weight: 700;
-}
-.trend-gap-lbl {
-  fill: var(--warn-text);
-  font-weight: 700;
-}
-.trend-caption {
-  margin-top: 6px;
-}
+.trend-val-lbl { fill: var(--ink, #111111); font-weight: 700; }
+.trend-gap-lbl { fill: var(--sig-warn-ink, #7C2D12); font-weight: 700; }
+.trend-caption { margin-top: 6px; font-size: 13.5px; color: var(--ink-secondary, #171717); }
 .trend-subhead {
-  margin: 4px 0 0;
-  font-size: 13px;
+  margin: 6px 0 0;
+  font-family: var(--font-display, 'Furore', 'Inter', sans-serif);
+  font-size: 13.5px;
+  font-weight: 400;
+  text-transform: uppercase;
 }
+
 .trend-list,
 .trend-tickets {
   margin: 0;
@@ -198,52 +243,34 @@
   flex-direction: column;
   gap: 6px;
 }
+
 .trend-item,
 .trend-ticket-item {
-  padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  font-size: 13px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-hairline, #C8C8D0);
+  border-radius: var(--radius, 3px);
+  background: var(--bg-subtle, #F4F4F7);
+  font-size: 13.5px;
 }
+
 .trend-item-active {
-  border-color: var(--primary);
-  background: var(--info-bg);
+  border-color: var(--ink, #111111);
+  border-left: 3px solid var(--accent-red, #FE0000);
+  background: var(--bg-panel, #E9E9ED);
 }
+
 @container (width < 520px) {
   .fleet-table,
   .fleet-table tbody,
   .fleet-table tr,
   .fleet-table th,
-  .fleet-table td {
-    display: block;
-  }
-  .fleet-table thead {
-    display: none;
-  }
-  .fleet-table tr {
-    border-bottom: 2px solid var(--border);
-    padding: 6px;
-  }
+  .fleet-table td { display: block; }
+  .fleet-table thead { display: none; }
+  .fleet-table tr { border-bottom: 2px solid var(--border-hairline, #C8C8D0); padding: 8px 6px; }
   .fleet-table td,
-  .fleet-table tbody th {
-    border: 0;
-    padding: 2px 0;
-  }
-  .fleet-table td:nth-child(1)::before {
-    content: var(--c1) ": ";
-    font-weight: 700;
-  }
-  .fleet-table td:nth-child(3)::before {
-    content: var(--c3) ": ";
-    font-weight: 700;
-  }
-  .fleet-table td:nth-child(4)::before {
-    content: var(--c4) ": ";
-    font-weight: 700;
-  }
-  .fleet-table td:nth-child(5)::before {
-    content: var(--c5) ": ";
-    font-weight: 700;
-  }
+  .fleet-table tbody th { border: 0; padding: 2px 0; }
+  .fleet-table td:nth-child(1)::before { content: var(--c1) ": "; font-weight: 700; }
+  .fleet-table td:nth-child(3)::before { content: var(--c3) ": "; font-weight: 700; }
+  .fleet-table td:nth-child(4)::before { content: var(--c4) ": "; font-weight: 700; }
+  .fleet-table td:nth-child(5)::before { content: var(--c5) ": "; font-weight: 700; }
 }

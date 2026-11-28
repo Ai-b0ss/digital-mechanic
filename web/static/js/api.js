@@ -26,7 +26,7 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
   async function req(method,path,{body=null,auth=false,signal,confirm=false,allowArray=false}={}){
     const cid=generateCorrelationId(),headers={Accept:"application/json","X-Correlation-ID":cid};
     if(auth&&tok)headers["X-Chat-Token"]=tok;
-    const init={method,headers,signal};
+    const init={method,headers,signal,credentials:"same-origin"};
     if(body!=null){headers["Content-Type"]="application/json";init.body=JSON.stringify(body);}
     let res;
     try{res=await fetchImpl(`${baseUrl}${path}`,init);}catch(err){if(err?.name==="AbortError")throw err;throw new ApiError({status:0,code:"NETWORK_ERROR",messageRu:"Нет связи с сервером.",retryable:!confirm,correlationId:cid});}

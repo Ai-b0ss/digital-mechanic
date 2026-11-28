@@ -13,7 +13,7 @@ export function createVoiceController({enabled=false,buttonEl=null,panelEl=null,
   let ok=false,on=false,rec=null,keep=false,perm="unknown";
   const em=(type,d={})=>onEvent({type,...d});
   const sh=(ns,rm=false)=>{if(!panelEl)return;clearNode(panelEl);panelEl.classList.toggle("voice-rec",rm);panelEl.hidden=!ns.length;panelEl.append(...ns);};
-  const sy=()=>{if(buttonEl){buttonEl.setAttribute("aria-pressed",String(on));buttonEl.textContent=on?"Стоп":"Голос";}};
+  const sy=()=>{if(!buttonEl)return;buttonEl.setAttribute("aria-pressed",String(on));buttonEl.classList?.toggle?.("is-listening",on);if(buttonEl.dataset)buttonEl.dataset.voiceState=on?"listening":"idle";const lb=buttonEl.querySelector?.(".voice-button-label");if(lb)lb.textContent=on?"Стоп":"Голос";else buttonEl.textContent=on?"Стоп":"Голос";};
   const notify=(m)=>{keep=true;sh([el("div",null,m),el("div","row",btn("btn-secondary","Понятно",()=>{keep=false;sh([]);}))]);};
   if(!Ctor)return I.createUnsupportedVoiceHandle({enabled,cap,buttonEl,notify,sh,em});
   if(buttonEl){buttonEl.hidden=false;sy();}
