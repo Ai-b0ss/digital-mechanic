@@ -1,4 +1,4 @@
-import * as U from "../state.js";
+import * as U from "../state.js?v=workspace-fixes-1";
 
 const { el, btn, clearNode, SESSION_STATES: S } = U;
 
@@ -369,8 +369,21 @@ export function renderManualMetaHeader(p, documentId) {
   return meta;
 }
 
+const normalizeCheckText = (value) => String(value ?? "").normalize("NFC").trim().replace(/\s+/g, " ");
+export function inspectionCheckId(check) {
+  // A grounded item has no ID on the wire. Include its action, conditions and
+  // cited pages so a different instruction cannot inherit an earlier mark.
+  const conditions = [...new Set((check.required_conditions || []).map(normalizeCheckText))].sort();
+  const sources = [...new Set((check.references || []).map((ref) =>
+    JSON.stringify([ref.document_id || ref.manual || "", ref.pdf_page]),
+  ))].sort();
+  return `check:${JSON.stringify([check.item_kind || "check", normalizeCheckText(check.text), conditions, sources])}`;
+}
+
+const completedChecks = (checks, marks) => checks.filter((check) => marks[inspectionCheckId(check)] === true);
+
 export function formatObservationForChat({ checks = [], checkedSteps = {}, outcome = "", note = "" } = {}) {
-  const done = checks.filter((_, i) => Boolean(checkedSteps[i])).map((c, idx) => `${idx + 1}) ${c.text}`);
+  const done = completedChecks(checks, checkedSteps).map((c, idx) => `${idx + 1}) ${c.text}`);
   const parts = [];
   if (outcome && OUTCOME_TEXT[outcome]) parts.push(`Итог очного осмотра: ${OUTCOME_TEXT[outcome]}.`);
   if (done.length) parts.push(`Выполненные проверки: ${done.join("; ")}.`);
@@ -389,7 +402,7 @@ const DRAFT_OUTCOME_TEXT = Object.freeze({
 export function formatObservationForDraft({ checks = [], checkedSteps = {}, outcome = "", note = "" } = {}) {
   const parts = [];
   if (outcome && DRAFT_OUTCOME_TEXT[outcome]) parts.push(DRAFT_OUTCOME_TEXT[outcome]);
-  const doneCount = checks.filter((_, i) => Boolean(checkedSteps[i])).length;
+  const doneCount = completedChecks(checks, checkedSteps).length;
   if (doneCount > 0 && !parts.length) parts.push("Выполнены первичные проверки по руководству.");
   const clean = String(note || "").normalize("NFC").trim();
   if (clean) parts.push(clean);
@@ -409,7 +422,7 @@ export function renderObservationCapture({
 } = {}) {
   const curOutcome = String(obs?.outcome || "");
   const curNote = String(obs?.note || "");
-  const doneCount = checks.filter((_, i) => Boolean(checkedSteps[i])).length;
+  const doneCount = completedChecks(checks, checkedSteps).length;
   const hasPayload = Boolean(curOutcome || curNote.trim() || doneCount > 0);
   const inputId = "mechanic-observation-input";
   const noteInput = el("input", {
@@ -527,7 +540,9 @@ export function loadScopedObservation(ss, c, v, s, cv) {
     const raw = k && ss.getItem(k);
     if (raw) {
       const j = JSON.parse(raw);
-      return { checkedSteps: j?.checkedSteps || {}, obs: j?.obs || { outcome: "", note: "" } };
+      // Legacy numerical keys cannot be mapped to checks without their original list.
+      const marks=Object.entries(j?.checkedSteps || {}).filter(([id, checked])=>id.startsWith("check:")&&checked===true);
+      return { checkedSteps: Object.fromEntries(marks), obs: j?.obs || { outcome: "", note: "" } };
     }
   } catch {}
   return { checkedSteps: {}, obs: { outcome: "", note: "" } };
@@ -680,11 +695,12 @@ export function createUnsupportedVoiceHandle({ enabled, cap, buttonEl, notify, s
   };
 }
 
-export function buildVoiceCallbacks({ get, getAc, getVoice, inputEl, diagnose, openTicket, cancelTurn }) {
+export function buildVoiceCallbacks({ get, getAc, getVoice, inputEl, diagnose, openTicket, cancelTurn, onInput = () => {} }) {
   return {
     onTranscript(t) {
       if (inputEl.disabled) return getVoice()?.notify(VOICE_MESSAGES.inputDisabled);
       inputEl.value = inputEl.value ? `${inputEl.value.trim()} ${t}` : t;
+      onInput();
       inputEl.focus();
     },
     onCommand(c) {
@@ -695,6 +711,7 @@ export function buildVoiceCallbacks({ get, getAc, getVoice, inputEl, diagnose, o
         clear: () => {
           if (!inputEl.disabled) {
             inputEl.value = "";
+            onInput();
             inputEl.focus();
           }
         },

@@ -1047,6 +1047,19 @@ async function main() {
             const inputVal = await page.$eval("#chat-input", (el) => el.value);
             assert(inputVal.includes("Проверь давление масла"), `Voice transcript not inserted: ${inputVal}`);
 
+            // The chat must expose a failed send in the active mobile viewport.
+            await page.click("#tab-chat");
+            await page.route("**/api/v1/chats/*/messages", (route) => route.abort("failed"));
+            await page.fill("#chat-input", "Вопрос при сбое связи");
+            await page.click("#btn-send");
+            const error = page.locator("#global-alert:not([hidden])");
+            await error.waitFor({state: "visible"});
+            assert((await error.innerText()).includes("Нет связи с сервером."), "Chat network failure is not visible");
+            const alertBounds = await error.boundingBox();
+            assert(alertBounds && alertBounds.y >= 0 && alertBounds.y + alertBounds.height <= 800,
+              "The chat error is outside the mobile viewport");
+            assert(await page.inputValue("#chat-input") === "Вопрос при сбое связи", "Failed send discarded typed text");
+
             const after = await readToirCounter(toirUrl);
             if (before && after) assert(after.count === before.count, "Voice input must never auto-submit a TOiR ticket");
             assert(tracker.pageErrors.length === 0, `Page errors: ${tracker.pageErrors.join("; ")}`);

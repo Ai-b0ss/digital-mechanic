@@ -226,6 +226,19 @@ class SelectContextRequest(BaseModel):
         return value.strip()
 
 
+ExpectedContextVersion = Annotated[int | None, Header(alias="X-Context-Version", ge=1)]
+
+
+def _require_context_version(session: ChatSession, expected: int | None) -> None:
+    if expected is not None and session.context_version != expected:
+        raise APIError(
+            status_code=409,
+            code="CONTEXT_VERSION_CONFLICT",
+            message_ru="Контекст записи изменился. Выберите запись заново.",
+            retryable=True,
+        )
+
+
 class ChatMessageRequest(BaseModel):
     """Incoming mechanic chat message request."""
 
@@ -2830,6 +2843,7 @@ def create_app(
         chat_id: str,
         request: Request,
         _owner: str = Depends(require_chat_owner),
+        expected_context_version: ExpectedContextVersion = None,
     ) -> dict[str, Any]:
         correlation_id = get_correlation_id(request)
         session = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
@@ -2840,6 +2854,7 @@ def create_app(
                 message_ru="Чат-сессия не найдена.",
                 retryable=False,
             )
+        _require_context_version(session, expected_context_version)
         if not session.vehicle_id or not session.session_id or not session.engine_model:
             raise APIError(
                 status_code=409,
@@ -2871,6 +2886,7 @@ def create_app(
                         engine_model=session.engine_model or "",
                         correlation_id=correlation_id,
                         cancel_event=handle.cancel_event,
+                        expected_context_version=pinned_cv,
                     )
                 except (InvalidStateTransitionError, OrchestratorCancelledError, ToolCancelledError, LLMCancelledError):
                     if handle.cancel_event.is_set():
@@ -3038,6 +3054,7 @@ def create_app(
         payload: ChatMessageRequest,
         request: Request,
         _owner: str = Depends(require_chat_owner),
+        expected_context_version: ExpectedContextVersion = None,
     ) -> dict[str, Any]:
         correlation_id = get_correlation_id(request)
         session = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
@@ -3048,6 +3065,7 @@ def create_app(
                 message_ru="Чат-сессия не найдена.",
                 retryable=False,
             )
+        _require_context_version(session, expected_context_version)
         if session.state in _CHAT_FORBIDDEN_STATES:
             if session.state == SessionState.CANCELLED:
                 forbidden_msg = (
@@ -3068,7 +3086,7 @@ def create_app(
                 retryable=False,
                 details={"state": session.state.value},
             )
-        if not session.vehicle_id or not session.engine_model:
+        if not session.vehicle_id or not session.session_id or not session.engine_model:
             raise APIError(
                 status_code=409,
                 code="CONTEXT_NOT_SELECTED",
@@ -3127,6 +3145,7 @@ def create_app(
                         existing_chunks=existing_chunks,
                         correlation_id=correlation_id,
                         cancel_event=handle.cancel_event,
+                        expected_context_version=pinned_cv,
                     )
                 except (InvalidStateTransitionError, OrchestratorCancelledError, ToolCancelledError, LLMCancelledError):
                     if handle.cancel_event.is_set():
@@ -3426,34 +3445,37 @@ def create_app(
         chat_id: str,
         request: Request,
         _owner: str = Depends(require_chat_owner),
+        expected_context_version: ExpectedContextVersion = None,
     ) -> dict[str, Any]:
         correlation_id = get_correlation_id(request)
 
         def _do_cancel() -> tuple[ChatSession, bool]:
-            session = container.state_store.get_chat_session(chat_id)
-            if session is None:
-                raise APIError(
-                    status_code=404,
-                    code="NOT_FOUND",
-                    message_ru="Чат-сессия не найдена.",
-                    retryable=False,
-                )
-            if session.state == SessionState.SUBMITTING:
-                raise APIError(
-                    status_code=409,
-                    code="CANCEL_NOT_ALLOWED_DURING_SUBMIT",
-                    message_ru="Отмена невозможна во время отправки заявки в ТОиР.",
-                    retryable=False,
-                )
-            if session.state == SessionState.CLOSED:
-                raise APIError(
-                    status_code=409,
-                    code="INVALID_STATE_TRANSITION",
-                    message_ru="Чат-сессия уже закрыта.",
-                    retryable=False,
-                )
+            with container.get_chat_lock(chat_id):
+                session = container.state_store.get_chat_session(chat_id)
+                if session is None:
+                    raise APIError(
+                        status_code=404,
+                        code="NOT_FOUND",
+                        message_ru="Чат-сессия не найдена.",
+                        retryable=False,
+                    )
+                _require_context_version(session, expected_context_version)
+                if session.state == SessionState.SUBMITTING:
+                    raise APIError(
+                        status_code=409,
+                        code="CANCEL_NOT_ALLOWED_DURING_SUBMIT",
+                        message_ru="Отмена невозможна во время отправки заявки в ТОиР.",
+                        retryable=False,
+                    )
+                if session.state == SessionState.CLOSED:
+                    raise APIError(
+                        status_code=409,
+                        code="INVALID_STATE_TRANSITION",
+                        message_ru="Чат-сессия уже закрыта.",
+                        retryable=False,
+                    )
 
-            active_handle = container.signal_cancel(chat_id)
+                active_handle = container.signal_cancel(chat_id)
             if active_handle is not None:
                 active_handle.done_event.wait(timeout=_CANCEL_WAIT_TIMEOUT_S)
 
@@ -3466,6 +3488,7 @@ def create_app(
                         message_ru="Чат-сессия не найдена.",
                         retryable=False,
                     )
+                _require_context_version(current, expected_context_version)
                 if current.state == SessionState.SUBMITTING:
                     raise APIError(
                         status_code=409,
@@ -3503,6 +3526,7 @@ def create_app(
         request: Request,
         payload: Annotated[CreateDraftRequest | None, Body()] = None,
         _owner: str = Depends(require_chat_owner),
+        expected_context_version: ExpectedContextVersion = None,
     ) -> dict[str, Any]:
         correlation_id = get_correlation_id(request)
         session = await anyio.to_thread.run_sync(container.state_store.get_chat_session, chat_id)
@@ -3513,6 +3537,7 @@ def create_app(
                 message_ru="Чат-сессия не найдена.",
                 retryable=False,
             )
+        _require_context_version(session, expected_context_version)
         if not session.vehicle_id or not session.session_id or not session.engine_model:
             raise APIError(
                 status_code=409,
@@ -3575,6 +3600,7 @@ def create_app(
                             inspection_note=req.inspection_note,
                             correlation_id=correlation_id,
                             cancel_event=local_cancel,
+                            expected_context_version=pinned_cv,
                         ),
                         timeout_s=draft_timeout,
                         cancel_event=handle.cancel_event,

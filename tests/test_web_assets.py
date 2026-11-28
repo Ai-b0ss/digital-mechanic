@@ -9,6 +9,7 @@ import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -233,7 +234,9 @@ def test_t_ui_01_root_html_and_strict_csp_compliance() -> None:
     assert parser.has_style_tag is False
     assert len(parser.external_scripts) == 1
     assert parser.external_scripts[0].get("type") == "module"
-    assert parser.external_scripts[0].get("src") == "/static/js/main.js"
+    script_url = urlsplit(parser.external_scripts[0].get("src") or "")
+    assert not script_url.scheme and not script_url.netloc
+    assert script_url.path == "/static/js/main.js"
     assert parser.labels_for.issubset(parser.ids)
     assert len(parser.dialogs) == 2
     for dlg in parser.dialogs:
@@ -243,12 +246,12 @@ def test_t_ui_01_root_html_and_strict_csp_compliance() -> None:
     # Optional extension modules are dynamically imported only when capabilities.b3_fleet_enabled is true.
     main_js = (WEB_DIR / "static" / "js" / "main.js").read_text(encoding="utf-8")
     assert "b3_fleet_enabled" in main_js
-    assert 'import("./components/fleet_dashboard.js")' in main_js
+    assert re.search(r'import\("\./components/fleet_dashboard\.js(?:\?[^"]+)?"\)', main_js)
     assert 'import("./components/trend_chart.js")' in main_js
 
 
 def test_t_ui_02_asset_budget_and_voice_input_seven_events() -> None:
-    """T-UI-02: Uncompressed static bundle stays under 70 KB (LF and CRLF) and voice_input.js handles 7+ events."""
+    """T-UI-02: Static assets stay within budget (LF and CRLF), and voice input handles 7+ events."""
     total_bytes = 0
     total_crlf_bytes = 0
     for asset in STATIC_ASSET_PATHS:
@@ -371,16 +374,19 @@ def test_t_ui_03_newest_session_default_and_nullable_vehicle_model() -> None:
         const opt = formatVehicleOption({
           vehicle_id: "M333YK47", plate: "M333YK47", model: null, engine_model: "ЯМЗ-236М2",
         });
+        const unmapped = formatVehicleOption({
+          vehicle_id: "UNMAPPED", model: null, engine_model: "ЯМЗ-236М2",
+        });
         console.log(JSON.stringify({
-          newestId: newest?.session_id, emptyNewest: selectNewestSession([]), nullModelLabel, opt,
+          newestId: newest?.session_id, emptyNewest: selectNewestSession([]), nullModelLabel, opt, unmapped,
         }));
         """
     )
     assert result["newestId"] == "S-0005"
     assert result["emptyNewest"] is None
     assert result["nullModelLabel"] == "Модель не указана"
-    assert "Модель не указана" in result["opt"]
-    assert "ЯМЗ-236М2" in result["opt"]
+    assert result["opt"] == "M333YK47 — МАЗ (ЯМЗ-236М2)"
+    assert result["unmapped"] == "UNMAPPED — Модель не указана (ЯМЗ-236М2)"
 
 
 def test_t_ui_04_explicit_confirm_drawer_and_504_unknown_outcome_lock() -> None:
@@ -1588,7 +1594,7 @@ def test_actionable_checks_observations_refusals_manual_a11y_and_contracts() -> 
         const { renderTicketDrawer } = await import(JS_ROOT + "components/ticket_drawer.js");
         const { renderManualDrawer } = await import(JS_ROOT + "components/manual_drawer.js");
         const {
-          formatObservationForChat,
+          formatObservationForChat, inspectionCheckId,
           renderOptionalMemorySlot,
           renderRefusalGapCard,
         } = await import(JS_ROOT + "components/inspection_panel.js");
@@ -1614,7 +1620,7 @@ def test_actionable_checks_observations_refusals_manual_a11y_and_contracts() -> 
             status: "anomaly", signal_quality: "warning", anomaly_score: 0.76,
             confidence: 0.48, anomaly_type: "F08", anomaly_title: "Дизельная топливоподача",
           },
-          checkedSteps: { 0: true },
+          checkedSteps: { [inspectionCheckId(checks[0])]: true },
           obs: { outcome: "marks_matched", note: "Метки совпали, но стук сохраняется" },
           messages: [{
             message_id: 1, role: "assistant", context_version: 2, content: "Анализ",
@@ -1704,6 +1710,7 @@ def test_actionable_checks_observations_refusals_manual_a11y_and_contracts() -> 
         console.log(JSON.stringify({
           stepCbCount: stepCbs.length,
           toggled,
+          expectedCheckId: inspectionCheckId(checks[1]),
           hasNonClearance: Boolean(nonClearance),
           sentObs,
           sectionOrder,
@@ -1718,14 +1725,14 @@ def test_actionable_checks_observations_refusals_manual_a11y_and_contracts() -> 
           memHiddenWhenSet: memSlot.hidden,
           memScripts,
           chatFmtSample: formatObservationForChat({
-            checks, checkedSteps: { 0: true }, outcome: "confirmed", note: "Течь",
+            checks, checkedSteps: { [inspectionCheckId(checks[0])]: true }, outcome: "confirmed", note: "Течь",
           }),
         }));
         """
     )
 
     assert result["stepCbCount"] == 2
-    assert result["toggled"] == {"i": 1, "v": True}
+    assert result["toggled"] == {"i": result["expectedCheckId"], "v": True}
     assert result["hasNonClearance"] is True
     assert "Метки/нормы совпали" in result["sentObs"]
     assert "без снятия сигнала" in result["sentObs"]

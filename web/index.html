@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#D7D7E0"><meta name="robots" content="noindex,nofollow">
 <title>Диагностика | Цифровой механик</title>
-<link rel="stylesheet" href="/static/css/fonts.css"><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/workflow.css"><link rel="stylesheet" href="/static/css/tgk.css"><link rel="stylesheet" href="/static/css/tgk-engine.css">
+<link rel="stylesheet" href="/static/css/fonts.css"><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/workflow.css"><link rel="stylesheet" href="/static/css/tgk.css?v=workspace-fixes-1"><link rel="stylesheet" href="/static/css/tgk-engine.css">
 </head>
 <body>
 <a class="skip-link" href="#chat-timeline">К диалогу</a>
@@ -11,7 +11,12 @@
 <header class="app-header topbar"><div class="container topbar-inner">
 <div class="brand-group"><h1 class="brand-title"><button id="brand-home" type="button" class="brand-home" data-nav-target="work"><span class="brand-mark brand-badge" aria-hidden="true"><span>ЦМ</span></span><span class="brand-wordmark">Цифровой механик</span></button></h1></div>
 <nav id="tgk-nav" class="nav-tabs" role="tablist" aria-label="Разделы"><button id="tab-work" type="button" role="tab" class="nav-tab" data-nav-target="work" aria-selected="true" aria-controls="panel-work" tabindex="0">Диагностика</button><button id="tab-chat" type="button" role="tab" class="nav-tab" data-nav-target="chat" aria-selected="false" aria-controls="panel-chat" tabindex="-1">Чат и руководство</button><button id="tab-ledger" type="button" role="tab" class="nav-tab" data-nav-target="ledger" aria-selected="false" aria-controls="panel-ledger" tabindex="-1">Журнал ТОиР <span id="ledger-count" class="tab-count">(0)</span></button><button id="tab-fleet" type="button" role="tab" class="nav-tab" data-nav-target="fleet" aria-selected="false" aria-controls="panel-fleet" tabindex="-1" hidden>Главный механик</button></nav>
-</div></header>
+</div>
+<div class="workspace-feedback">
+<div id="global-alert" class="alert-bar alert-strip" role="alert" hidden><div id="global-alert-text" class="alert-text"></div><button id="btn-dismiss-alert" type="button" class="btn-icon" aria-label="Скрыть">×</button></div>
+<div id="turn-progress" class="turn-progress" role="status" aria-live="polite" hidden><div class="brand"><span class="spinner" aria-hidden="true"></span><span id="turn-progress-text">Диагностика...</span></div><button id="btn-cancel-turn" type="button" class="btn btn-danger">Отменить</button></div>
+</div>
+</header>
 <main id="main-content" class="workspace tgk-main" tabindex="-1">
 <section id="panel-work" class="tgk-hero-stage" data-diag-state="idle" aria-label="Диагностика двигателя">
 <h2 class="sr-only">Диагностика двигателя</h2>
@@ -24,10 +29,6 @@
 </div>
 <div class="intake-meta-row"><dl id="vehicle-meta" class="meta-grid intake-meta" aria-live="polite"><div><dt>Марка / модель</dt><dd id="meta-model">—</dd></div><div><dt>Двигатель</dt><dd id="meta-engine">—</dd></div><div><dt>Группа</dt><dd id="meta-group">—</dd></div><div><dt>Записей</dt><dd id="meta-sessions">0</dd></div></dl><span id="fsm-state-badge" class="pill state-tag">Ожидание</span></div>
 </div></div>
-<div class="hero-feedback">
-<div id="global-alert" class="alert-bar alert-strip" role="alert" hidden><div id="global-alert-text" class="alert-text"></div><button id="btn-dismiss-alert" type="button" class="btn-icon" aria-label="Скрыть">×</button></div>
-<div id="turn-progress" class="turn-progress" role="status" aria-live="polite" hidden><div class="brand"><span class="spinner" aria-hidden="true"></span><span id="turn-progress-text">Диагностика...</span></div><button id="btn-cancel-turn" type="button" class="btn btn-danger">Отменить</button></div>
-</div>
 <div class="tgk-hero-grid">
 <div class="col-verdict"><section id="verdict-card" class="verdict stack" data-diag-state="idle" aria-live="polite" aria-label="Вердикт"></section></div>
 <div class="col-engine"><section id="engine-slot" class="engine-slot engine-layout" aria-label="Двигатель и узел"></section></div>
@@ -41,7 +42,7 @@
 <div id="chat-timeline" class="timeline" role="log" aria-live="polite" tabindex="-1"></div>
 <div id="quick-prompts" class="row quick-prompts" role="group" aria-label="Частые вопросы"><button type="button" class="chip-btn" data-prompt="Можно ли своим ходом перегнать машину на базу?" disabled>Можно ли своим ходом до базы?</button><button type="button" class="chip-btn" data-prompt="Какие проверки выполнить в первую очередь по руководству?" disabled>Какие проверки выполнить?</button></div>
 <div id="voice-panel" class="voice-panel" hidden aria-live="polite"></div>
-<form id="chat-form" class="chat-composer stack" novalidate><label class="sr-only" for="chat-input">Вопрос ассистенту</label><textarea id="chat-input" class="input-ctrl" rows="2" placeholder="Вопрос по двигателю или руководству..." disabled></textarea><div class="composer-actions"><button id="btn-voice" type="button" class="btn btn-outline-tgk voice-button" hidden data-voice-state="idle" aria-pressed="false"><svg class="voice-mic-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4.5M8.5 21.5h7"/><path class="voice-mic-slash" d="M4 4l16 16"/></svg><span class="voice-button-label">Голос</span></button><button id="btn-send" type="submit" class="btn btn-primary" disabled>Отправить</button></div></form>
+<form id="chat-form" class="chat-composer stack" novalidate><label class="sr-only" for="chat-input">Вопрос ассистенту</label><textarea id="chat-input" class="input-ctrl" rows="2" placeholder="Вопрос по двигателю или руководству..." aria-describedby="chat-counter chat-length-error" disabled></textarea><div class="composer-validation"><span id="chat-counter" class="muted"><span id="chat-count">0 / 4000</span> символов</span><span id="chat-length-error" aria-live="polite"></span></div><div class="composer-actions"><button id="btn-voice" type="button" class="btn btn-outline-tgk voice-button" hidden data-voice-state="idle" aria-pressed="false"><svg class="voice-mic-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/><path d="M12 17v4.5M8.5 21.5h7"/><path class="voice-mic-slash" d="M4 4l16 16"/></svg><span class="voice-button-label">Голос</span></button><button id="btn-send" type="submit" class="btn btn-primary" disabled>Отправить</button></div></form>
 </section></div>
 <aside class="band-aside stack" aria-label="Память и журнал ТОиР">
 <section id="optional-memory-slot" class="card tgk-aside-card" hidden aria-label="Память по машине"></section>
@@ -59,6 +60,6 @@
 <aside id="ticket-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="ticket-drawer-title" hidden tabindex="-1"><div class="drawer-head"><h2 id="ticket-drawer-title" class="drawer-title">Заявка в ТОиР</h2><button id="btn-close-ticket" type="button" class="btn-icon" aria-label="Закрыть заявку">×</button></div><div id="ticket-drawer-body" class="drawer-body"></div></aside>
 <aside id="manual-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="manual-drawer-title" hidden tabindex="-1"><div class="drawer-head"><h2 id="manual-drawer-title" class="drawer-title">Источник руководства</h2><button id="btn-close-manual" type="button" class="btn-icon" aria-label="Закрыть источник">×</button></div><div id="manual-drawer-body" class="drawer-body"></div></aside>
 <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
-<script type="module" src="/static/js/main.js?v=vehicle-make-1"></script>
+<script type="module" src="/static/js/main.js?v=workspace-fixes-1"></script>
 </body>
 </html>

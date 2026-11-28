@@ -337,7 +337,7 @@ button { user-select: none; }
 }
 
 .intake-panel,
-.hero-feedback,
+.workspace-feedback,
 .tgk-hero-grid,
 .next-step-band {
   position: relative;
@@ -347,20 +347,20 @@ button { user-select: none; }
   padding-inline: 28px;
 }
 
-.hero-feedback {
+.workspace-feedback {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 8px;
+  padding-bottom: 8px;
 }
-.hero-feedback:not(:has(> :not([hidden]))) {
+.workspace-feedback:not(:has(> :not([hidden]))) {
   display: none;
 }
 
 @media (max-width: 640px) {
   .tgk-hero-stage { padding: 10px 0 22px; }
   .intake-panel,
-  .hero-feedback,
+  .workspace-feedback,
   .tgk-hero-grid,
   .next-step-band { padding-inline: 12px; }
 }

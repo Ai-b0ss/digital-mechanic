@@ -1,11 +1,12 @@
-import * as U from "../state.js";
-import * as I from "./inspection_panel.js";
+import * as U from "../state.js?v=workspace-fixes-1";
+import * as I from "./inspection_panel.js?v=workspace-fixes-1";
 
 const {el,btn,SESSION_STATES:S}=U;
 const ul=(xs)=>el("ul","plain-list",xs.map((t)=>el("li",null,t)));
 const sec=(id,t,b,body,ex="")=>el("section",{className:`diag-sec ${ex}`.trim(),dataset:{section:id}},el("div","row-between",el("h3",null,t),b),body);
 const grounded=(xs,f,chk=null,onTog=null)=>el("ol","step-list",xs.map((i,idx)=>{
-  const txt=el("p","op-text",i.text),hd=onTog?el("label","step-check",el("input",{type:"checkbox",checked:Boolean(chk?.[idx]),dataset:{stepIndex:idx},onChange:(e)=>onTog(idx,Boolean(e.target.checked))}),txt):txt;
+  const id=onTog?I.inspectionCheckId(i):null;
+  const txt=el("p","op-text",i.text),hd=onTog?el("label","step-check",el("input",{type:"checkbox",checked:chk?.[id]===true,dataset:{stepIndex:idx},onChange:(e)=>onTog(id,Boolean(e.target.checked))}),txt):txt;
   return el("li","step-item",i.item_kind==="norm"?el("span","pill","Норма"):null,hd,U.renderConditions(i.required_conditions),i.references?.length?el("div","row",i.references.map((r)=>U.createCitationBtn(r,f))):null);
 }));
 const conflictCard=(c,f)=>{

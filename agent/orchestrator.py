@@ -2753,6 +2753,7 @@ class DiagnosticOrchestrator:
         inspection_confirmed: bool = False,
         inspection_note: str | None = None,
         allow_repair_operations: bool = False,
+        expected_context_version: int | None = None,
     ) -> DraftBuildOutcome:
         """Direct server-owned draft generation reusing build_verified_ticket_draft with zero mandatory LLM."""
         corr_id = correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
@@ -2760,6 +2761,8 @@ class DiagnosticOrchestrator:
         session = self.state_store.get_chat_session(chat_id)
         if session is None:
             raise StaleContextError(f"Chat session '{chat_id}' not found.")
+        if expected_context_version is not None and session.context_version != expected_context_version:
+            raise StaleContextError("The selected recording changed before the turn started.")
         if session.state not in _DRAFT_CREATION_ALLOWED_STATES:
             raise ValueError(f"Ticket draft creation is not allowed in session state '{session.state.value}'.")
         pinned_cv = session.context_version
@@ -3110,6 +3113,7 @@ class DiagnosticOrchestrator:
         correlation_id: str | None = None,
         scenario_id: str = "diagnose",
         cancel_event: threading.Event | None = None,
+        expected_context_version: int | None = None,
     ) -> TurnOutcome:
         """Execute deterministic short-circuit or grounded LLM diagnostic turn for selected vehicle/session."""
         corr_id = correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
@@ -3118,6 +3122,8 @@ class DiagnosticOrchestrator:
         session = self.state_store.get_chat_session(chat_id)
         if session is None:
             raise StaleContextError(f"Chat session '{chat_id}' not found.")
+        if expected_context_version is not None and session.context_version != expected_context_version:
+            raise StaleContextError("The selected recording changed before the turn started.")
         pinned_cv = session.context_version
         engine_group = resolve_engine_group(engine_model, self.capability_port)
         turn_deadline = time.monotonic() + float(self.settings.dm_turn_timeout_seconds)
@@ -4957,6 +4963,7 @@ class DiagnosticOrchestrator:
         scenario_id: str = "chat",
         cancel_event: threading.Event | None = None,
         max_rounds: int = 5,
+        expected_context_version: int | None = None,
     ) -> TurnOutcome:
         """Run bounded model-driven tool loop over the exact 5 non-committing tools."""
         corr_id = correlation_id or f"corr-{uuid.uuid4().hex[:12]}"
@@ -4965,6 +4972,8 @@ class DiagnosticOrchestrator:
         session = self.state_store.get_chat_session(chat_id)
         if session is None:
             raise StaleContextError(f"Chat session '{chat_id}' not found.")
+        if expected_context_version is not None and session.context_version != expected_context_version:
+            raise StaleContextError("The selected recording changed before the turn started.")
         pinned_cv = session.context_version
         engine_group = resolve_engine_group(engine_model, self.capability_port)
         turn_deadline = time.monotonic() + float(self.settings.dm_turn_timeout_seconds)
