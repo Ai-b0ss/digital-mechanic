@@ -1253,6 +1253,66 @@ class EgressSafeLLMProvider:
                             budget_ok=budget_ok,
                         )
                     if isinstance(parsed_body, Mapping):
+                        if "error" in parsed_body and parsed_body.get("error") is not None:
+                            return _payload(
+                                ready=False,
+                                reason="error_payload",
+                                probe="models",
+                                host=host,
+                                is_external=is_external,
+                                egress_allowed=egress_allowed,
+                                budget_ok=budget_ok,
+                            )
+                        raw_status = parsed_body.get("status")
+                        if raw_status is not None:
+                            status_val = str(raw_status).strip().lower()
+                            unhealthy_tokens = (
+                                "error",
+                                "degraded",
+                                "loading",
+                                "unhealthy",
+                                "starting",
+                                "down",
+                                "fail",
+                            )
+                            if any(
+                                status_val == tok
+                                or status_val.startswith(f"{tok}_")
+                                or status_val.startswith(f"{tok} ")
+                                for tok in unhealthy_tokens
+                            ):
+                                return _payload(
+                                    ready=False,
+                                    reason=f"unhealthy_{status_val.replace(' ', '_')}",
+                                    probe="models",
+                                    host=host,
+                                    is_external=is_external,
+                                    egress_allowed=egress_allowed,
+                                    budget_ok=budget_ok,
+                                )
+                        models_data = parsed_body.get("data")
+                        if isinstance(models_data, list) and len(models_data) == 0:
+                            return _payload(
+                                ready=False,
+                                reason="no_models_loaded",
+                                probe="models",
+                                host=host,
+                                is_external=is_external,
+                                egress_allowed=egress_allowed,
+                                budget_ok=budget_ok,
+                            )
+                        if models_data is None:
+                            alt_models = parsed_body.get("models")
+                            if isinstance(alt_models, list) and len(alt_models) == 0:
+                                return _payload(
+                                    ready=False,
+                                    reason="no_models_loaded",
+                                    probe="models",
+                                    host=host,
+                                    is_external=is_external,
+                                    egress_allowed=egress_allowed,
+                                    budget_ok=budget_ok,
+                                )
                         return _payload(
                             ready=True,
                             reason="ok",

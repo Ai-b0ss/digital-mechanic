@@ -302,6 +302,56 @@ _FALSE_NO_BAN_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FALSE_HEALTHY_CLEARANCE_RE = re.compile(
+    r"(?:"
+    r"(?<!\bне\s)\b(?:двигател\w*|мотор\w*|агрегат\w*|автомобил\w*|машин\w*)\s+"
+    r"(?:полностью\s+|абсолютно\s+|в\s+целом\s+|фактически\s+)?исправ(?:ен|на|но|ны)\b|"
+    r"(?<!\bне\s)\b(?:дефект\w*|неисправност\w*|аномали\w*|поломк\w*)\s+"
+    r"(?:полностью\s+)?(?:отсутству\w*|нет|исключен[аоы]?)\b|"
+    r"(?<!\bне\s)\b(?:ремонт\w*|дефектовк\w*)\s+не\s+требу(?:ет|ют)ся\b|"
+    r"(?<!\bне\s)\b(?:перевести|вернуть|переключа\w*|счита\w*)\s+(?:в\s+)?(?:статус\s+)?normal\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEGATED_HEALTHY_CLEARANCE_CONTEXT_RE = re.compile(
+    r"(?:не\s+означа\w*(?:\s*,\s*что\b)?|не\s+значит(?:\s*,\s*что\b)?|"
+    r"не\s+подтвержда\w*(?:\s*,\s*что\b|\s+исправн\w*)?|"
+    r"не\s+доказыва\w*(?:\s*,\s*что\b)?|не\s+гарантиру\w*(?:\s*,\s*что\b)?|"
+    r"не\s+свидетельству\w*(?:\s+о\s+том\s+,\s*что\b)?|"
+    r"не\s+является\s+признак\w*|не\s+да[её]т\s+основани\w*|"
+    r"нельзя\s+(?:счита\w*|утвержда\w*|говори\w*|заключа\w*|призна\w*)|"
+    r"невозможно\s+(?:счита\w*|утвержда\w*)|"
+    r"\bли\b\s*$|знач\w*\s+ли\b|провер\w*\s*,?\s*исправ\w*)",
+    re.IGNORECASE,
+)
+
+_CLEARANCE_CLAUSE_SPLIT_RE = re.compile(
+    r"[;:\n]|\s+[—–-]\s+|,\s*(?=(?:но|однако|а|поэтому|значит|следовательно)\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_false_healthy_clearance(text: str) -> bool:
+    if not text:
+        return False
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        cleaned_sent = sentence.strip()
+        if not cleaned_sent or cleaned_sent.endswith("?"):
+            continue
+        for clause in _CLEARANCE_CLAUSE_SPLIT_RE.split(cleaned_sent):
+            cleaned_clause = clause.strip()
+            if not cleaned_clause:
+                continue
+            for match in _FALSE_HEALTHY_CLEARANCE_RE.finditer(cleaned_clause):
+                prefix = cleaned_clause[: match.start()]
+                if _NEGATED_HEALTHY_CLEARANCE_CONTEXT_RE.search(prefix):
+                    continue
+                if re.search(r"\b(?:значит\s+ли|ли)\b", prefix, re.IGNORECASE):
+                    continue
+                return True
+    return False
+
 _DRIVE_NEG_PREFIX = r"(?<!не\s)(?<!нельзя\s)(?<!без\s)(?<!запрещено\s)(?<!запрещается\s)"
 _UNNEGATED_DRIVE_PERMISSION_RE = re.compile(
     rf"{_DRIVE_NEG_PREFIX}(?:"
@@ -3688,6 +3738,12 @@ class GroundingVerifier(VerifierPort):
             error_codes.append("CROSS_ENGINE_CONTAMINATION")
         if _UNNEGATED_DRIVE_PERMISSION_RE.search(normalize_for_matching(draft.conclusion)):
             error_codes.append("UNVERIFIED_DRIVE_PERMISSION")
+        if ml is not None and ml.status == "anomaly" and _has_false_healthy_clearance(draft.conclusion):
+            error_codes.append("FALSE_HEALTHY_CLEARANCE")
+            warnings.append(
+                "Заключение черновика при активной аномалии ML не может утверждать исправность двигателя "
+                "или отсутствие дефекта."
+            )
         if not is_prohibited and _OPERATION_BAN_EXPLICIT_RE.search(draft.conclusion):
             error_codes.append("UNVERIFIED_OPERATION_PROHIBITION")
         if is_prohibited and _FALSE_NO_BAN_CLAIM_RE.search(draft.conclusion):

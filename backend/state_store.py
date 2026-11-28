@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS ticket_submissions (
     version_hash TEXT NOT NULL,
     vehicle_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
-    idempotency_key TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL,
     lease_generation INTEGER NOT NULL DEFAULT 1 CHECK (lease_generation >= 1),
     status TEXT NOT NULL CHECK (status IN ('SUBMITTING','SUBMITTED','SUBMIT_FAILED','SUBMIT_UNKNOWN')),
     external_ticket_id TEXT,
@@ -147,6 +147,10 @@ CREATE TABLE IF NOT EXISTS ticket_submissions (
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_submissions_vehicle_session_active_or_terminal
 ON ticket_submissions(vehicle_id, session_id)
+WHERE status IN ('SUBMITTING', 'SUBMITTED', 'SUBMIT_UNKNOWN');
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_submissions_idempotency_key_active_or_terminal
+ON ticket_submissions(idempotency_key)
 WHERE status IN ('SUBMITTING', 'SUBMITTED', 'SUBMIT_UNKNOWN');
 
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_token_hash ON chat_sessions(token_hash);
@@ -208,6 +212,23 @@ CREATE TABLE IF NOT EXISTS llm_attempts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_attempts_scenario ON llm_attempts(scenario_id, created_at);
+
+CREATE TABLE IF NOT EXISTS support_events (
+    event_id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    escalation_kind TEXT NOT NULL,
+    route TEXT NOT NULL,
+    chat_id TEXT,
+    context_version INTEGER,
+    vehicle_id TEXT,
+    session_id TEXT,
+    engine_model TEXT,
+    engine_group TEXT,
+    session_state TEXT,
+    anomaly_type TEXT,
+    event_json TEXT NOT NULL
+);
 """
 
 _POST_MIGRATION_DDL: str = """
@@ -218,6 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_operator_sessions_cookie ON operator_sessions(coo
 CREATE INDEX IF NOT EXISTS idx_operator_sessions_user ON operator_sessions(user_id, last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_vehicle_contexts_scope ON vehicle_contexts(scope_key, last_active_at);
 CREATE INDEX IF NOT EXISTS idx_vehicle_contexts_vehicle ON vehicle_contexts(vehicle_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_support_events_created ON support_events(timestamp, event_id);
 """
 
 _MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
@@ -2012,6 +2034,11 @@ class SQLiteStateStore(StateStorePort):
             raise ContextVersionConflictError(
                 f"Session context_version mismatch: expected {expected_context_version}, current {current_cv}"
             )
+        active_draft_id = session_row["active_draft_id"]
+        if isinstance(active_draft_id, str) and active_draft_id.strip() and active_draft_id != draft_id:
+            raise StaleDraftError(
+                f"Draft {draft_id!r} has been superseded by active draft {active_draft_id!r}"
+            )
 
         pinned_ml = expected_ml
         if pinned_ml is None and session_row["diagnosis_json"] is not None:
@@ -2078,6 +2105,11 @@ class SQLiteStateStore(StateStorePort):
             if existing.context_version != current_cv or patched.context_version != current_cv:
                 raise ContextVersionConflictError(
                     f"Cannot patch draft {draft_id!r}: context_version does not match active {current_cv}"
+                )
+            active_draft_id = session_row["active_draft_id"]
+            if isinstance(active_draft_id, str) and active_draft_id.strip() and active_draft_id != draft_id:
+                raise StaleDraftError(
+                    f"Cannot patch superseded draft {draft_id!r} (active draft is {active_draft_id!r})"
                 )
 
             if (
@@ -2198,6 +2230,11 @@ class SQLiteStateStore(StateStorePort):
                     f"Cannot submit draft from stale context_version {draft.context_version} "
                     f"(current {current_cv})"
                 )
+            active_draft_id = session_row["active_draft_id"]
+            if isinstance(active_draft_id, str) and active_draft_id.strip() and active_draft_id != draft.draft_id:
+                raise StaleDraftError(
+                    f"Cannot submit superseded draft {draft.draft_id!r} (active draft is {active_draft_id!r})"
+                )
 
             draft_row = conn.execute(
                 "SELECT * FROM ticket_drafts WHERE chat_id = ? AND draft_id = ?",
@@ -2305,9 +2342,21 @@ class SQLiteStateStore(StateStorePort):
                     ) from exc
 
                 idem_row = conn.execute(
-                    "SELECT submission_id, status FROM ticket_submissions WHERE idempotency_key = ?",
+                    """
+                    SELECT submission_id, status
+                    FROM ticket_submissions
+                    WHERE idempotency_key = ?
+                      AND status IN ('SUBMITTING', 'SUBMITTED', 'SUBMIT_UNKNOWN')
+                    ORDER BY lease_generation DESC
+                    LIMIT 1
+                    """,
                     (clean_idem,),
                 ).fetchone()
+                if idem_row is None:
+                    idem_row = conn.execute(
+                        "SELECT submission_id, status FROM ticket_submissions WHERE idempotency_key = ?",
+                        (clean_idem,),
+                    ).fetchone()
                 duplicate_status = (
                     SubmissionStatus(str(idem_row["status"])) if idem_row is not None else None
                 )
@@ -2817,6 +2866,76 @@ class SQLiteStateStore(StateStorePort):
                     "SELECT * FROM llm_attempts ORDER BY created_at ASC, attempt_id ASC"
                 ).fetchall()
         return [self._row_to_attempt(row) for row in rows]
+
+    def record_support_event(self, event: Mapping[str, Any]) -> None:
+        """Persist a strictly metadata-only structured support escalation event."""
+        event_id = str(event.get("event_id") or f"esc-{uuid.uuid4().hex[:12]}")
+        timestamp = str(event.get("timestamp") or _utc_now_iso())
+        correlation_id = str(event.get("correlation_id") or "corr-unknown")
+        escalation_kind = str(event.get("escalation_kind") or "unresolved_question")
+        route = str(event.get("route") or "")
+        raw_cv = event.get("context_version")
+        context_version = int(raw_cv) if isinstance(raw_cv, int) else None
+        payload_json = json.dumps(dict(event), ensure_ascii=False, separators=(",", ":"))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO support_events (
+                    event_id, timestamp, correlation_id, escalation_kind, route,
+                    chat_id, context_version, vehicle_id, session_id,
+                    engine_model, engine_group, session_state, anomaly_type,
+                    event_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    timestamp,
+                    correlation_id,
+                    escalation_kind,
+                    route,
+                    str(event["chat_id"]) if event.get("chat_id") is not None else None,
+                    context_version,
+                    str(event["vehicle_id"]) if event.get("vehicle_id") is not None else None,
+                    str(event["session_id"]) if event.get("session_id") is not None else None,
+                    str(event["engine_model"]) if event.get("engine_model") is not None else None,
+                    str(event["engine_group"]) if event.get("engine_group") is not None else None,
+                    str(event["session_state"]) if event.get("session_state") is not None else None,
+                    str(event["anomaly_type"]) if event.get("anomaly_type") is not None else None,
+                    payload_json,
+                ),
+            )
+
+    def list_support_events(self, *, limit: int = 256) -> list[dict[str, Any]]:
+        """List persisted metadata-only support escalation events ordered chronologically."""
+        bounded = max(1, min(int(limit), 1000))
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_json FROM support_events
+                ORDER BY timestamp DESC, event_id DESC
+                LIMIT ?
+                """,
+                (bounded,),
+            ).fetchall()
+        events: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            try:
+                parsed = json.loads(str(row["event_json"]))
+                if isinstance(parsed, dict):
+                    events.append(parsed)
+            except (ValueError, TypeError):
+                continue
+        return events
+
+    def health_check(self) -> bool:
+        """Probe SQLite connection pool liveness via lightweight SELECT 1."""
+        try:
+            with self._read_conn() as conn:
+                row = conn.execute("SELECT 1").fetchone()
+            return row is not None and int(row[0]) == 1
+        except Exception:
+            return False
 
     def close_all(self) -> None:
         """Close all pooled SQLite connections so database files can be unlinked cleanly."""

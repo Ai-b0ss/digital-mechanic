@@ -259,7 +259,7 @@ button { user-select: none; }
   font-size: 12px;
   font-weight: 600;
   margin-left: 4px;
-  color: var(--accent-red-deep);
+  color: #B91C1C;
 }
 
 @media (max-width: 720px) {
@@ -487,7 +487,7 @@ button { user-select: none; }
   pointer-events: none;
   width: 42px;
   flex: 0 0 42px;
-  background: var(--accent-red);
+  background: var(--accent-red-deep);
   color: var(--bg-white);
   display: flex;
   align-items: center;
@@ -1311,6 +1311,12 @@ h2,
   max-width: 100%;
   white-space: normal;
   padding: 6px 12px;
+}
+
+.chip-btn.chip-active {
+  background: var(--bg-dark);
+  border-color: var(--bg-dark);
+  color: var(--bg-white);
 }
 
 @media (hover: hover) and (pointer: fine) {

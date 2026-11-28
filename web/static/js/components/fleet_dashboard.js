@@ -147,6 +147,7 @@ export function mountFleetDashboard(container, options = {}) {
     capabilities = { history_enabled: true, b3_fleet_enabled: true },
     getSelectedVehicle = () => null,
     onSelectVehicle = () => {},
+    onOpenWorkspace = onSelectVehicle,
   } = options;
   const renderChart = trendChart?.renderTrendChart || defaultRenderTrendChart;
   const b3Enabled = capabilities?.b3_fleet_enabled !== false;
@@ -635,7 +636,7 @@ export function mountFleetDashboard(container, options = {}) {
       onSelectSession: (vid, sid) => {
         state.selectedSessionId = sid;
         renderDetail();
-        onSelectVehicle(vid, sid);
+        onOpenWorkspace(vid, sid);
       },
     });
 
@@ -658,7 +659,7 @@ export function mountFleetDashboard(container, options = {}) {
         btn(
           "btn-primary",
           "Открыть ТС в рабочем окне",
-          () => onSelectVehicle(h.vehicle_id, state.selectedSessionId || latestSessId),
+          () => onOpenWorkspace(h.vehicle_id, state.selectedSessionId || latestSessId),
           { dataset: { openVehicleWorkspace: h.vehicle_id } },
         ),
       ),

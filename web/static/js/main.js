@@ -137,7 +137,10 @@ function initApp(){
     ac?.abort();ac=null;set({busy:false,progress:""});
     if(st.chatId)try{set({state:(await api.cancelTurn(st.chatId))?.state||S.CANCELLED});}catch(e){if(e instanceof ApiError)setAlert(e.messageRu,"warn");}
   }
-  async function createDraft(){set({ticketBusy:true});const r=await runTurn("Черновик...",(c,s)=>api.createTicketDraft(c,{signal:s}),"Отменено.");set({ticketBusy:false});if(r)openDrawer("ticket");}
+  async function createDraft(){
+    const {obs}=get(),n=I.formatObservationForDraft(obs||{}),b=obs?.outcome==="confirmed"?{inspection_confirmed:true,inspection_note:n}:obs?.outcome==="marks_matched"?{inspection_confirmed:false,inspection_note:n}:obs?.note?.trim()?{inspection_note:obs.note.trim()}:{};
+    set({ticketBusy:true});const r=await runTurn("Черновик...",(c,s)=>api.createTicketDraft(c,b,{signal:s}),"Отменено.");set({ticketBusy:false});if(r)openDrawer("ticket");
+  }
   async function patchDraft(b){
     const {chatId:c,draft:dr}=get();if(!c||!dr)return;
     set({ticketBusy:true,ticketErr:null});
@@ -167,7 +170,7 @@ function initApp(){
   async function loadOpt(caps){
     nav.syncCaps(caps);
     if(!caps?.b3_fleet_enabled&&!caps?.history_enabled)return;
-    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;nav.switchView("work");return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
+    try{const [fl,tr]=await Promise.all([import("./components/fleet_dashboard.js"),import("./components/trend_chart.js")]),sl=$("optional-fleet-slot");sl.hidden=false;optCtrl=fl?.mountFleetDashboard?.(sl,{api,trendChart:tr,capabilities:caps,getSelectedVehicle:()=>get().vehicleId,onSelectVehicle:(v,s=null)=>{$("vehicle-select").value=v;return loadSessions(v,s);},onOpenWorkspace:(v,s=null)=>{$("vehicle-select").value=v;nav.switchView("work");return loadSessions(v,s);}})||null;}catch{$("optional-fleet-slot").hidden=true;}
   }
 
   const on=(i,ev,f)=>$(i)?.addEventListener(ev,f);

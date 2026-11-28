@@ -1496,7 +1496,16 @@ def build_verified_ticket_draft(
     if repairs_allowed:
         extract_repairs_fn = getattr(verifier, "extract_verified_repairs", None)
         if callable(extract_repairs_fn):
-            raw_repairs = extract_repairs_fn(engine_model, ml, applicable_chunks, all_conflicts)
+            try:
+                raw_repairs = extract_repairs_fn(
+                    engine_model,
+                    ml,
+                    applicable_chunks,
+                    all_conflicts,
+                    finding_query=inspection_note,
+                )
+            except TypeError:
+                raw_repairs = extract_repairs_fn(engine_model, ml, applicable_chunks, all_conflicts)
             seen_rep_texts: set[str] = set()
             seen_rep_chunks: set[tuple[str, int, str]] = set()
             for item in raw_repairs:
@@ -2798,6 +2807,37 @@ class DiagnosticOrchestrator:
                     cancel_event=cancel,
                     turn_deadline=draft_deadline,
                 )
+
+            if policy.allow_draft and isinstance(inspection_note, str) and inspection_note.strip():
+                ins_assess = assess_inspection_outcome(
+                    inspection_note,
+                    ml=ml,
+                    engine_model=engine_model,
+                )
+                if ins_assess.outcome == "defect_confirmed" or (
+                    inspection_confirmed and ins_assess.outcome != "marks_matched"
+                ):
+                    clean_note, _ = sanitize_untrusted_field(inspection_note)
+                    finding_q = f"{ml.anomaly_title or ''} {clean_note}".strip()
+                    if finding_q:
+                        extra_chunks, extra_conflicts = self._run_lexical_search(
+                            chat_id=chat_id,
+                            scenario_id=scenario_id,
+                            correlation_id=corr_id,
+                            engine_model=engine_model,
+                            query=finding_q,
+                            fault_code=ml.anomaly_type,
+                            top_k=6,
+                            ledger=ledger,
+                            cancel_event=cancel,
+                            turn_deadline=draft_deadline,
+                        )
+                        seen_cids = {ch.chunk_id for ch in chunks_to_use}
+                        for ch in extra_chunks:
+                            if ch.chunk_id not in seen_cids:
+                                chunks_to_use.append(ch)
+                                seen_cids.add(ch.chunk_id)
+                        conflicts = _merge_conflicts(conflicts, extra_conflicts)
 
             self._assert_fresh_and_not_cancelled(
                 chat_id=chat_id, expected_context_version=pinned_cv, cancel_event=cancel
@@ -5989,11 +6029,90 @@ class DiagnosticOrchestrator:
                                         retrieved_this_turn[ch.chunk_id] = ch
                                     active_conflicts = _merge_conflicts(active_conflicts, auto_conflicts)
 
+                                eff_inspection_confirmed = bool(validated_args.inspection_confirmed)
+                                eff_inspection_note: str | None = validated_args.inspection_note
+                                if not eff_inspection_note:
+                                    cur_msg_assess = assess_inspection_outcome(
+                                        user_message,
+                                        ml=current_ml,
+                                        engine_model=engine_model,
+                                    )
+                                    if cur_msg_assess.outcome != "uninspected":
+                                        eff_inspection_note = user_message
+                                    else:
+                                        # Preserve latest active-context physical inspection finding across turns.
+                                        try:
+                                            prior_ctx_msgs = self.state_store.list_messages(chat_id)
+                                        except Exception:
+                                            prior_ctx_msgs = []
+                                        norm_cur_msg = _norm_ws_fold(user_message)
+                                        for prior_m in reversed(prior_ctx_msgs):
+                                            if prior_m.role != "user":
+                                                continue
+                                            if prior_m.vehicle_id is not None:
+                                                if prior_m.vehicle_id != vehicle_id:
+                                                    continue
+                                                if (
+                                                    session_id is not None
+                                                    and prior_m.session_id is not None
+                                                    and prior_m.session_id != session_id
+                                                ):
+                                                    continue
+                                            elif prior_m.context_version != pinned_cv:
+                                                continue
+                                            if _norm_ws_fold(prior_m.content) == norm_cur_msg:
+                                                continue
+                                            prior_assess = assess_inspection_outcome(
+                                                prior_m.content,
+                                                ml=current_ml,
+                                                engine_model=engine_model,
+                                            )
+                                            if prior_assess.outcome != "uninspected":
+                                                eff_inspection_note = prior_m.content
+                                                break
+                                        if not eff_inspection_note:
+                                            eff_inspection_note = user_message
+
+                                eff_ins_assess = assess_inspection_outcome(
+                                    eff_inspection_note,
+                                    ml=current_ml,
+                                    engine_model=engine_model,
+                                )
+                                if (
+                                    isinstance(eff_inspection_note, str)
+                                    and eff_inspection_note.strip()
+                                    and (
+                                        eff_ins_assess.outcome == "defect_confirmed"
+                                        or (eff_inspection_confirmed and eff_ins_assess.outcome != "marks_matched")
+                                    )
+                                ):
+                                    clean_ins_note, _ = sanitize_untrusted_field(eff_inspection_note)
+                                    finding_q_str = f"{current_ml.anomaly_title or ''} {clean_ins_note}".strip()
+                                    if finding_q_str:
+                                        ins_chunks, ins_conflicts = self._run_lexical_search(
+                                            chat_id=chat_id,
+                                            scenario_id=scenario_id,
+                                            correlation_id=corr_id,
+                                            engine_model=engine_model,
+                                            query=finding_q_str,
+                                            fault_code=current_ml.anomaly_type,
+                                            top_k=6,
+                                            ledger=ledger,
+                                            cancel_event=cancel,
+                                            turn_deadline=turn_deadline,
+                                        )
+                                        for ch in ins_chunks:
+                                            evidence_map[ch.chunk_id] = ch
+                                            retrieved_this_turn[ch.chunk_id] = ch
+                                        active_conflicts = _merge_conflicts(active_conflicts, ins_conflicts)
+
                                 ml_snap = current_ml
                                 args_snap = validated_args
                                 policy_snap = current_policy
                                 conflicts_snap = list(active_conflicts)
                                 chunks_snap = list(evidence_map.values())
+                                ins_confirmed_snap = eff_inspection_confirmed
+                                ins_note_snap = eff_inspection_note
 
                                 def _build_draft_step(
                                     _lc: threading.Event,
@@ -6002,6 +6121,8 @@ class DiagnosticOrchestrator:
                                     _p: PolicyAssessment | None = policy_snap,
                                     _c: list[SourceConflict] = conflicts_snap,
                                     _ch: list[EvidenceChunk] = chunks_snap,
+                                    _ic: bool = ins_confirmed_snap,
+                                    _inote: str | None = ins_note_snap,
                                 ) -> DraftBuildOutcome:
                                     return build_verified_ticket_draft(
                                         chat_id=chat_id,
@@ -6018,7 +6139,8 @@ class DiagnosticOrchestrator:
                                         capability_port=self.capability_port,
                                         policy_assessment=_p,
                                         conflicts=_c,
-                                        inspection_note=user_message,
+                                        inspection_confirmed=_ic,
+                                        inspection_note=_inote,
                                     )
 
                                 draft_outcome = execute_tool_with_deadline(

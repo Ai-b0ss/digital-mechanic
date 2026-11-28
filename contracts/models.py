@@ -160,6 +160,7 @@ ALLOWED_STATE_TRANSITIONS: Mapping[SessionState, frozenset[SessionState]] = Mapp
         SessionState.DRAFT_READY: frozenset(
             {
                 SessionState.DRAFT_READY,
+                SessionState.NEEDS_ACK,
                 SessionState.SUBMITTING,
                 SessionState.INSUFFICIENT_EVIDENCE,
                 SessionState.CANCELLED,

@@ -240,13 +240,30 @@ class PrepareTicketDraftArgs(BaseModel):
     spare_parts: list[str] | None = Field(default=None, max_length=16)
     references: list[DraftReferenceArg] | None = Field(default=None, max_length=12)
     reason: str | None = Field(default=None, max_length=600)
+    inspection_confirmed: bool = Field(default=False)
+    inspection_note: str | None = Field(default=None, max_length=600)
 
-    @field_validator("conclusion", "reason", mode="before")
+    @field_validator("conclusion", "reason", "inspection_note", mode="before")
     @classmethod
     def _val_opt_text(cls, value: object, info: Any) -> str | None:
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
         return _clean_single_line(value, info.field_name)
+
+    @field_validator("inspection_confirmed", mode="before")
+    @classmethod
+    def _val_inspection_confirmed(cls, value: object) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in {"true", "1", "yes"}:
+                return True
+            if low in {"false", "0", "no", ""}:
+                return False
+        raise ValueError("inspection_confirmed must be a boolean")
 
     @field_validator("operations", "spare_parts", mode="before")
     @classmethod
@@ -553,7 +570,8 @@ def tool_catalog_lines(authorized_tools: Sequence[ToolName]) -> str:
             "- get_vehicle_history(vehicle_id?, limit=5): получить историю проверок и подтверждённых заявок ТС."
         ),
         ToolName.PREPARE_TICKET_DRAFT: (
-            "- prepare_ticket_draft(conclusion?, urgency?, operations?, spare_parts?, references?, reason?): "
+            "- prepare_ticket_draft(conclusion?, urgency?, operations?, spare_parts?, references?, reason?, "
+            "inspection_confirmed?, inspection_note?): "
             "подготовить и проверить черновик заявки ТОиР (ТОЛЬКО черновик; отправка в ТОиР недоступна)."
         ),
     }

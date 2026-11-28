@@ -98,7 +98,7 @@
 }
 
 .engine-code {
-  background: var(--state-accent, #FE0000);
+  background: var(--state-accent, #DD0303);
   color: var(--bg-white, #FFFFFF);
   font-family: var(--font-display, 'Furore', 'Inter', sans-serif);
   font-weight: 400;
@@ -167,7 +167,7 @@
 .engine-neutral .engine-code {
   display: inline-flex;
   align-items: center;
-  background: var(--accent-red, #FE0000);
+  background: var(--accent-red-deep, #DD0303);
   padding: 7px 12px;
 }
 

@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import logging
 import math
+import mimetypes
 import os
 import re
 import threading
@@ -51,6 +52,7 @@ from agent.policy import (
     detect_tool_override_attempt,
     evaluate_evidence_gate,
     get_confidence_policy_metadata,
+    has_false_healthy_clearance,
     has_unnegated_drive_permission,
     resolve_engine_group,
     sanitize_untrusted_excerpt,
@@ -133,6 +135,9 @@ from contracts.ports import (
 
 if TYPE_CHECKING:
     from rag.index_store import IndexStore
+
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/woff", ".woff")
 
 _DRAFT_ALLOWED_STATES: frozenset[SessionState] = frozenset(
     {
@@ -1358,6 +1363,14 @@ class _AppContainer:
         self._evidence_cache: dict[tuple[str, int], dict[str, EvidenceChunk]] = {}
         self._evidence_lock = threading.Lock()
         self.support_events: deque[dict[str, Any]] = deque(maxlen=256)
+        list_support_fn = getattr(state_store, "list_support_events", None)
+        if callable(list_support_fn):
+            try:
+                for persisted_ev in list_support_fn(limit=256):
+                    if isinstance(persisted_ev, dict):
+                        self.support_events.append(persisted_ev)
+            except Exception:
+                pass
         self.history_enabled = False
         self.b3_fleet_enabled = False
 
@@ -1437,7 +1450,7 @@ class _AppContainer:
                 engine_group = resolve_engine_group(engine_model, self.capability_port)
             except ValueError:
                 engine_group = None
-        return emit_support_escalation_event(
+        record = emit_support_escalation_event(
             correlation_id=correlation_id,
             route=route,
             chat_id=chat_id,
@@ -1455,6 +1468,13 @@ class _AppContainer:
             error_codes=error_codes,
             sink=self.support_events,
         )
+        record_fn = getattr(self.state_store, "record_support_event", None)
+        if callable(record_fn):
+            try:
+                record_fn(record)
+            except Exception:
+                pass
+        return record
 
     def get_chat_lock(self, chat_id: str) -> threading.Lock:
         with self._chat_locks_guard:
@@ -2403,11 +2423,20 @@ def create_app(
     async def get_health(
         strict: bool = Query(default=False),
     ) -> JSONResponse:
-        def _probe() -> tuple[str, bool, bool, bool, dict[str, Any]]:
+        def _probe() -> tuple[str, bool, bool, bool, bool, dict[str, Any]]:
             try:
                 idx_ver = container.current_index_version()
             except Exception:
                 idx_ver = ""
+
+            def _check_db() -> bool:
+                health_fn = getattr(container.state_store, "health_check", None)
+                if callable(health_fn):
+                    try:
+                        return bool(health_fn())
+                    except Exception:
+                        return False
+                return True
 
             def _check_ml() -> bool:
                 try:
@@ -2422,6 +2451,7 @@ def create_app(
                     return False
 
             llm_timeout = 2.0 if strict else 0.6
+            db_ok = _check_db()
             with ThreadPoolExecutor(max_workers=3) as pool:
                 fut_ml = pool.submit(_check_ml)
                 fut_toir = pool.submit(_check_toir)
@@ -2429,12 +2459,14 @@ def create_app(
                 ml_ok = fut_ml.result()
                 toir_ok = fut_toir.result()
                 llm_ok, llm_status = fut_llm.result()
-            return idx_ver, ml_ok, toir_ok, llm_ok, llm_status
+            return idx_ver, db_ok, ml_ok, toir_ok, llm_ok, llm_status
 
-        index_version, ml_ok, toir_ok, llm_ok, llm_status = await anyio.to_thread.run_sync(_probe)
+        index_version, db_ok, ml_ok, toir_ok, llm_ok, llm_status = await anyio.to_thread.run_sync(_probe)
         degraded_reasons: list[str] = []
         if not index_version:
             degraded_reasons.append("index_unavailable")
+        if not db_ok:
+            degraded_reasons.append("state_store_unavailable")
         if not ml_ok:
             degraded_reasons.append("ml_unavailable")
         if not toir_ok:
@@ -2446,6 +2478,7 @@ def create_app(
         body: dict[str, Any] = {
             "status": overall_status,
             "index_version": index_version,
+            "db_ok": db_ok,
             "ml_ok": ml_ok,
             "toir_ok": toir_ok,
             "llm_ok": llm_ok,
@@ -3340,7 +3373,10 @@ def create_app(
             eff_status == "insufficient_evidence"
             or msg_gap is not None
             or bool(msg_conflicts)
-            or final_state == SessionState.INSUFFICIENT_EVIDENCE
+            or (
+                final_state == SessionState.INSUFFICIENT_EVIDENCE
+                and session.state != SessionState.INSUFFICIENT_EVIDENCE
+            )
         ):
             container.emit_support_escalation(
                 correlation_id=correlation_id,
@@ -3636,22 +3672,29 @@ def create_app(
                 "correlation_id": correlation_id,
             }
 
-        container.emit_support_escalation(
-            correlation_id=correlation_id,
-            route="/api/v1/chats/{chat_id}/ticket-drafts",
-            chat_id=chat_id,
-            context_version=fresh.context_version if fresh is not None else pinned_cv,
-            vehicle_id=fresh.vehicle_id if fresh is not None else session.vehicle_id,
-            session_id=fresh.session_id if fresh is not None else session.session_id,
-            engine_model=fresh.engine_model if fresh is not None else session.engine_model,
-            session_state=final_state.value,
-            anomaly_type=pinned_ml.anomaly_type,
-            evidence_gap=draft_outcome.evidence_gap,
-            source_conflicts=draft_outcome.conflicts,
+        policy_blocked_only = (
+            draft_outcome.evidence_gap is None
+            and not draft_outcome.conflicts
+            and draft_outcome.policy is not None
+            and not draft_outcome.policy.allow_draft
         )
+        if not policy_blocked_only:
+            container.emit_support_escalation(
+                correlation_id=correlation_id,
+                route="/api/v1/chats/{chat_id}/ticket-drafts",
+                chat_id=chat_id,
+                context_version=fresh.context_version if fresh is not None else pinned_cv,
+                vehicle_id=fresh.vehicle_id if fresh is not None else session.vehicle_id,
+                session_id=fresh.session_id if fresh is not None else session.session_id,
+                engine_model=fresh.engine_model if fresh is not None else session.engine_model,
+                session_state=final_state.value,
+                anomaly_type=pinned_ml.anomaly_type,
+                evidence_gap=draft_outcome.evidence_gap,
+                source_conflicts=draft_outcome.conflicts,
+            )
 
         return {
-            "status": "insufficient_evidence",
+            "status": "blocked_policy" if policy_blocked_only else "insufficient_evidence",
             "chat_id": chat_id,
             "state": final_state.value,
             "context_version": fresh.context_version if fresh is not None else pinned_cv,
@@ -3728,6 +3771,13 @@ def create_app(
                         message_ru="Черновик относится к устаревшему контексту ТС/сессии.",
                         retryable=False,
                     )
+                if session.active_draft_id is not None and session.active_draft_id != draft_id:
+                    raise APIError(
+                        status_code=409,
+                        code="STALE_DRAFT",
+                        message_ru="Черновик заменён более новой версией; используйте актуальный черновик.",
+                        retryable=False,
+                    )
                 if existing.draft_version != payload.draft_version or not hmac.compare_digest(
                     existing.version_hash, payload.version_hash
                 ):
@@ -3802,6 +3852,7 @@ def create_app(
                     or detect_tool_override_attempt(new_conclusion)
                     or detect_foreign_engine_mention(new_conclusion, session.engine_model)
                     or has_unnegated_drive_permission(new_conclusion)
+                    or (pinned_ml.status == "anomaly" and has_false_healthy_clearance(new_conclusion))
                 ):
                     raise APIError(
                         status_code=422,
@@ -4062,6 +4113,12 @@ def create_app(
                 target_state: SessionState | None = None
                 if session.state == SessionState.NEEDS_ACK and updated_draft.inspection_acknowledged:
                     target_state = SessionState.DRAFT_READY
+                elif (
+                    session.state == SessionState.DRAFT_READY
+                    and updated_draft.requires_ack
+                    and not updated_draft.inspection_acknowledged
+                ):
+                    target_state = SessionState.NEEDS_ACK
                 elif session.state == SessionState.SUBMIT_FAILED:
                     target_state = (
                         SessionState.NEEDS_ACK
@@ -4239,6 +4296,16 @@ def create_app(
                         status_code=409,
                         code="CONTEXT_VERSION_CONFLICT",
                         message_ru="Черновик относится к устаревшему контексту; сформируйте черновик заново.",
+                        retryable=False,
+                    )
+                if session.active_draft_id is not None and session.active_draft_id != draft_id:
+                    raise APIError(
+                        status_code=409,
+                        code="STALE_DRAFT",
+                        message_ru=(
+                            "Черновик заменён более новой версией; "
+                            "подтверждение устаревшего черновика запрещено."
+                        ),
                         retryable=False,
                     )
 

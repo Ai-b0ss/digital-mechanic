@@ -1189,6 +1189,7 @@ def test_t_fsm_02_transition_targets_valid_and_canonical() -> None:
         SessionState.DRAFT_READY: frozenset(
             {
                 SessionState.DRAFT_READY,
+                SessionState.NEEDS_ACK,
                 SessionState.SUBMITTING,
                 SessionState.INSUFFICIENT_EVIDENCE,
                 SessionState.CANCELLED,

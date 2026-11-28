@@ -23,9 +23,12 @@ EXPECTED_TABLES: frozenset[str] = frozenset(
     {
         "chat_sessions",
         "chat_messages",
+        "operator_sessions",
+        "vehicle_contexts",
         "ticket_drafts",
         "ticket_submissions",
         "llm_attempts",
+        "support_events",
     }
 )
 EXPECTED_TRIGGERS: frozenset[str] = frozenset(
@@ -39,6 +42,7 @@ EXPECTED_TRIGGERS: frozenset[str] = frozenset(
 EXPECTED_INDEXES: frozenset[str] = frozenset(
     {
         "uq_submissions_vehicle_session_active_or_terminal",
+        "uq_submissions_idempotency_key_active_or_terminal",
         "idx_chat_sessions_token_hash",
         "idx_submissions_vehicle",
         "idx_messages_chat",

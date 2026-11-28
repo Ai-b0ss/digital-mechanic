@@ -49,7 +49,7 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
     createChat:async()=>{const r=await req("POST","/api/v1/chats");if(typeof r.data?.chat_id!=="string"||!r.data.chat_id||typeof r.data?.chat_token!=="string"||!r.data.chat_token)throw bad(r.status,r.correlationId);tok=r.data.chat_token;return r.data;},
     getChat:(c)=>g(cp(c),true),selectContext:(c,vehicle_id,session_id)=>post(cp(c,"/select"),{vehicle_id,session_id}),
     diagnose:(c,o)=>post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>post(cp(c,"/messages"),{content:String(content||"").normalize("NFC")},o),
-    cancelTurn:(c)=>post(cp(c,"/cancel"),{}),createTicketDraft:(c,o)=>post(cp(c,"/ticket-drafts"),{},o),
+    cancelTurn:(c)=>post(cp(c,"/cancel"),{}),createTicketDraft:(c,b={},o={})=>post(cp(c,"/ticket-drafts"),b&&typeof b==="object"&&!("signal" in b)?b:{},b&&"signal" in b?b:o),
     patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
     confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},
     getManualPage:async(doc,p)=>{const r=await req("GET",`/api/v1/manuals/${e(doc)}/pages/${e(String(p))}`,{auth:true});if(typeof r.data?.pdf_page!=="number"||(typeof r.data?.text!=="string"&&!Array.isArray(r.data?.tables)))throw bad(r.status,r.correlationId);return r.data;},
