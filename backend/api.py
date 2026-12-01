@@ -3482,10 +3482,18 @@ def create_app(
                 or set(payload) - {"request_id", "kind", "content"}):
             raise APIError(status_code=422, code="INVALID_REQUEST",
                            message_ru="Некорректные параметры операции.", retryable=False)
-        message = None
+        message: ChatMessageRequest | None = None
         if kind == "message":
+            raw_content = payload.get("content")
+            if not isinstance(raw_content, str):
+                raise APIError(
+                    status_code=422,
+                    code="INVALID_REQUEST",
+                    message_ru="Некорректный текст сообщения.",
+                    retryable=False,
+                )
             try:
-                message = ChatMessageRequest(content=payload.get("content"))
+                message = ChatMessageRequest(content=raw_content)
             except ValidationError as exc:
                 raise APIError(status_code=422, code="INVALID_REQUEST",
                                message_ru="Некорректный текст сообщения.", retryable=False) from exc
@@ -3497,8 +3505,8 @@ def create_app(
             raise APIError(status_code=404, code="NOT_FOUND", message_ru="Сессия не найдена.")
         _require_context_version(session, expected_context_version)
         now = time.monotonic()
-        for key, job in list(async_turn_jobs.items()):
-            if job["task"].done() and now - job["finished"] > 900:
+        for key, prev_job in list(async_turn_jobs.items()):
+            if prev_job["task"].done() and now - prev_job["finished"] > 900:
                 async_turn_jobs.pop(key, None)
         existing = async_turn_jobs.get((chat_id, job_id))
         fingerprint = (kind, message.content if message else None)
