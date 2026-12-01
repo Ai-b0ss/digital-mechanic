@@ -121,12 +121,12 @@ def test_t_ctr_01_layer0_settings_defaults_and_zero_internal_imports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T-CTR-01: Layer-0 settings load all 33 defaults, have zero internal imports, and skip disk checks."""
+    """T-CTR-01: Layer-0 settings load all 37 defaults, have zero internal imports, and skip disk checks."""
     settings_imports = _extract_imported_roots(REPO_ROOT / "config" / "settings.py")
     assert settings_imports.isdisjoint(_INTERNAL_TOP_MODULES)
 
-    assert len(CANONICAL_ENV_VARS) == 33
-    assert len(set(CANONICAL_ENV_VARS)) == 33
+    assert len(CANONICAL_ENV_VARS) == 37
+    assert len(set(CANONICAL_ENV_VARS)) == 37
 
     # Instantiate from an empty working directory with no fixtures or state files present.
     monkeypatch.chdir(tmp_path)
@@ -157,6 +157,10 @@ def test_t_ctr_01_layer0_settings_defaults_and_zero_internal_imports(
     assert settings.dm_llm_base_url == "http://127.0.0.1:11434/v1"
     assert settings.dm_llm_api_key == ""
     assert settings.dm_llm_model == "qwen2.5:14b"
+    assert settings.dm_llm_cloud_base_url == ""
+    assert settings.dm_llm_cloud_model == ""
+    assert settings.dm_llm_cloud_api_key == ""
+    assert settings.dm_llm_cloud_timeout_seconds == 20.0
     assert settings.dm_allow_external_manual_egress is False
     assert (
         settings.dm_llm_trusted_local_hosts

@@ -380,7 +380,7 @@ def test_t_aud_01_to_04_architecture_parity_routes_and_test_id_inventory(tmp_pat
     audit = run_architecture_and_parity_audit(REPO_ROOT)
     assert audit["passed"] is True, audit["errors"]
     assert audit["cycles"] == []
-    assert audit["canonical_env_vars_count"] == 33
+    assert audit["canonical_env_vars_count"] == 37
     assert audit["official_manuals_count"] == 6
     assert audit["official_manuals_total_pages"] == 1743
     assert audit["official_fault_types_count"] == 14

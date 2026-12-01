@@ -263,8 +263,14 @@ class SecurityAndObservabilityMiddleware(BaseHTTPMiddleware):
     ) -> None:
         super().__init__(app)
         self._limiter = SlidingWindowRateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0)
-        self._asset_limiter = SlidingWindowRateLimiter(max_requests=max(600, rate_limit_per_min * 10), window_seconds=60.0)
-        self._poll_limiter = SlidingWindowRateLimiter(max_requests=max(240, rate_limit_per_min * 4), window_seconds=60.0)
+        self._asset_limiter = SlidingWindowRateLimiter(
+            max_requests=max(600, rate_limit_per_min * 10),
+            window_seconds=60.0,
+        )
+        self._poll_limiter = SlidingWindowRateLimiter(
+            max_requests=max(240, rate_limit_per_min * 4),
+            window_seconds=60.0,
+        )
         self._exempt_paths = rate_limit_exempt_paths
         self._access_basic_user = (access_basic_user or "").strip()
         self._access_basic_password = access_basic_password or ""
@@ -526,7 +532,9 @@ def verify_same_origin_cookie_request(request: Request) -> None:
         parsed_origin = urlparse(cleaned_origin)
         expected_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
         origin_host = (parsed_origin.netloc or "").strip().lower()
-        if not origin_host or (expected_host and origin_host != expected_host and not _configured_public_origin(request)):
+        if not origin_host or (
+            expected_host and origin_host != expected_host and not _configured_public_origin(request)
+        ):
             request.state.error_code = "CSRF_FORBIDDEN"
             raise APIError(
                 status_code=403,

@@ -386,6 +386,7 @@ def test_t_api_01_health_capabilities_voice_toggle_csp_and_robots(tmp_path: Path
             "history_enabled": True,
             "b3_fleet_enabled": True,
             "voice_enabled": True,
+            "async_turns": True,
         }
         assert data["confidence_policy"]["warning_threshold"] == 0.65
         assert data["confidence_policy"]["min_ticket_confidence"] == 0.0

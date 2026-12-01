@@ -1,5 +1,5 @@
 import * as U from "../state.js";
-import * as I from "./inspection_panel.js?v=workspace-pr27-live-1";
+import * as I from "./inspection_panel.js?v=2";
 
 const {el,btn,SESSION_STATES:S}=U,nfc=(s)=>String(s||"").normalize("NFC");
 const toLines=(r)=>nfc(r).split(/\r?\n/).map((s)=>s.trim()).filter(Boolean);

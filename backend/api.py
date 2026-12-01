@@ -30,7 +30,6 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from agent.llm_provider import (
-    EgressSafeLLMProvider,
     LLMCancelledError,
     LLMTimeoutError,
 )
@@ -3469,10 +3468,13 @@ def create_app(
         return JSONResponse(status_code=result[0], content=result[1])
 
     @app.post("/api/v1/chats/{chat_id}/turn-jobs")
-    async def start_turn_job(chat_id: str, request: Request,
-                             payload: dict[str, Any] = Body(...),
-                             _owner: str = Depends(require_chat_owner),
-                             expected_context_version: ExpectedContextVersion = None) -> JSONResponse:
+    async def start_turn_job(
+        chat_id: str,
+        request: Request,
+        payload: Annotated[dict[str, Any], Body(...)],
+        _owner: str = Depends(require_chat_owner),
+        expected_context_version: ExpectedContextVersion = None,
+    ) -> JSONResponse:
         job_id = payload.get("request_id")
         kind = payload.get("kind")
         if (not isinstance(job_id, str) or not re.fullmatch(r"[a-fA-F0-9-]{36}", job_id)
@@ -3519,8 +3521,14 @@ def create_app(
             raise APIError(status_code=409, code="INVALID_STATE_TRANSITION",
                            message_ru="Состояние сессии изменилось. Обновите её.",
                            details={"state": session.state.value})
-        job = {"id": job_id, "chat_id": chat_id, "kind": kind, "fingerprint": fingerprint,
-               "context_version": session.context_version, "finished": now}
+        job: dict[str, Any] = {
+            "id": job_id,
+            "chat_id": chat_id,
+            "kind": kind,
+            "fingerprint": fingerprint,
+            "context_version": session.context_version,
+            "finished": now,
+        }
         cid = get_correlation_id(request)
 
         async def _run() -> tuple[int, dict[str, Any]]:
@@ -3532,6 +3540,7 @@ def create_app(
                 if kind == "diagnose":
                     result = await diagnose_chat(chat_id, request, _owner, job["context_version"])
                 else:
+                    assert message is not None
                     result = await post_chat_message(chat_id, message, request, _owner, job["context_version"])
                 return 200, result
             except APIError as exc:

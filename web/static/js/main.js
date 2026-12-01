@@ -1,29 +1,19 @@
-import { ApiError, CHAT_CONTENT_LIMIT, chatContentLength, createApiClient, normalizeChatContent } from "./api.js?v=workspace-pr27-live-1";
-import { renderChatTimeline, renderVerdictCard } from "./components/chat_panel.js?v=workspace-pr27-live-1";
-import * as I from "./components/inspection_panel.js?v=workspace-pr27-live-1";
+import { ApiError, CHAT_CONTENT_LIMIT, chatContentLength, createApiClient, normalizeChatContent } from "./api.js?v=2";
+import { renderChatTimeline, renderVerdictCard } from "./components/chat_panel.js?v=2";
+import * as I from "./components/inspection_panel.js?v=2";
 import { renderManualDrawer } from "./components/manual_drawer.js";
-import { renderTicketDrawer } from "./components/ticket_drawer.js?v=workspace-pr27-live-1";
+import { renderTicketDrawer } from "./components/ticket_drawer.js?v=2";
 import { createVoiceController } from "./components/voice_input.js";
 import { renderEngineVisual } from "./components/engine_visual.js";
-import * as T from "./components/tgk_workspace.js?v=workspace-pr27-live-1";
-import * as U from "./state.js?v=workspace-pr27-live-1";
+import * as T from "./components/tgk_workspace.js?v=2";
+import * as U from "./state.js?v=2";
 
 const {SESSION_STATES:S,el}=U,$=(i)=>document.getElementById(i),tx=(i,t)=>{const n=$(i);if(n)n.textContent=t;},em=(e,fb)=>(e instanceof ApiError?e.messageRu:fb);
-const FS='button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
 function initApp(){
   const api=createApiClient(),st0=U.createStore(),get=st0.getState,set=st0.setState,ss=sessionStorage,ds=U.createDrawerStack(),vCtx=new Map();
-  let ac=null,voice=null,fc=null,optCtrl=null,polKey="";
-  let progressClock=null;
-  function startProgressClock(label){
-    stopProgressClock();
-    const started=Date.now();
-    const tick=()=>{const sec=Math.floor((Date.now()-started)/1000);tx("turn-progress-text",label+" — "+Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0")+" · ожидаем ответ модели");};
-    tick();progressClock=setInterval(tick,1000);
-  }
-  function stopProgressClock(){if(progressClock!==null){clearInterval(progressClock);progressClock=null;}}
-
-  let cancelPending=false;
+  let ac=null,voice=null,fc=null,optCtrl=null,polKey="",cancelPending=false;
+  const clk=T.createProgressClock(tx);
   const authReq=async(m,p)=>{const r=await fetch(p,{method:m,credentials:"same-origin",headers:{Accept:"application/json"}});const d=await r.json().catch(()=>null);if(!r.ok||!d)throw new ApiError({status:r.status,code:d?.code||`HTTP_${r.status}`,messageRu:d?.message_ru||"Ошибка сессии."});return d;};
 
   const setAlert=(messageRu,tone="danger")=>set({alert:messageRu?{messageRu,tone}:null});
@@ -136,7 +126,7 @@ function initApp(){
 
   async function runTurn(progress,fn,cMsg){
     const {chatId:c,busy,vehicleId,sessionId,cv}=get();if(!c||!sessionId||busy)return null;
-    setAlert(null);ac=new AbortController();set({busy:true,progress});startProgressClock(progress);
+    setAlert(null);ac=new AbortController();set({busy:true,progress});clk.start(progress);
     try{
       const r=await fn(c,{signal:ac.signal,contextVersion:cv});
       if(ac.signal.aborted)return null;
@@ -154,7 +144,7 @@ function initApp(){
       setAlert(ab?cMsg:em(e,"Ошибка запроса."),ab?"info":"danger");
       return null;
     }
-    finally{stopProgressClock();ac=null;set({busy:cancelPending,progress:cancelPending?"Отмена...":""});}
+    finally{clk.stop();ac=null;set({busy:cancelPending,progress:cancelPending?"Отмена...":""});}
   }
   const diagnose=()=>(U.canDiagnose(get())?runTurn("Диагностика...",(c,options)=>api.diagnose(c,options),"Отменено."):null);
   const messageTooLong=`Сократите сообщение до ${CHAT_CONTENT_LIMIT} символов.`;
@@ -188,7 +178,7 @@ function initApp(){
     const st=get();if(st.state===S.SUBMITTING)return setAlert("Отмена при отправке запрещена.","warn");
     if(cancelPending||!U.canCancelTurn(st,ac!==null))return;
     cancelPending=true;
-    ac?.abort();stopProgressClock();
+    ac?.abort();clk.stop();
     set({busy:true,progress:"Отмена..."});
     try{
       const result=await api.cancelTurn(st.chatId,{contextVersion:st.cv});
@@ -247,15 +237,8 @@ function initApp(){
   on("quick-prompts","click",(e)=>{const b=e.target instanceof Element?e.target.closest("[data-prompt]"):null;if(b&&!b.disabled)sendMsg(b.getAttribute("data-prompt"));});
   document.addEventListener("keydown",(e)=>{
     const cd=get().drawer;
-    if(e.key==="Escape"){if(cd)closeDrawers();else if(voice?.isListening())voice.cancel();return;}
-    if(e.key==="Tab"&&cd){
-      const box=$(`${cd}-drawer`);if(!box)return;
-      const ls=[...box.querySelectorAll(FS)].filter((n)=>!n.hidden&&!n.closest("[hidden]"));
-      if(!ls.length){e.preventDefault();box.focus();return;}
-      const f=ls[0],l=ls.at(-1),c=document.activeElement;
-      if(e.shiftKey){if(c===f||c===box||!box.contains(c)){e.preventDefault();l.focus();}}
-      else if(c===l||!box.contains(c)){e.preventDefault();f.focus();}
-    }
+    if(e.key==="Escape"){if(cd)closeDrawers();else if(voice?.isListening())voice.cancel();}
+    else if(e.key==="Tab"&&cd)T.trapDrawerTab(e,cd);
   });
 
   (async()=>{

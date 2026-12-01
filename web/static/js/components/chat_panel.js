@@ -1,5 +1,5 @@
-import * as U from "../state.js?v=workspace-pr27-live-1";
-import * as I from "./inspection_panel.js?v=workspace-pr27-live-1";
+import * as U from "../state.js?v=2";
+import * as I from "./inspection_panel.js?v=2";
 
 const {el,btn,SESSION_STATES:S}=U;
 const ul=(xs)=>el("ul","plain-list",xs.map((t)=>el("li",null,t)));

@@ -1,7 +1,7 @@
 import { UNKNOWN_SUBMIT_TEXT } from "./state.js";
+import { createAsyncTurns } from "./async_turns.js";
 
 export const CHAT_CONTENT_LIMIT = 4000;
-// Same edge whitespace as Python str.strip() in the message validator.
 const CHAT_EDGE_WHITESPACE = /^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
 export const normalizeChatContent = (raw) => String(raw ?? "").replace(CHAT_EDGE_WHITESPACE, "").normalize("NFC");
 export const chatContentLength = (content) => [...content].length;
@@ -50,40 +50,15 @@ export function createApiClient({baseUrl="",fetchImpl=globalThis.fetch}={}){
   const e=encodeURIComponent,cp=(c,s="")=>`/api/v1/chats/${e(c)}${s}`,g=async(p,a=false)=>(await req("GET",p,{auth:a})).data;
   const arr=async(p,k)=>{const r=await req("GET",p,{allowArray:true}),o=Array.isArray(r.data)?r.data:r.data?.[k];if(!Array.isArray(o))throw bad(r.status,r.correlationId);return o;};
   const post=async(p,body={},o={})=>(await req("POST",p,{auth:true,body,...o})).data;
-  const wait=(ms,signal)=>new Promise((resolve,reject)=>{
-    if(signal?.aborted){reject(new DOMException("Aborted","AbortError"));return;}
-    let timer;const done=()=>{signal?.removeEventListener("abort",abort);resolve();};
-    const abort=()=>{clearTimeout(timer);signal?.removeEventListener("abort",abort);reject(new DOMException("Aborted","AbortError"));};
-    timer=setTimeout(done,ms);signal?.addEventListener("abort",abort,{once:true});
-  });
-  const retryableTransport=(err)=>err?.name!=="AbortError"&&(err?.status===0||[429,502,503,504].includes(err?.status))&&(!err?.code||/^(HTTP_|NETWORK_ERROR|RATE_LIMITED)/.test(err.code));
-  async function pollJob(path,signal){
-    const deadline=Date.now()+360000;let failures=0;
-    while(Date.now()<deadline){
-      await wait(failures?Math.min(5000,2000+failures*500):2500,signal);
-      try{const r=await req("GET",path,{auth:true,signal});failures=0;if(r.status!==202)return r.data;}
-      catch(e){if(!retryableTransport(e)||++failures>8)throw e;}
-    }
-    throw new ApiError({status:504,code:"TURN_TIMEOUT",messageRu:"Операция выполняется дольше ожидаемого. Обновите состояние сессии.",retryable:false});
-  }
-  async function startJob(c,kind,content,o={}){
-    const body={kind,request_id:generateCorrelationId(),...(kind==="message"?{content}:{})};
-    let r;
-    for(let attempt=0;attempt<3;attempt++){
-      try{r=await req("POST",cp(c,"/turn-jobs"),{auth:true,body,signal:o.signal,contextVersion:o.contextVersion});break;}
-      catch(e){if(attempt===2||!retryableTransport(e))throw e;await wait(1500,o.signal);}
-    }
-    if(r.status!==202)return r.data;
-    return pollJob(cp(c,"/turn-jobs/"+e(body.request_id)),o.signal);
-  }
+  const at=createAsyncTurns({req,cp,enc:e,genId:generateCorrelationId,ApiError});
   return{
     enableAsyncTurns(v){asyncTurns=Boolean(v);},
-    resumeTurn:(c,jobId,o={})=>pollJob(cp(c,"/turn-jobs/"+e(jobId)),o.signal),
+    resumeTurn:at.resumeTurn,
     setToken(t){tok=t||null;},getToken:()=>tok,getHealth:()=>g("/api/v1/health"),
     listVehicles:()=>arr("/api/v1/vehicles","vehicles"),listSessions:(v)=>arr(`/api/v1/vehicles/${e(v)}/sessions`,"sessions"),listFaultTypes:()=>arr("/api/v1/fault-types","fault_types"),
     createChat:async()=>{const r=await req("POST","/api/v1/chats");if(typeof r.data?.chat_id!=="string"||!r.data.chat_id||typeof r.data?.chat_token!=="string"||!r.data.chat_token)throw bad(r.status,r.correlationId);tok=r.data.chat_token;return r.data;},
     getChat:(c)=>g(cp(c),true),selectContext:(c,vehicle_id,session_id)=>post(cp(c,"/select"),{vehicle_id,session_id}),
-    diagnose:(c,o)=>asyncTurns?startJob(c,"diagnose",null,o):post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>asyncTurns?startJob(c,"message",normalizeChatContent(content),o):post(cp(c,"/messages"),{content:normalizeChatContent(content)},o),
+    diagnose:(c,o)=>asyncTurns?at.startJob(c,"diagnose",null,o):post(cp(c,"/diagnose"),{},o),sendMessage:(c,content,o)=>asyncTurns?at.startJob(c,"message",normalizeChatContent(content),o):post(cp(c,"/messages"),{content:normalizeChatContent(content)},o),
     cancelTurn:(c,o)=>post(cp(c,"/cancel"),{},o),createTicketDraft:(c,b={},o={})=>post(cp(c,"/ticket-drafts"),b&&typeof b==="object"&&!("signal" in b)?b:{},b&&"signal" in b?b:o),
     patchTicketDraft:async(c,d,body)=>(await req("PATCH",cp(c,`/ticket-drafts/${e(d)}`),{auth:true,body})).data,
     confirmTicketDraft:async(c,d,body)=>{const r=await req("POST",cp(c,`/ticket-drafts/${e(d)}/confirm`),{auth:true,body,confirm:true}),tid=String(r.data?.ticket_id||r.data?.external_ticket_id||"").trim();if((r.data?.status!=="SUBMITTED"&&r.data?.state!=="SUBMITTED")||!tid)throw bad(r.status,r.correlationId,false,"Некорректный ответ подтверждения.");return r;},

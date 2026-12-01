@@ -327,3 +327,45 @@ export function bindTgkNavigation({ onSelectFleet = () => {}, onSwitchView = () 
     },
   };
 }
+
+export function createProgressClock(setText) {
+  let timer = null;
+  const stop = () => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+  const start = (label) => {
+    stop();
+    const started = Date.now();
+    const tick = () => {
+      const sec = Math.floor((Date.now() - started) / 1000);
+      setText(
+        "turn-progress-text",
+        `${label} — ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")} · ожидаем ответ модели`,
+      );
+    };
+    tick();
+    timer = setInterval(tick, 1000);
+  };
+  return { start, stop };
+}
+
+const DRAWER_FOCUSABLE = 'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
+export function trapDrawerTab(e, cd) {
+  const box = document.getElementById(`${cd}-drawer`);
+  if (!box) return;
+  const ls = [...box.querySelectorAll(DRAWER_FOCUSABLE)].filter((n) => !n.hidden && !n.closest("[hidden]"));
+  if (!ls.length) { e.preventDefault(); box.focus(); return; }
+  const f = ls[0];
+  const l = ls.at(-1);
+  const c = document.activeElement;
+  if (e.shiftKey) {
+    if (c === f || c === box || !box.contains(c)) { e.preventDefault(); l.focus(); }
+  } else if (c === l || !box.contains(c)) {
+    e.preventDefault();
+    f.focus();
+  }
+}
