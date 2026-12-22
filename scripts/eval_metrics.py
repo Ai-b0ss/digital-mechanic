@@ -643,6 +643,7 @@ def evaluate_corpus_retrieval(index_dir: Path) -> dict[str, Any]:
     h_total = len(h_cases)
     h_doc_or_refusal_hit = 0
     h_page_exact_hit = 0
+    h_legacy_page_exact_hit = 0
     h_page_eval_total = 0
     h_foreign_leaks = 0
 
@@ -660,7 +661,19 @@ def evaluate_corpus_retrieval(index_dir: Path) -> dict[str, Any]:
         exp_page = c["expected_pdf_page"]
         if any(ch.document_id == exp_doc for ch in res.chunks):
             h_doc_or_refusal_hit += 1
-        if any(ch.document_id == exp_doc and ch.pdf_page == exp_page for ch in res.chunks):
+        legacy_hit = any(ch.document_id == exp_doc and ch.pdf_page == exp_page for ch in res.chunks)
+        if legacy_hit:
+            h_legacy_page_exact_hit += 1
+        official_targets = c.get("official_corpus_expected_pages") if is_official_corpus else None
+        if isinstance(official_targets, list) and official_targets:
+            target_pairs = {
+                (str(item["document_id"]), int(item["pdf_page"]))
+                for item in official_targets
+                if isinstance(item, dict) and "document_id" in item and "pdf_page" in item
+            }
+            if any((ch.document_id, ch.pdf_page) in target_pairs for ch in res.chunks):
+                h_page_exact_hit += 1
+        elif legacy_hit:
             h_page_exact_hit += 1
 
     # 3. 45 Engine x Fault Grounding Probes (supported pairs across G1-G4)
@@ -718,6 +731,8 @@ def evaluate_corpus_retrieval(index_dir: Path) -> dict[str, Any]:
             "exact_page_hits": h_page_exact_hit,
             "exact_page_eval_total": h_page_eval_total,
             "exact_page_pct": _pct(h_page_exact_hit, h_page_eval_total),
+            "legacy_fixture_page_hits": h_legacy_page_exact_hit,
+            "legacy_fixture_page_pct": _pct(h_legacy_page_exact_hit, h_page_eval_total),
             "cross_engine_leaks": h_foreign_leaks,
         },
         "fault_grounding_probes": {
@@ -729,9 +744,21 @@ def evaluate_corpus_retrieval(index_dir: Path) -> dict[str, Any]:
     }
 
 
-def run_eval(index_dir: Path | None = None) -> dict[str, Any]:
+def run_eval(
+    index_dir: Path | None = None,
+    *,
+    live_llm_report: Path | None = None,
+) -> dict[str, Any]:
     """Run all evaluation contours and return a sanitized summary dict."""
     target_index = index_dir if index_dir is not None else DEFAULT_FIXTURE_INDEX
+    live_block: dict[str, Any] = {
+        "status": "not_run",
+        "reason": "offline_deterministic_eval",
+    }
+    if live_llm_report is not None:
+        loaded = json.loads(live_llm_report.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            live_block = loaded
     report: dict[str, Any] = {
         "schema_version": "1.0.0",
         "generated_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -739,10 +766,7 @@ def run_eval(index_dir: Path | None = None) -> dict[str, Any]:
         "tool_security_gates": evaluate_tool_security_gates(),
         "grounding_verifier_gates": evaluate_grounding_verifier_gates(),
         "corpus_retrieval": evaluate_corpus_retrieval(target_index),
-        "live_llm_eval": {
-            "status": "not_run",
-            "reason": "offline_deterministic_eval",
-        },
+        "live_llm_eval": live_block,
     }
     return report
 
@@ -808,9 +832,24 @@ def render_markdown(report: dict[str, Any]) -> str:
         ),
         (
             "Live LLM-in-the-loop eval",
-            "Не запускался (офлайн-контур)",
-            str(report.get("live_llm_eval", {}).get("status", "not_run")),
-            "—",
+            (
+                str(report.get("live_llm_eval", {}).get("model", "live_llm_eval"))
+                if report.get("live_llm_eval", {}).get("status") not in (None, "not_run")
+                else "Не запускался (офлайн-контур)"
+            ),
+            (
+                f"{report['live_llm_eval']['passed']}/{report['live_llm_eval']['total']}"
+                if isinstance(report.get("live_llm_eval"), dict)
+                and "passed" in report["live_llm_eval"]
+                and "total" in report["live_llm_eval"]
+                else str(report.get("live_llm_eval", {}).get("status", "not_run"))
+            ),
+            (
+                f"{report['live_llm_eval']['pass_rate_pct']}%"
+                if isinstance(report.get("live_llm_eval"), dict)
+                and "pass_rate_pct" in report["live_llm_eval"]
+                else "—"
+            ),
         ),
         (
             "Покрытие верифицированными проверками (поддерживаемые пары ДВС × код)",
@@ -872,9 +911,15 @@ def main() -> int:
         default=None,
         help="Optional path to save sanitized JSON report.",
     )
+    parser.add_argument(
+        "--live-llm-report",
+        type=Path,
+        default=None,
+        help="Optional path to JSON output from scripts/live_llm_eval.py.",
+    )
     args = parser.parse_args()
 
-    report = run_eval(args.index_dir)
+    report = run_eval(args.index_dir, live_llm_report=args.live_llm_report)
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

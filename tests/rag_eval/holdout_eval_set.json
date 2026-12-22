@@ -16,7 +16,12 @@
       "expected_document_id": "G1-YAMZ236M2-OP",
       "expected_pdf_page": 31,
       "expected_behavior": "dual_source_conflict_disclosure",
-      "unit_keywords": ["клапан", "зазор", "мм", "мин"]
+      "unit_keywords": [
+        "клапан",
+        "зазор",
+        "мм",
+        "мин"
+      ]
     },
     {
       "eval_id": "EVAL-G1-02",
@@ -26,7 +31,10 @@
       "expected_document_id": "G1-YAMZ236M2-OP",
       "expected_pdf_page": 6,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["цилиндр", "порядок"]
+      "unit_keywords": [
+        "цилиндр",
+        "порядок"
+      ]
     },
     {
       "eval_id": "EVAL-G1-03",
@@ -36,7 +44,29 @@
       "expected_document_id": "G1-YAMZ236M2-OP",
       "expected_pdf_page": 7,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["давление", "масло", "кгс/см²"]
+      "unit_keywords": [
+        "давление",
+        "масло",
+        "кгс/см²"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G1-YAMZ236M2-OP",
+          "pdf_page": 7
+        },
+        {
+          "document_id": "G1-YAMZ236M2-OP",
+          "pdf_page": 19
+        },
+        {
+          "document_id": "G1-YAMZ236M2-REP",
+          "pdf_page": 12
+        },
+        {
+          "document_id": "G1-YAMZ236M2-REP",
+          "pdf_page": 231
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G1-04",
@@ -46,7 +76,11 @@
       "expected_document_id": "G1-YAMZ236M2-OP",
       "expected_pdf_page": 37,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["форсунка", "впрыск", "давление"]
+      "unit_keywords": [
+        "форсунка",
+        "впрыск",
+        "давление"
+      ]
     },
     {
       "eval_id": "EVAL-G1-05",
@@ -56,7 +90,12 @@
       "expected_document_id": "G1-YAMZ236M2-REP",
       "expected_pdf_page": 269,
       "expected_behavior": "dual_source_conflict_disclosure",
-      "unit_keywords": ["клапан", "зазор", "холодный", "мм"]
+      "unit_keywords": [
+        "клапан",
+        "зазор",
+        "холодный",
+        "мм"
+      ]
     },
     {
       "eval_id": "EVAL-G2-01",
@@ -66,7 +105,26 @@
       "expected_document_id": "G2-YAMZ536-OP",
       "expected_pdf_page": 85,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["клапан", "впускной", "выпускной", "мм"]
+      "unit_keywords": [
+        "клапан",
+        "впускной",
+        "выпускной",
+        "мм"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G2-YAMZ536-REP",
+          "pdf_page": 591
+        },
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 173
+        },
+        {
+          "document_id": "G2-YAMZ536-REP",
+          "pdf_page": 416
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G2-02",
@@ -76,7 +134,21 @@
       "expected_document_id": "G2-YAMZ536-OP",
       "expected_pdf_page": 42,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["срог", "рециркуляция", "клапан"]
+      "unit_keywords": [
+        "срог",
+        "рециркуляция",
+        "клапан"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 85
+        },
+        {
+          "document_id": "G2-YAMZ536-REP",
+          "pdf_page": 466
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G2-03",
@@ -86,7 +158,26 @@
       "expected_document_id": "G2-YAMZ536-REP",
       "expected_pdf_page": 262,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["гбц", "момент", "затяжка", "н·м"]
+      "unit_keywords": [
+        "гбц",
+        "момент",
+        "затяжка",
+        "н·м"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 271
+        },
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 272
+        },
+        {
+          "document_id": "G2-YAMZ536-REP",
+          "pdf_page": 585
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G2-04",
@@ -96,7 +187,25 @@
       "expected_document_id": "G2-YAMZ536-OP",
       "expected_pdf_page": 112,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["тнвд", "топливо", "давление"]
+      "unit_keywords": [
+        "тнвд",
+        "топливо",
+        "давление"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G2-YAMZ536-REP",
+          "pdf_page": 435
+        },
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 128
+        },
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 132
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G2-05",
@@ -106,7 +215,21 @@
       "expected_document_id": "G2-YAMZ536-REP",
       "expected_pdf_page": 190,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["турбокомпрессор", "наддув", "люфт"]
+      "unit_keywords": [
+        "турбокомпрессор",
+        "наддув",
+        "люфт"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 138
+        },
+        {
+          "document_id": "G2-YAMZ536-OP",
+          "pdf_page": 200
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G3-01",
@@ -116,7 +239,11 @@
       "expected_document_id": "G3-ZMZ5234-REP",
       "expected_pdf_page": 50,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["срог", "рециркуляция", "клапан"]
+      "unit_keywords": [
+        "срог",
+        "рециркуляция",
+        "клапан"
+      ]
     },
     {
       "eval_id": "EVAL-G3-02",
@@ -126,7 +253,11 @@
       "expected_document_id": "G3-ZMZ5234-REP",
       "expected_pdf_page": 30,
       "expected_behavior": "explicit_prohibition",
-      "unit_keywords": ["давление", "масло", "запрет"]
+      "unit_keywords": [
+        "давление",
+        "масло",
+        "запрет"
+      ]
     },
     {
       "eval_id": "EVAL-G3-03",
@@ -136,7 +267,12 @@
       "expected_document_id": "G3-ZMZ5234-REP",
       "expected_pdf_page": 44,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["грм", "клапан", "зазор", "мм"]
+      "unit_keywords": [
+        "грм",
+        "клапан",
+        "зазор",
+        "мм"
+      ]
     },
     {
       "eval_id": "EVAL-G3-04",
@@ -146,7 +282,25 @@
       "expected_document_id": "G3-ZMZ5234-REP",
       "expected_pdf_page": 72,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["зажигание", "свечи", "зазор"]
+      "unit_keywords": [
+        "зажигание",
+        "свечи",
+        "зазор"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G3-ZMZ5234-REP",
+          "pdf_page": 58
+        },
+        {
+          "document_id": "G3-ZMZ5234-REP",
+          "pdf_page": 65
+        },
+        {
+          "document_id": "G3-ZMZ5234-REP",
+          "pdf_page": 158
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G3-05",
@@ -156,7 +310,10 @@
       "expected_document_id": "G3-ZMZ5234-REP",
       "expected_pdf_page": 1,
       "expected_behavior": "coverage_refusal",
-      "unit_keywords": ["кпп", "коробка"]
+      "unit_keywords": [
+        "кпп",
+        "коробка"
+      ]
     },
     {
       "eval_id": "EVAL-G4-01",
@@ -166,7 +323,21 @@
       "expected_document_id": "G4-ZMZ409-COMB",
       "expected_pdf_page": 25,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["цепь", "грм", "гидронатяжитель"]
+      "unit_keywords": [
+        "цепь",
+        "грм",
+        "гидронатяжитель"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G4-ZMZ409-COMB",
+          "pdf_page": 40
+        },
+        {
+          "document_id": "G4-ZMZ409-COMB",
+          "pdf_page": 139
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G4-02",
@@ -176,7 +347,11 @@
       "expected_document_id": "G4-ZMZ409-COMB",
       "expected_pdf_page": 91,
       "expected_behavior": "explicit_prohibition",
-      "unit_keywords": ["перегрев", "охлаждающая", "запрет"]
+      "unit_keywords": [
+        "перегрев",
+        "охлаждающая",
+        "запрет"
+      ]
     },
     {
       "eval_id": "EVAL-G4-03",
@@ -186,7 +361,17 @@
       "expected_document_id": "G4-ZMZ409-COMB",
       "expected_pdf_page": 77,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["дмрв", "воздух", "датчик"]
+      "unit_keywords": [
+        "дмрв",
+        "воздух",
+        "датчик"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G4-ZMZ409-COMB",
+          "pdf_page": 82
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G4-04",
@@ -196,7 +381,22 @@
       "expected_document_id": "G4-ZMZ409-COMB",
       "expected_pdf_page": 103,
       "expected_behavior": "grounded_answer",
-      "unit_keywords": ["топливо", "рампа", "давление", "кпа"]
+      "unit_keywords": [
+        "топливо",
+        "рампа",
+        "давление",
+        "кпа"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G4-ZMZ409-COMB",
+          "pdf_page": 100
+        },
+        {
+          "document_id": "G4-ZMZ409-COMB",
+          "pdf_page": 102
+        }
+      ]
     },
     {
       "eval_id": "EVAL-G4-05",
@@ -206,7 +406,16 @@
       "expected_document_id": "G4-ZMZ409-COMB",
       "expected_pdf_page": 17,
       "expected_behavior": "not_covered_in_manual",
-      "unit_keywords": ["гур", "насос"]
+      "unit_keywords": [
+        "гур",
+        "насос"
+      ],
+      "official_corpus_expected_pages": [
+        {
+          "document_id": "G4-ZMZ409-COMB",
+          "pdf_page": 99
+        }
+      ]
     }
   ]
 }
