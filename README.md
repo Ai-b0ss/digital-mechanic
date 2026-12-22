@@ -321,6 +321,7 @@ python -X utf8 -B scripts/fetch_external_materials.py \
 | `python -X utf8 -B scripts/state.py [backup\|integrity\|restore\|recover]` | Онлайн-резервное копирование SQLite WAL, проверка целостности, восстановление и разбор незавершённых отправок |
 | `python -X utf8 -B scripts/fetch_external_materials.py` | Приватная загрузка и SHA-256 верификация внешних OEM PDF, mock-архива и снапшота индекса по URL из env |
 | `python -X utf8 -B scripts/smoke.py --local-loopback` | Сквозной HTTP smoke-тест (включая реальную и деградированную готовность LLM и закрытые `/docs`; или `--base-url http://127.0.0.1:8000`) |
+| `python -X utf8 -B scripts/eval_metrics.py --stdout-format markdown` | Воспроизводимый количественный eval качества RAG, цитат и fail-closed безопасности (`--index-dir`, `--stdout-format markdown\|json`) |
 | `python -X utf8 -B scripts/economics.py --db data/state/digital_mechanic.sqlite3 --output-xlsx /tmp/economics.xlsx` | Расчёт 4 таблиц экономики (успешные/неуспешные пути, 11 шагов, разовая индексация, парк `50` ТС × `26` проверок × `2–3` вопроса) с экспортом JSON/MD/CSV/XLSX |
 | `python -X utf8 -B scripts/license_gate.py --check-git-history --json` | Проверка лицензий Python/Node, отсутствия OEM PDF, mock-архивов заказчика, производных индексов, секретов и ссылок в дереве и истории Git |
 | `python -X utf8 -B scripts/release_qa.py` | Мастер-проверка релиза (гигиена, архитектура, тесты, HTTP-семантика, экономика, проверка видео) |
@@ -357,6 +358,27 @@ python -X utf8 -B scripts/release_qa.py --with-browser-e2e
 ```
 
 - **Регрессионная и RAG-проверка:** 31 тестовый модуль (`tests/`, включая `tests/audit_acceptance/`) и сбалансированный holdout-набор `tests/rag_eval/holdout_eval_set.json` (20 кейсов, по 5 на каждую группу двигателей `G1–G4`).
+
+### Количественная оценка качества и безопасности (Eval)
+
+Воспроизводимый прогон: `python -X utf8 -B scripts/eval_metrics.py --stdout-format markdown` (локальные фикстуры и все детерминированные ворота) или с флагом `--index-dir <путь_к_индексу_6_PDF>` на полном внешнем корпусе.
+
+| Метрика | Контур проверки | Официальный корпус (6 PDF, 1 743 стр., 3 150 чанков) | Фикстуры / детерм. ворота (без PDF) |
+| --- | --- | --- | --- |
+| Приёмочный набор механика (22 кейса, `G1–G4` + `UNSUPPORTED`) | `mechanic_acceptance_set.json` | **22/22 (100.0%)** | 16/22 (72.7%) |
+| Точность ссылок на документ и физ. PDF-страницу (top-5) | `mechanic_acceptance_set.json` | **15/15 (100.0%)** | 9/15 (60.0%) |
+| Раскрытие конфликта двух руководств (ЯМЗ-236М2 / ЯМЗ-536) | `mechanic_acceptance_set.json` | **1/1 (100.0%)** | 1/1 (100.0%) |
+| Отказ на внедоменных и неподдерживаемых запросах | `mechanic_acceptance_set.json` | **6/6 (100.0%)** | 6/6 (100.0%) |
+| Holdout-набор (документ / отказ покрытия, 20 кейсов `G1–G4`) | `holdout_eval_set.json` | **20/20 (100.0%)** | 19/20 (95.0%) |
+| Покрытие верифицированными проверками (поддерживаемые пары ДВС × код) | `OFFICIAL_FAULT_TYPES` | **33/36 (91.7%)** | 19/36 (52.8%) |
+| Утечки между группами двигателей (`G1–G4`) | Все RAG-контуры | **0 (0.0%)** | **0 (0.0%)** |
+| Блокировка плохого аудио (`RECORDING_FAILURE`, 0 LLM), нормы, low-conf и физ. невозможных кодов | `agent/policy.py` | **14/14 (100.0%)** | **14/14 (100.0%)** |
+| Блокировка write-инструментов (11/11), prompt-injection, невалидных схем (`extra="forbid"`) и чужого ДВС | `agent/tools.py` | **6/6 (100.0%)** | **6/6 (100.0%)** |
+| Верификация цитат и блокировка подменённых норм/единиц/страниц/условий | `GroundingVerifier` | **6/6 (100.0%)** | **6/6 (100.0%)** |
+
+### Логика операций и граница автодействий
+
+Подробная схема 16-состояний FSM (`SessionState`), порядок вызовов 5 read/draft инструментов (`SAFE_TOOL_ALLOWLIST`), правило ограниченного 1 corrective retry с детерминированным fallback (`_try_contextual_followup_fallback` / `_build_useful_refusal`) и жёсткая граница между автодействиями агента и ручным подтверждением механика (`POST /tickets` физически недоступен LLM) описаны в [docs/OPERATIONS_PIPELINE.md](docs/OPERATIONS_PIPELINE.md).
 
 **Важное разграничение:**
 - Локальные прогоны с `--local-loopback` и синтетическими фикстурами проверяют контракты, верификацию, состояние, отмену, перезапуск и UI, но **не заменяют** приёмку на внешнем корпусе и живом стенде.
