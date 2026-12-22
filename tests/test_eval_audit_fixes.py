@@ -24,7 +24,10 @@ def test_render_markdown_includes_exact_page_recall_and_live_llm_eval() -> None:
 
     holdout: dict[str, Any] = report["corpus_retrieval"]["holdout_20"]
     hits = holdout.get("exact_page_hits", holdout.get("exact_physical_page_hits"))
-    total = holdout.get("exact_page_eval_total", holdout.get("exact_page_total", holdout.get("exact_physical_page_total")))
+    total = holdout.get(
+        "exact_page_eval_total",
+        holdout.get("exact_page_total", holdout.get("exact_physical_page_total")),
+    )
     assert hits is not None
     assert total is not None
     assert f"{hits}/{total}" in markdown

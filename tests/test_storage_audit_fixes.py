@@ -139,12 +139,12 @@ def test_recover_and_reconcile_unknown_submissions(tmp_path: Path) -> None:
                     created_at, updated_at
                 )
                 VALUES
-                    ('sub-1', 'chat-1', 'draft-1', 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'veh-1', 'sess-1', 'idem-1', 1,
+                    ('sub-1', 'chat-1', 'draft-1', 1, ?, 'veh-1', 'sess-1', 'idem-1', 1,
                      'SUBMITTING', NULL, '{}', 'corr-1', 0, ?, ?),
-                    ('sub-2', 'chat-2', 'draft-2', 1, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'veh-2', 'sess-2', 'idem-2', 1,
+                    ('sub-2', 'chat-2', 'draft-2', 1, ?, 'veh-2', 'sess-2', 'idem-2', 1,
                      'SUBMITTING', NULL, '{}', 'corr-2', 0, ?, ?)
                 """,
-                (now, now, now, now),
+                ("a" * 64, now, now, "b" * 64, now, now),
             )
 
         assert store.recover_orphaned_submissions() == 2
