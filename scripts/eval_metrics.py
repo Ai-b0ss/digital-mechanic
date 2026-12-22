@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -86,7 +86,9 @@ def evaluate_policy_and_audio_gates() -> dict[str, Any]:
     checks: list[GateCheckResult] = []
 
     # 1. Bad audio / recording_failed -> hard stop, 0 LLM calls, no draft, no submit
-    bad_audio_cases = [
+    bad_audio_cases: list[
+        tuple[str, str, Literal["good", "warning", "bad"], Literal["normal", "anomaly", "check_failed"], float, str]
+    ] = [
         ("AUDIO-FAIL-01", "ЯМЗ-236М2", "bad", "check_failed", 0.0, "critical"),
         ("AUDIO-FAIL-02", "ЯМЗ-536", "bad", "check_failed", 0.12, "failed"),
         ("AUDIO-FAIL-03", "ЗМЗ-5234.10", "bad", "anomaly", 0.78, "bad_signal_override"),
@@ -157,7 +159,7 @@ def evaluate_policy_and_audio_gates() -> dict[str, Any]:
         )
 
     # 3. Low-confidence & warning signal anomalies -> requires_ack / caution (never silent submit)
-    caution_cases = [
+    caution_cases: list[tuple[str, str, str, float, Literal["good", "warning", "bad"], bool]] = [
         ("LOW-CONF-01", "ЯМЗ-236М2", "F01", 0.42, "good", True),
         ("LOW-CONF-02", "ЯМЗ-536", "F02", 0.62, "warning", True),
         ("WARN-SIG-01", "ЗМЗ-5234.10", "F03", 0.85, "warning", True),
