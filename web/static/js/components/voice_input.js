@@ -25,6 +25,7 @@ export function createVoiceController({enabled=false,buttonEl=null,panelEl=null,
   function start(){
     if(on)return;
     if(perm==="denied")return fail("not-allowed",I.VOICE_ERRORS["not-allowed"]);
+    if(win?.navigator?.onLine===false)return fail("network",I.VOICE_ERRORS.network||"Нет подключения к сети для голосового ввода браузера.");
     keep=false;rec=new Ctor();
     Object.assign(rec,{lang:"ru-RU",continuous:false,interimResults:true,maxAlternatives:1});
     rec.onstart=()=>{on=true;sy();sh([el("div",null,I.VOICE_MESSAGES.listening),cb()],true);em("start");};

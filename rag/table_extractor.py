@@ -2,11 +2,44 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from collections.abc import Sequence
 from typing import Any
 
 from rag.text_norm import normalize_oem_text
+
+logger = logging.getLogger(__name__)
+_TABLE_EXTRACTION_ERRORS_LOCK = threading.Lock()
+_TABLE_EXTRACTION_ERROR_COUNT: int = 0
+
+
+def get_table_extraction_error_count() -> int:
+    """Return the cumulative count of table extraction errors."""
+    with _TABLE_EXTRACTION_ERRORS_LOCK:
+        return _TABLE_EXTRACTION_ERROR_COUNT
+
+
+def reset_table_extraction_error_count() -> None:
+    """Reset the cumulative table extraction error counter to zero."""
+    global _TABLE_EXTRACTION_ERROR_COUNT
+    with _TABLE_EXTRACTION_ERRORS_LOCK:
+        _TABLE_EXTRACTION_ERROR_COUNT = 0
+
+
+def _record_table_extraction_error(
+    stage: str,
+    exc: Exception,
+    errors: list[str] | None = None,
+) -> None:
+    global _TABLE_EXTRACTION_ERROR_COUNT
+    exc_name = type(exc).__name__
+    with _TABLE_EXTRACTION_ERRORS_LOCK:
+        _TABLE_EXTRACTION_ERROR_COUNT += 1
+    logger.warning("table_extractor %s failed: %s", stage, exc_name)
+    if errors is not None:
+        errors.append(f"{stage}: {exc_name}")
 
 MAX_LATTICE_PRIMITIVES = 600
 
@@ -232,6 +265,7 @@ def extract_page_tables(
     page_text: str = "",
     rotation_deg: int = 0,
     max_lattice_primitives: int = MAX_LATTICE_PRIMITIVES,
+    errors: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract tables from a pdfplumber page honoring rotation and the <=600 lattice primitive guard."""
     lines = getattr(plumber_page, "lines", None) or []
@@ -242,7 +276,8 @@ def extract_page_tables(
     if 0 < n_primitives <= max_lattice_primitives:
         try:
             raw_tables = plumber_page.extract_tables() or []
-        except Exception:
+        except Exception as exc:
+            _record_table_extraction_error("extract_tables", exc, errors)
             raw_tables = []
         for raw_tbl in raw_tables:
             parsed = _normalize_raw_lattice_table(raw_tbl)
@@ -261,7 +296,8 @@ def extract_page_tables(
 
     try:
         words = plumber_page.extract_words(use_text_flow=False, keep_blank_chars=False) or []
-    except Exception:
+    except Exception as exc:
+        _record_table_extraction_error("extract_words", exc, errors)
         return []
 
     width = float(getattr(plumber_page, "width", 595.0) or 595.0)

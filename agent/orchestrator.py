@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -1896,6 +1899,80 @@ def _extract_verbatim_grounded_checks_from_chunks(
 # ---------------------------------------------------------------------------
 # DiagnosticOrchestrator (16-State FSM + Tool Loop + Audit Ledger)
 # ---------------------------------------------------------------------------
+
+
+class BoundedSessionLockMap:
+    """Thread-safe bounded mapping of session keys to reentrant locks.
+
+    Evicts the oldest idle locks once ``max_entries`` is exceeded. Locks that
+    are actively held (via ``acquire()`` ref-count or non-blocking probe) are
+    never evicted while in use.
+    """
+
+    def __init__(self, max_entries: int = 1024) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        self._max_entries = max_entries
+        self._guard = threading.Lock()
+        self._entries: OrderedDict[str, threading.RLock] = OrderedDict()
+        self._in_use: dict[str, int] = {}
+
+    def _evict_idle_locked(self, *, exclude_key: str | None = None) -> None:
+        if len(self._entries) <= self._max_entries:
+            return
+        candidates = list(self._entries.keys())
+        for key in candidates:
+            if len(self._entries) <= self._max_entries:
+                break
+            if key == exclude_key:
+                continue
+            if self._in_use.get(key, 0) > 0:
+                continue
+            lock = self._entries[key]
+            if lock.acquire(blocking=False):
+                lock.release()
+                self._entries.pop(key, None)
+                self._in_use.pop(key, None)
+
+    def get(self, key: str) -> threading.RLock:
+        """Return the RLock for ``key``, creating it if needed and evicting idle entries."""
+        with self._guard:
+            lock = self._entries.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._entries[key] = lock
+            else:
+                self._entries.move_to_end(key)
+            self._evict_idle_locked(exclude_key=key)
+            return lock
+
+    @contextmanager
+    def acquire(self, key: str) -> Iterator[threading.RLock]:
+        """Acquire the session RLock for ``key`` with ref-counted eviction protection."""
+        with self._guard:
+            lock = self._entries.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._entries[key] = lock
+            else:
+                self._entries.move_to_end(key)
+            self._in_use[key] = self._in_use.get(key, 0) + 1
+        lock.acquire()
+        try:
+            yield lock
+        finally:
+            lock.release()
+            with self._guard:
+                remaining = self._in_use.get(key, 1) - 1
+                if remaining <= 0:
+                    self._in_use.pop(key, None)
+                else:
+                    self._in_use[key] = remaining
+                self._evict_idle_locked()
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._entries)
 
 
 class DiagnosticOrchestrator:
@@ -4049,7 +4126,12 @@ class DiagnosticOrchestrator:
                 tool_name="preload_vehicle_memory",
             )
             return dict(data) if isinstance(data, Mapping) else None
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "preload_vehicle_memory failed for vehicle_id=%s: %s",
+                vid,
+                type(exc).__name__,
+            )
             return None
 
     @staticmethod

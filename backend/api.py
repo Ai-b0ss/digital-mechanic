@@ -1493,6 +1493,14 @@ class _AppContainer:
         with self._chat_locks_guard:
             lock = self._chat_locks.get(chat_id)
             if lock is None:
+                if len(self._chat_locks) >= 1024:
+                    stale_chat_ids = [
+                        existing_chat_id
+                        for existing_chat_id, existing in self._chat_locks.items()
+                        if not existing.locked()
+                    ]
+                    for existing_chat_id in stale_chat_ids:
+                        del self._chat_locks[existing_chat_id]
                 lock = threading.Lock()
                 self._chat_locks[chat_id] = lock
             return lock

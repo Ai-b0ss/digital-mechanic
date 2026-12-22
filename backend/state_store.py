@@ -355,6 +355,19 @@ def _checkpoint_context_state(state: SessionState, *, has_diagnosis: bool) -> Se
 
 def _migrate_legacy_columns(conn: sqlite3.Connection) -> None:
     """Safely add additive columns to pre-existing SQLite databases before creating new indexes."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    now = _utc_now_iso()
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        ("v1_base", now),
+    )
     cache: dict[str, set[str]] = {}
     for table, column, col_def in _MIGRATION_COLUMNS:
         if table not in cache:
@@ -363,6 +376,10 @@ def _migrate_legacy_columns(conn: sqlite3.Connection) -> None:
         if column not in cache[table]:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
             cache[table].add(column)
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (f"col:{table}.{column}", now),
+            )
 
 
 def _extract_references_from_sections(
@@ -436,9 +453,21 @@ def _merge_cited_pages(
 class _SQLiteConnectionPool:
     """Thread-safe tracked connection pool enabling clean shutdown and Windows file unlink."""
 
-    def __init__(self, db_path: Path, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        busy_timeout_ms: int = 5000,
+        synchronous_mode: str = "NORMAL",
+    ) -> None:
+        normalized_sync = synchronous_mode.upper()
+        if normalized_sync not in {"NORMAL", "FULL"}:
+            raise ValueError(
+                f"Unsupported synchronous_mode: {synchronous_mode!r}. Expected 'NORMAL' or 'FULL'."
+            )
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
+        self._synchronous_mode = normalized_sync
         self._lock = threading.Lock()
         self._idle: list[sqlite3.Connection] = []
         self._all: set[sqlite3.Connection] = set()
@@ -455,7 +484,7 @@ class _SQLiteConnectionPool:
         conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         if enable_wal:
             conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute(f"PRAGMA synchronous = {self._synchronous_mode}")
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
@@ -2522,6 +2551,108 @@ class SQLiteStateStore(StateStorePort):
                 (now,),
             )
         return recovered_count
+
+    def list_unknown_submissions(self, *, limit: int = 100) -> list[SubmissionRecord]:
+        """Return submissions currently stuck in SUBMIT_UNKNOWN for operator reconciliation."""
+        if limit <= 0:
+            raise ValueError(f"limit must be positive, got {limit!r}")
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM ticket_submissions
+                WHERE status = 'SUBMIT_UNKNOWN'
+                ORDER BY updated_at ASC, submission_id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_submission(row) for row in rows]
+
+    def reconcile_unknown_submission(
+        self,
+        submission_id: str,
+        *,
+        resolved_status: str,
+        external_ticket_id: str | None = None,
+        error_code: str | None = None,
+    ) -> SubmissionRecord:
+        """Atomically reconcile a SUBMIT_UNKNOWN submission to SUBMITTED or SUBMIT_FAILED."""
+        if resolved_status not in {"SUBMITTED", "SUBMIT_FAILED"}:
+            raise ValueError(
+                f"Unsupported resolved_status: {resolved_status!r}. "
+                "Expected 'SUBMITTED' or 'SUBMIT_FAILED'."
+            )
+        now = _utc_now_iso()
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT *
+                FROM ticket_submissions
+                WHERE submission_id = ?
+                """,
+                (submission_id,),
+            ).fetchone()
+            if existing is None:
+                raise ValueError(f"Submission not found: {submission_id!r}")
+            current_status = str(existing["status"])
+            if current_status != "SUBMIT_UNKNOWN":
+                raise ValueError(
+                    f"Submission {submission_id!r} is in status {current_status!r}, "
+                    "expected 'SUBMIT_UNKNOWN'."
+                )
+            cursor = conn.execute(
+                """
+                UPDATE ticket_submissions
+                SET status = ?,
+                    external_ticket_id = COALESCE(?, external_ticket_id),
+                    error_code = ?,
+                    updated_at = ?
+                WHERE submission_id = ? AND status = 'SUBMIT_UNKNOWN'
+                """,
+                (
+                    resolved_status,
+                    external_ticket_id,
+                    error_code,
+                    now,
+                    submission_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    f"Submission {submission_id!r} could not be reconciled from 'SUBMIT_UNKNOWN'."
+                )
+            chat_id = existing["chat_id"]
+            if chat_id is not None:
+                conn.execute(
+                    """
+                    UPDATE chat_sessions
+                    SET state = ?,
+                        updated_at = ?
+                    WHERE chat_id = ? AND state = 'SUBMIT_UNKNOWN'
+                    """,
+                    (resolved_status, now, chat_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE vehicle_contexts
+                    SET state = ?,
+                        updated_at = ?
+                    WHERE chat_id = ? AND vehicle_id = ? AND session_id = ? AND state = 'SUBMIT_UNKNOWN'
+                    """,
+                    (resolved_status, now, chat_id, existing["vehicle_id"], existing["session_id"]),
+                )
+            updated = conn.execute(
+                """
+                SELECT *
+                FROM ticket_submissions
+                WHERE submission_id = ?
+                """,
+                (submission_id,),
+            ).fetchone()
+        if updated is None:
+            raise ValueError(f"Submission disappeared after update: {submission_id!r}")
+        return self._row_to_submission(updated)
 
     def list_submitted_tickets_for_vehicle(self, vehicle_id: str) -> list[SubmissionRecord]:
         """List all SUBMITTED ticket submissions for a vehicle ordered chronologically."""

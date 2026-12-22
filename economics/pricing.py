@@ -14,6 +14,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -327,6 +328,23 @@ class PricingConfig:
         if rate is None or rate <= 0.0:
             raise PricingConfigError(f"Missing FX rate for currency {currency!r}")
         return safe_amt * float(rate)
+
+    def pricing_age_days(self, reference_date: date | None = None) -> int | None:
+        raw_date = self.fx_date.strip() or self.effective_date.strip()
+        if not raw_date:
+            return None
+        try:
+            parsed = date.fromisoformat(raw_date)
+        except ValueError:
+            return None
+        ref = reference_date if reference_date is not None else date.today()
+        return (ref - parsed).days
+
+    def is_pricing_stale(
+        self, *, max_age_days: int = 90, reference_date: date | None = None
+    ) -> bool:
+        age = self.pricing_age_days(reference_date=reference_date)
+        return age is None or age > max_age_days
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PricingConfig:

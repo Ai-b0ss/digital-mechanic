@@ -134,6 +134,24 @@ class Settings(BaseSettings):
         """Return normalized lowercase hostnames allowed without external egress opt-in."""
         return tuple(host.strip().lower() for host in self.dm_llm_trusted_local_hosts.split(",") if host.strip())
 
+    def worst_case_llm_budget_seconds(self) -> float:
+        """Return the worst-case cumulative LLM timeout budget for a single turn."""
+        return float(self.dm_max_llm_calls_per_turn * self.dm_llm_timeout_seconds)
+
+    def validate_production_safety(self) -> list[str]:
+        """Return warning codes for settings unsafe in production deployments."""
+        warnings: list[str] = []
+        if self.dm_token_secret.strip() in {"", DEFAULT_INSECURE_TOKEN_SECRET}:
+            warnings.append("INSECURE_DEFAULT_TOKEN_SECRET")
+        if self.dm_min_ticket_confidence <= 0.0:
+            warnings.append("TICKET_CONFIDENCE_FLOOR_DISABLED")
+        if self.worst_case_llm_budget_seconds() > self.dm_turn_timeout_seconds:
+            warnings.append("LLM_BUDGET_EXCEEDS_TURN_TIMEOUT")
+        return warnings
+
+
+DEFAULT_INSECURE_TOKEN_SECRET = "dev-only-change-me"
+
 
 def get_settings() -> Settings:
     """Create a Settings instance from the current environment."""

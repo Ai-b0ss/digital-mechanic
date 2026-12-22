@@ -69,7 +69,10 @@ jobs:
       - name: Validate deployment configuration when present
         id: compose
         if: ${{ !cancelled() && hashFiles('deploy/compose.yaml') != '' }}
-        run: docker compose -f deploy/compose.yaml config --quiet
+        run: |
+          docker compose -f deploy/compose.yaml config --quiet
+          docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml config --quiet
+          DM_BASIC_AUTH_USER=ci DM_BASIC_AUTH_HASH='$2a$14$dummy' docker compose -f deploy/compose.yaml -f deploy/compose.prod.yaml -f deploy/compose.auth.yaml config --quiet
 
       - name: Build runtime from clean checkout
         if: ${{ !cancelled() && steps.compose.outcome == 'success' }}

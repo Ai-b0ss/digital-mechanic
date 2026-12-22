@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sys
+import threading
 import uuid
 from collections import deque
 from collections.abc import Sequence
@@ -216,14 +218,40 @@ def emit_support_escalation_event(
         sink.append(record)
     try:
         support_logger.warning(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
-    except Exception:
-        pass
+    except Exception as exc:
+        global _DROPPED_SUPPORT_EVENTS
+        with _DROPPED_SUPPORT_EVENTS_LOCK:
+            _DROPPED_SUPPORT_EVENTS += 1
+            dropped_count = _DROPPED_SUPPORT_EVENTS
+        try:
+            sys.stderr.write(
+                f"support_events: dropped event #{dropped_count} ({type(exc).__name__})\n"
+            )
+        except Exception:
+            pass
     return record
+
+
+_DROPPED_SUPPORT_EVENTS_LOCK = threading.Lock()
+_DROPPED_SUPPORT_EVENTS = 0
+
+
+def get_dropped_support_events_count() -> int:
+    with _DROPPED_SUPPORT_EVENTS_LOCK:
+        return _DROPPED_SUPPORT_EVENTS
+
+
+def reset_dropped_support_events_count() -> None:
+    global _DROPPED_SUPPORT_EVENTS
+    with _DROPPED_SUPPORT_EVENTS_LOCK:
+        _DROPPED_SUPPORT_EVENTS = 0
 
 
 __all__ = [
     "SUPPORT_EVENT_SCHEMA_VERSION",
     "build_support_escalation_event",
     "emit_support_escalation_event",
+    "get_dropped_support_events_count",
+    "reset_dropped_support_events_count",
     "support_logger",
 ]

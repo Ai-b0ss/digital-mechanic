@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -484,6 +485,39 @@ class _DeadlineCancelEvent(threading.Event):
         self.outer_managed: bool = True
 
 
+_ORPHAN_TOOL_THREADS_LOCK = threading.Lock()
+_ORPHAN_TOOL_THREADS = 0
+
+
+def get_orphan_tool_thread_count() -> int:
+    """Return the count of tool worker threads still alive after timeout or cancellation."""
+    with _ORPHAN_TOOL_THREADS_LOCK:
+        return _ORPHAN_TOOL_THREADS
+
+
+def reset_orphan_tool_thread_count() -> None:
+    """Reset the orphan tool thread counter (intended for tests)."""
+    global _ORPHAN_TOOL_THREADS
+    with _ORPHAN_TOOL_THREADS_LOCK:
+        _ORPHAN_TOOL_THREADS = 0
+
+
+def _record_orphan_tool_thread(tool_name: str, reason: str, worker: threading.Thread) -> None:
+    global _ORPHAN_TOOL_THREADS
+    if not worker.is_alive():
+        return
+    with _ORPHAN_TOOL_THREADS_LOCK:
+        _ORPHAN_TOOL_THREADS += 1
+        orphan_count = _ORPHAN_TOOL_THREADS
+    logging.getLogger(__name__).warning(
+        "Tool '%s' exited via %s while worker thread '%s' is still alive (orphan_count=%d).",
+        tool_name,
+        reason,
+        worker.name,
+        orphan_count,
+    )
+
+
 def execute_tool_with_deadline[T](
     fn: Callable[[threading.Event], T],
     *,
@@ -520,16 +554,19 @@ def execute_tool_with_deadline[T](
             if bool(getattr(cancel_event, "timed_out", False)):
                 local_cancel.timed_out = True
                 local_cancel.set()
+                _record_orphan_tool_thread(tool_name, "outer_deadline", worker)
                 raise ToolTimeoutError(
                     f"Tool '{tool_name}' exceeded outer deadline while in flight.",
                     timeout_s=timeout_s,
                 )
             local_cancel.set()
+            _record_orphan_tool_thread(tool_name, "cancelled", worker)
             raise ToolCancelledError(f"Tool '{tool_name}' cancelled while in flight.")
         rem = deadline - time.monotonic()
         if rem <= 0.0:
             local_cancel.timed_out = True
             local_cancel.set()
+            _record_orphan_tool_thread(tool_name, "timeout", worker)
             raise ToolTimeoutError(
                 f"Tool '{tool_name}' timed out after {timeout_s:.2f}s.",
                 timeout_s=timeout_s,

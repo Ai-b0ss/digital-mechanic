@@ -739,6 +739,10 @@ def run_eval(index_dir: Path | None = None) -> dict[str, Any]:
         "tool_security_gates": evaluate_tool_security_gates(),
         "grounding_verifier_gates": evaluate_grounding_verifier_gates(),
         "corpus_retrieval": evaluate_corpus_retrieval(target_index),
+        "live_llm_eval": {
+            "status": "not_run",
+            "reason": "offline_deterministic_eval",
+        },
     }
     return report
 
@@ -784,6 +788,29 @@ def render_markdown(report: dict[str, Any]) -> str:
             "`holdout_eval_set`",
             f"{h['doc_or_refusal_hits']}/{h['total']}",
             f"{h['doc_or_refusal_pct']}%",
+        ),
+        (
+            "Holdout exact physical page recall@6",
+            "`holdout_eval_set`",
+            (
+                f"{h.get('exact_page_hits', h.get('exact_physical_page_hits', '—'))}"
+                f"/{h.get('exact_page_eval_total', h.get('exact_page_total', h.get('exact_physical_page_total', '—')))}"
+            ),
+            (
+                f"{h['exact_page_pct']}%"
+                if "exact_page_pct" in h
+                else (
+                    f"{h['exact_physical_page_pct']}%"
+                    if "exact_physical_page_pct" in h
+                    else "—"
+                )
+            ),
+        ),
+        (
+            "Live LLM-in-the-loop eval",
+            "Не запускался (офлайн-контур)",
+            str(report.get("live_llm_eval", {}).get("status", "not_run")),
+            "—",
         ),
         (
             "Покрытие верифицированными проверками (поддерживаемые пары ДВС × код)",

@@ -15,6 +15,8 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
+    mem_limit: 2g
+    cpus: 2.0
     env_file:
       - path: ../.env
         required: false
@@ -67,6 +69,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 4g
+    cpus: 2.0
     environment:
       DM_MANUALS_DIR: /data/manuals
       DM_INDEX_DIR: /data/index
