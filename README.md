@@ -371,7 +371,7 @@ python -X utf8 -B scripts/release_qa.py --with-browser-e2e
 | Отказ на внедоменных и неподдерживаемых запросах | `mechanic_acceptance_set.json` | **6/6 (100.0%)** | 6/6 (100.0%) |
 | Holdout-набор (документ / отказ покрытия, 20 кейсов `G1–G4`) | `holdout_eval_set.json` | **20/20 (100.0%)** | 19/20 (95.0%) |
 | Holdout exact physical page recall@6 (верифицированные физ. страницы; legacy fixture-ссылки: 8/19) | `holdout_eval_set.json` | **19/19 (100.0%)** | 18/19 (94.7%) |
-| Live LLM-in-the-loop eval (`scripts/live_llm_eval.py`, `--loopback-smoke` / `--llm-base-url`) | HTTP loopback smoke: **5/5 (100.0%)**; боевая LLM не подключена | `not_run` (live) / `5/5` (loopback) | — |
+| Live LLM-in-the-loop eval (`scripts/live_llm_eval.py`, `gemini-web-neon-chat` via local OpenAI gateway, 2026-12-23) | `G1–G4` **4/4**, out-of-scope ctrl `0/1`; валидный JSON **5/5 (100.0%)**; p50 `35.7 s` / p95 `37.8 s` | **4/5 (80.0%)** live / `5/5` loopback | — |
 | Покрытие верифицированными проверками (поддерживаемые пары ДВС × код) | `OFFICIAL_FAULT_TYPES` | **33/36 (91.7%)** | 19/36 (52.8%) |
 | Утечки между группами двигателей (`G1–G4`) | Все RAG-контуры | **0 (0.0%)** | **0 (0.0%)** |
 | Блокировка плохого аудио (`RECORDING_FAILURE`, 0 LLM), нормы, low-conf и физ. невозможных кодов | `agent/policy.py` | **14/14 (100.0%)** | **14/14 (100.0%)** |
